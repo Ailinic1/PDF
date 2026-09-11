@@ -5,22 +5,24 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt, Slot
+from PySide6.QtCore import QSize, Qt, QTimer, Slot
 from PySide6.QtGui import QAction, QIcon, QKeySequence
 from PySide6.QtWidgets import (
     QComboBox,
     QFileDialog,
     QLabel,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QSpinBox,
     QToolBar,
+    QToolButton,
     QWidget,
 )
 
 from . import APP_NAME, APP_VERSION
 from .config import icon_path
-from .db import StateStore
+from .db import StateStore, ViewState
 from .document import PdfDocument, PdfError
 from .render import PageRenderer
 from .theme import DARK
@@ -29,6 +31,8 @@ from .viewer import MAX_ZOOM, MIN_ZOOM, PdfView
 log = logging.getLogger(__name__)
 
 ZOOM_PRESETS = ["Fit width", "Fit page", "50%", "75%", "100%", "125%", "150%", "200%", "400%"]
+#: How often the current page/zoom is flushed to SQLite while reading.
+STATE_FLUSH_MS = 4000
 
 
 class MainWindow(QMainWindow):
@@ -54,6 +58,11 @@ class MainWindow(QMainWindow):
 
         self.view.pageChanged.connect(self._on_page_changed)
         self.view.zoomChanged.connect(self._on_zoom_changed)
+
+        self._flush_timer = QTimer(self)
+        self._flush_timer.setInterval(STATE_FLUSH_MS)
+        self._flush_timer.timeout.connect(self.persist_state)
+        self._flush_timer.start()
 
         self._update_enabled()
 
@@ -107,6 +116,16 @@ class MainWindow(QMainWindow):
         self.toolbar = bar
 
         bar.addAction(self.act_open)
+
+        self.recent_menu = QMenu("Open recent", self)
+        self.recent_menu.aboutToShow.connect(self._populate_recent)
+        recent_button = QToolButton(self)
+        recent_button.setText("Recent")
+        recent_button.setToolTip("Reopen a recent document")
+        recent_button.setMenu(self.recent_menu)
+        recent_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        bar.addWidget(recent_button)
+
         bar.addSeparator()
         bar.addAction(self.act_zoom_out)
 
@@ -165,6 +184,7 @@ class MainWindow(QMainWindow):
         if not path.is_file():
             QMessageBox.warning(self, APP_NAME, f"No such file:\n{path}")
             return False
+        self.persist_state()
         try:
             doc = PdfDocument(path)
         except PdfError as exc:
@@ -185,13 +205,55 @@ class MainWindow(QMainWindow):
         self.page_total.setText(f" / {doc.page_count}")
         self._suppress_sync = False
 
-        self.view.fit_width()
-        self.view.goto_page(0)
-        self._sync_page_widgets(0)
+        self.restore_state()
         self._update_title()
         self._update_enabled()
         self.status_file.setText(str(path))
         return True
+
+    def restore_state(self) -> None:
+        """Put the reader back where they left off in this document."""
+        if self.doc is None:
+            return
+        state = self.store.get_state(self.doc.content_hash, self.doc.path)
+        if state is None:
+            self.view.fit_width()
+            self.view.goto_page(0)
+            self._sync_page_widgets(0)
+            return
+        if state.fit_mode == "width":
+            self.view.fit_width()
+        elif state.fit_mode == "page":
+            self.view.fit_page()
+        else:
+            self.view.set_zoom(state.zoom)
+        page = max(0, min(state.page, self.doc.page_count - 1))
+        self.view.goto_page(page)
+        self._sync_page_widgets(page)
+        self.status_right.setText(f"Resumed page {page + 1}")
+
+    def persist_state(self) -> None:
+        if self.doc is None or self.doc.path is None:
+            return
+        state = ViewState(
+            page=self.view.current_page, zoom=self.view.zoom, fit_mode=self.view.fit_mode
+        )
+        try:
+            self.store.save_state(self.doc.content_hash, self.doc.path, state)
+        except Exception as exc:  # pragma: no cover - db should not break reading
+            log.warning("could not persist view state: %s", exc)
+
+    @Slot()
+    def _populate_recent(self) -> None:
+        self.recent_menu.clear()
+        paths = [p for p in self.store.recent_files() if Path(p).is_file()]
+        if not paths:
+            self.recent_menu.addAction("No recent documents").setEnabled(False)
+            return
+        for path in paths:
+            action = self.recent_menu.addAction(Path(path).name)
+            action.setToolTip(path)
+            action.triggered.connect(lambda _checked=False, target=path: self.open_path(target))
 
     # -- ui sync ------------------------------------------------------------
 
@@ -290,6 +352,7 @@ class MainWindow(QMainWindow):
     # -- shutdown -----------------------------------------------------------
 
     def closeEvent(self, event) -> None:
+        self.persist_state()
         self.renderer.shutdown()
         if self.doc is not None:
             self.doc.close()

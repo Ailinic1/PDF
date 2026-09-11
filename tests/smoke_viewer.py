@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -22,9 +23,10 @@ def spin(ms: int) -> None:
 
 
 def main() -> int:
-    sample = Path("tests/out/sample.pdf").resolve()
+    sample = Path(__file__).resolve().parents[1] / "tests/out/sample.pdf"
     app = QApplication(sys.argv[:1])
-    store = StateStore("/tmp/emberleaf-smoke.db")
+    # Fresh database so the run is deterministic and nothing is restored.
+    store = StateStore(Path(tempfile.mkdtemp(prefix="emberleaf-smoke-")) / "state.db")
     win = MainWindow(store)
     win.resize(1000, 760)
     win.show()
@@ -46,6 +48,11 @@ def main() -> int:
     win.view.set_zoom(1.0); spin(300)
     win.view.fit_width(); spin(300)
     print("fit width zoom ->", round(win.view.zoom, 3), win.view.fit_mode)
+
+    win.persist_state()
+    restored = store.get_state(win.doc.content_hash, win.doc.path)
+    print("persisted:", restored)
+    assert restored is not None and restored.page == 3
 
     win.close()
     store.close()
