@@ -90,3 +90,25 @@ non-interactively.
 - **A `QPalette` is applied alongside the stylesheet** so widgets Qt draws natively - the
   file chooser, the colour dialog - follow the theme instead of reverting to grey.
 - The chosen theme is remembered in the same SQLite store as everything else.
+
+## Packaging
+
+- **cairosvg is the icon rasteriser here**, chosen automatically by
+  `scripts/gen_icons.py` (order: cairosvg, `rsvg-convert`, `inkscape`, built-in). The
+  build log prints which one ran. The built-in fallback is a small Pillow renderer that
+  understands exactly the primitives this icon uses - rounded rect, circles, polygons, a
+  simple `M/L/Z` path, linear/radial gradients, group-inherited fill/stroke, per-element
+  opacity and a Gaussian blur filter - supersampled 4x. It is not a general SVG engine,
+  but it means a machine with no SVG toolchain still gets usable icons.
+- **`libxcb-cursor0` is a hard runtime dependency** of Qt 6.5+ on X11. It was missing on
+  this machine, so `install.sh` now checks for it and the README calls it out; without it
+  the app aborts with "Could not load the Qt platform plugin xcb".
+- **PyInstaller output is ~97 MB** because PySide6 and MuPDF are large. Unused Qt modules
+  (QtWebEngine, QtQuick, Qt3D, multimedia, ...) are excluded in the spec. Running from
+  source is much lighter, so `install.sh` falls back to a launcher script that runs the
+  source tree when `dist/emberleaf` has not been built.
+- **`install.sh` does not change the default PDF handler unless `--default` is passed.**
+  Silently taking over the system's PDF association is not something an install script
+  should do on its own.
+- **Everything installs under `~/.local`**, so no root is needed and `uninstall.sh`
+  reverses it exactly.

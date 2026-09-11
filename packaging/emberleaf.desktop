@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Emberleaf
+GenericName=PDF Editor
+Comment=Fast, warm-toned PDF reading and annotation
+Exec=emberleaf %f
+TryExec=emberleaf
+Icon=emberleaf
+Terminal=false
+StartupNotify=true
+StartupWMClass=Emberleaf
+Categories=Office;Viewer;
+MimeType=application/pdf;
+Keywords=PDF;annotate;highlight;reader;editor;
