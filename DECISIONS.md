@@ -75,3 +75,18 @@ non-interactively.
   point is clamped to the starting page instead.
 - **The live preview uses `CompositionMode_Multiply`**, matching how the saved PDF
   highlight composites, so the preview looks like the result.
+
+## Theming
+
+- **One QSS template, two palettes.** `resources/theme/emberleaf.qss` uses `@key`
+  placeholders that are substituted at runtime from `theme.PALETTES`. Two separate
+  stylesheet files would inevitably drift apart; this way a rule can only ever be
+  written once. Unresolved tokens are logged rather than silently shipped.
+- **The palette is taken from the icon**, not from a generic dark mode: deep warm browns
+  (`#1d120a`-`#4a2c17`) for surfaces, ember orange (`#ff6f00`/`#ff8f00`) for the active
+  tool, selection and default buttons, and amber (`#ffd54f`/`#ffca28`) for secondary
+  accents and the default highlight swatch. The light theme keeps the same accents over
+  warm cream, deliberately avoiding Fusion's cold blue-grey.
+- **A `QPalette` is applied alongside the stylesheet** so widgets Qt draws natively - the
+  file chooser, the colour dialog - follow the theme instead of reverting to grey.
+- The chosen theme is remembered in the same SQLite store as everything else.

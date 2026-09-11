@@ -1,0 +1,335 @@
+/* Emberleaf theme template.
+ *
+ * Placeholders written as an at-sign plus a palette key are substituted at runtime
+ * from emberleaf.theme.PALETTES, so the dark and light themes share one stylesheet
+ * and cannot drift apart. Palette keys:
+ *   window base surface surface_alt border text text_dim
+ *   accent accent_hi accent2 accent2_hi canvas page page_edge
+ */
+
+QWidget {
+    background: @window;
+    color: @text;
+}
+
+QMainWindow::separator {
+    background: @border;
+    width: 1px;
+    height: 1px;
+}
+
+/* ---- toolbars ---------------------------------------------------------- */
+
+QToolBar {
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+                                stop:0 @surface, stop:1 @base);
+    border: none;
+    border-bottom: 1px solid @border;
+    spacing: 4px;
+    padding: 4px 6px;
+}
+
+QToolBar::separator {
+    background: @border;
+    width: 1px;
+    margin: 4px 6px;
+}
+
+QToolButton {
+    background: transparent;
+    color: @text;
+    border: 1px solid transparent;
+    border-radius: 5px;
+    padding: 4px 8px;
+}
+
+QToolButton:hover {
+    background: @surface_alt;
+    border-color: @accent_hi;
+}
+
+QToolButton:pressed {
+    background: @accent;
+    color: #2b1a10;
+}
+
+/* The armed annotation tool glows in the icon's ember orange. */
+QToolButton:checked {
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+                                stop:0 @accent_hi, stop:1 @accent);
+    border-color: @accent2;
+    color: #2b1a10;
+    font-weight: bold;
+}
+
+QToolButton:disabled {
+    color: @text_dim;
+}
+
+QWidget#toolbarSpacer {
+    background: transparent;
+}
+
+/* Labels sitting directly on a toolbar must not paint their own panel. */
+QToolBar QLabel {
+    background: transparent;
+    color: @text_dim;
+}
+
+QToolButton::menu-indicator {
+    image: none;
+    width: 0;
+}
+
+/* ---- inputs ----------------------------------------------------------- */
+
+QComboBox, QSpinBox, QDoubleSpinBox, QLineEdit, QPlainTextEdit, QTextEdit {
+    background: @base;
+    color: @text;
+    border: 1px solid @border;
+    border-radius: 5px;
+    padding: 3px 6px;
+    selection-background-color: @accent;
+    selection-color: #2b1a10;
+}
+
+QComboBox:hover, QSpinBox:hover, QDoubleSpinBox:hover, QLineEdit:hover {
+    border-color: @accent_hi;
+}
+
+QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QLineEdit:focus,
+QPlainTextEdit:focus {
+    border-color: @accent;
+}
+
+QComboBox::drop-down {
+    subcontrol-origin: padding;
+    subcontrol-position: center right;
+    width: 16px;
+    border: none;
+}
+
+QComboBox::down-arrow {
+    width: 0;
+    height: 0;
+    border-left: 4px solid transparent;
+    border-right: 4px solid transparent;
+    border-top: 5px solid @accent2;
+    margin-right: 5px;
+}
+
+QComboBox QAbstractItemView {
+    background: @base;
+    color: @text;
+    border: 1px solid @border;
+    selection-background-color: @accent;
+    selection-color: #2b1a10;
+    outline: none;
+}
+
+QSpinBox::up-button, QDoubleSpinBox::up-button,
+QSpinBox::down-button, QDoubleSpinBox::down-button {
+    background: @surface_alt;
+    border: none;
+    width: 14px;
+}
+
+QSpinBox::up-button:hover, QDoubleSpinBox::up-button:hover,
+QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover {
+    background: @accent;
+}
+
+QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {
+    width: 0; height: 0;
+    border-left: 3px solid transparent;
+    border-right: 3px solid transparent;
+    border-bottom: 4px solid @text;
+}
+
+QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {
+    width: 0; height: 0;
+    border-left: 3px solid transparent;
+    border-right: 3px solid transparent;
+    border-top: 4px solid @text;
+}
+
+/* ---- buttons ---------------------------------------------------------- */
+
+QPushButton {
+    background: @surface_alt;
+    color: @text;
+    border: 1px solid @border;
+    border-radius: 5px;
+    padding: 4px 12px;
+}
+
+QPushButton:hover {
+    background: @accent_hi;
+    color: #2b1a10;
+    border-color: @accent2;
+}
+
+QPushButton:pressed {
+    background: @accent;
+    color: #2b1a10;
+}
+
+QPushButton:default, QPushButton#textBoxPlace {
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+                                stop:0 @accent_hi, stop:1 @accent);
+    color: #2b1a10;
+    border-color: @accent2;
+    font-weight: bold;
+}
+
+/* ---- menus ------------------------------------------------------------ */
+
+QMenu {
+    background: @base;
+    color: @text;
+    border: 1px solid @border;
+    padding: 4px;
+}
+
+QMenu::item {
+    padding: 5px 22px 5px 10px;
+    border-radius: 4px;
+}
+
+QMenu::item:selected {
+    background: @accent;
+    color: #2b1a10;
+}
+
+QMenu::item:disabled {
+    color: @text_dim;
+}
+
+QMenu::separator {
+    height: 1px;
+    background: @border;
+    margin: 4px 6px;
+}
+
+/* ---- status bar ------------------------------------------------------- */
+
+QStatusBar {
+    background: @surface;
+    border-top: 1px solid @border;
+    color: @text_dim;
+}
+
+QStatusBar::item {
+    border: none;
+}
+
+QLabel#statusRight {
+    color: @accent2;
+    padding-right: 6px;
+}
+
+QLabel#statusFile {
+    color: @text_dim;
+}
+
+QLabel#pageTotal {
+    color: @text_dim;
+    padding-right: 4px;
+}
+
+/* ---- page canvas ------------------------------------------------------ */
+
+QGraphicsView {
+    background: @canvas;
+    border: none;
+}
+
+/* ---- scrollbars ------------------------------------------------------- */
+
+QScrollBar:vertical {
+    background: @base;
+    width: 12px;
+    margin: 0;
+    border: none;
+}
+
+QScrollBar:horizontal {
+    background: @base;
+    height: 12px;
+    margin: 0;
+    border: none;
+}
+
+QScrollBar::handle:vertical, QScrollBar::handle:horizontal {
+    background: @surface_alt;
+    border-radius: 6px;
+    min-height: 28px;
+    min-width: 28px;
+    margin: 2px;
+}
+
+QScrollBar::handle:vertical:hover, QScrollBar::handle:horizontal:hover {
+    background: @accent_hi;
+}
+
+QScrollBar::handle:vertical:pressed, QScrollBar::handle:horizontal:pressed {
+    background: @accent;
+}
+
+QScrollBar::add-line, QScrollBar::sub-line {
+    height: 0;
+    width: 0;
+    border: none;
+}
+
+QScrollBar::add-page, QScrollBar::sub-page {
+    background: transparent;
+}
+
+/* ---- progress --------------------------------------------------------- */
+
+QProgressBar {
+    background: @base;
+    border: 1px solid @border;
+    border-radius: 5px;
+    text-align: center;
+    color: @text;
+}
+
+QProgressBar::chunk {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+                                stop:0 @accent, stop:1 @accent2);
+    border-radius: 4px;
+}
+
+/* ---- the on-canvas text box ------------------------------------------- */
+
+QFrame#textBoxEditor {
+    background: @surface;
+    border: 1px solid @accent;
+    border-radius: 6px;
+}
+
+QPlainTextEdit#textBoxInput {
+    border: 1px solid @border;
+    border-radius: 4px;
+}
+
+QLabel#textBoxHint {
+    color: @text_dim;
+    font-size: 11px;
+}
+
+/* ---- dialogs and tooltips -------------------------------------------- */
+
+QDialog, QMessageBox {
+    background: @window;
+    color: @text;
+}
+
+QToolTip {
+    background: @surface_alt;
+    color: @text;
+    border: 1px solid @accent;
+    padding: 3px 6px;
+}

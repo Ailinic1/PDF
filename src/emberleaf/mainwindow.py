@@ -8,6 +8,7 @@ from pathlib import Path
 from PySide6.QtCore import QRectF, QSize, Qt, QTimer, Slot
 from PySide6.QtGui import QAction, QActionGroup, QIcon, QKeySequence
 from PySide6.QtWidgets import (
+    QApplication,
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
@@ -15,6 +16,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMenu,
     QMessageBox,
+    QSizePolicy,
     QSpinBox,
     QToolBar,
     QToolButton,
@@ -32,6 +34,7 @@ from .theme import (
     DEFAULT_TEXT_COLOR,
     HIGHLIGHT_COLORS,
     TEXT_COLORS,
+    apply_theme,
     to_pdf_rgb,
 )
 from .viewer import MAX_ZOOM, MIN_ZOOM, PdfView, Tool
@@ -53,6 +56,7 @@ class MainWindow(QMainWindow):
         self.view = PdfView(self)
         self.undo_stack = UndoStack(self)
         self._suppress_sync = False
+        self._theme = "dark"
 
         self.setWindowTitle(APP_NAME)
         self.setCentralWidget(self.view)
@@ -65,6 +69,7 @@ class MainWindow(QMainWindow):
         self._build_actions()
         self._build_toolbar()
         self._build_statusbar()
+        self.apply_theme(self.store.get_setting("theme", "dark") or "dark")
 
         self.view.pageChanged.connect(self._on_page_changed)
         self.view.zoomChanged.connect(self._on_zoom_changed)
@@ -154,6 +159,12 @@ class MainWindow(QMainWindow):
         self.act_quit.setShortcut(QKeySequence.StandardKey.Quit)
         self.act_quit.triggered.connect(self.close)
         self.addAction(self.act_quit)
+
+        self.act_theme = QAction("Light theme", self)
+        self.act_theme.setCheckable(True)
+        self.act_theme.setShortcut(QKeySequence("Ctrl+Shift+L"))
+        self.act_theme.setToolTip("Switch between the warm dark and light themes")
+        self.act_theme.toggled.connect(self._on_theme_toggled)
 
         self.act_about = QAction("About Emberleaf", self)
         self.act_about.triggered.connect(self._show_about)
@@ -269,6 +280,13 @@ class MainWindow(QMainWindow):
         self.highlight_color_button.colorChanged.connect(self._push_highlight_style)
         bar.addWidget(self.highlight_color_button)
 
+        # Push the theme toggle to the right-hand end of the second toolbar row.
+        spacer = QWidget(self)
+        spacer.setObjectName("toolbarSpacer")
+        spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        bar.addWidget(spacer)
+        bar.addAction(self.act_theme)
+
         self.font_box.setCurrentText(self.store.get_setting("text_font", "Helvetica"))
         self.size_spin.setValue(float(self.store.get_setting("text_size", "14") or 14))
         self._push_text_style()
@@ -371,6 +389,27 @@ class MainWindow(QMainWindow):
             action = self.recent_menu.addAction(Path(path).name)
             action.setToolTip(path)
             action.triggered.connect(lambda _checked=False, target=path: self.open_path(target))
+
+    # -- theming ------------------------------------------------------------
+
+    def apply_theme(self, name: str) -> None:
+        """Apply a theme to the application, the canvas and the open text box."""
+        colors = apply_theme(QApplication.instance(), name)
+        self.view.apply_colors(colors)
+        self.renderer.invalidate()
+        self.view.viewport().update()
+        self.store.set_setting("theme", name)
+        self._theme = name
+        self._suppress_sync = True
+        self.act_theme.setChecked(name == "light")
+        self.act_theme.setText("Dark theme" if name == "light" else "Light theme")
+        self._suppress_sync = False
+
+    @Slot(bool)
+    def _on_theme_toggled(self, checked: bool) -> None:
+        if self._suppress_sync:
+            return
+        self.apply_theme("light" if checked else "dark")
 
     # -- tools --------------------------------------------------------------
 
