@@ -165,3 +165,24 @@ non-interactively.
 - **Existing highlights are still not selectable.** Making text boxes editable was the
   request; giving highlights the same treatment is the obvious follow-on but was left
   out rather than half-done.
+
+## Chapters panel
+
+- **The document's own outline always wins.** Heading detection only runs when
+  `get_toc()` comes back empty, because a real outline carries the author's structure and
+  exact destinations.
+- **Detection uses size and weight against the body text**, not a fixed point size: the
+  most common size *weighted by character count* is taken as body text, and a line counts
+  as a heading if it is 15% larger (or 2% larger and bold). That adapts to a document's
+  own typography instead of assuming one.
+- **Lines repeated across more than 30% of pages are dropped** - those are running heads
+  and footers, not chapters.
+- **Levels come from ranking the distinct heading sizes**, capped at three so the tree
+  stays shallow and readable.
+- **The scan is capped at 400 pages and takes the document lock one page at a time**, so a
+  long document cannot freeze page rendering while it runs on its worker thread.
+- **The highlighted chapter is the last one that has started**, i.e. the deepest section
+  the reader is currently inside rather than its parent part.
+- Detection is a heuristic and says so: when nothing stands out, the panel explains that
+  the PDF has no outline and no headings that differ from its body text, rather than
+  showing an empty box.

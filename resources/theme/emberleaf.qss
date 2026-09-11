@@ -320,6 +320,85 @@ QLabel#textBoxHint {
     font-size: 11px;
 }
 
+/* ---- chapters panel --------------------------------------------------- */
+
+QDockWidget {
+    color: @text;
+    titlebar-close-icon: none;
+    titlebar-normal-icon: none;
+}
+
+QDockWidget::title {
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+                                stop:0 @surface, stop:1 @base);
+    border-bottom: 1px solid @border;
+    padding: 6px 8px;
+    text-align: left;
+    font-weight: bold;
+}
+
+QDockWidget::close-button, QDockWidget::float-button {
+    background: transparent;
+    border: none;
+    icon-size: 12px;
+    subcontrol-position: top right;
+}
+
+QDockWidget::close-button:hover, QDockWidget::float-button:hover {
+    background: @accent;
+    border-radius: 3px;
+}
+
+QTreeWidget#chapterTree {
+    background: @base;
+    border: 1px solid @border;
+    border-radius: 5px;
+    outline: none;
+    padding: 2px;
+    /* 0 keeps the selection wash on the row's content only. At 1 a selected child
+       row also paints the indent column, which reads as a detached orange block. */
+    show-decoration-selected: 0;
+}
+
+/* No radius and a flat fill: Qt paints the indent column separately from the row
+   content, so a gradient or rounded corner shows up as a seam mid-selection. */
+QTreeWidget#chapterTree::item {
+    padding: 4px 4px;
+    color: @text;
+}
+
+QTreeWidget#chapterTree::item:hover {
+    background: @surface_alt;
+}
+
+/* The chapter you are currently reading, tracked as you scroll. */
+QTreeWidget#chapterTree::item:selected {
+    background: @accent;
+    color: #2b1a10;
+    font-weight: bold;
+}
+
+QTreeWidget#chapterTree::branch:hover {
+    background: transparent;
+}
+
+QLineEdit#chapterFilter {
+    background: @base;
+    border: 1px solid @border;
+    border-radius: 5px;
+    padding: 4px 6px;
+}
+
+QLineEdit#chapterFilter:focus {
+    border-color: @accent;
+}
+
+QLabel#chapterStatus {
+    color: @text_dim;
+    font-size: 11px;
+    padding: 0 2px;
+}
+
 /* ---- dialogs and tooltips -------------------------------------------- */
 
 QDialog, QMessageBox {

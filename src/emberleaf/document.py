@@ -206,6 +206,11 @@ class PdfDocument:
             self._words[pno] = cached
         return cached
 
+    def page_text_dict(self, pno: int) -> dict:
+        """Full layout dictionary for a page. Locked per call so long scans interleave."""
+        with self.lock:
+            return self.doc[pno].get_text("dict")
+
     def line_spans(self, pno: int) -> list[LineSpan]:
         """Words merged into per-line rectangles, in reading order.
 

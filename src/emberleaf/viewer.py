@@ -355,6 +355,16 @@ class PdfView(QGraphicsView):
         self.verticalScrollBar().setValue(int(round(top * self._zoom)))
         self._set_current_page(pno)
 
+    def goto_position(self, pno: int, y: float | None = None) -> None:
+        """Scroll to a point on a page - used by the chapters panel."""
+        if not self._items:
+            return
+        pno = max(0, min(pno, len(self._items) - 1))
+        offset = 0.0 if y is None or y < 0 else max(0.0, float(y) - 8.0)
+        top = self._offsets[pno] + offset - MARGIN / 2
+        self.verticalScrollBar().setValue(int(round(top * self._zoom)))
+        self._set_current_page(pno)
+
     def next_page(self) -> None:
         self.goto_page(self._current_page + 1)
 

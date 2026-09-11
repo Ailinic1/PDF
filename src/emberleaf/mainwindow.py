@@ -32,9 +32,11 @@ from .commands import (
     UndoStack,
     UpdateFreeText,
 )
+from .chapters import ChaptersPanel
 from .config import icon_path
 from .db import StateStore, ViewState
 from .document import FREETEXT_FONTS, PdfDocument, PdfError, pymupdf
+from .outline import ChapterFinder
 from .render import PageRenderer
 from .theme import (
     DEFAULT_HIGHLIGHT_COLOR,
@@ -62,6 +64,8 @@ class MainWindow(QMainWindow):
         self.renderer = PageRenderer(self)
         self.view = PdfView(self)
         self.undo_stack = UndoStack(self)
+        self.chapters = ChaptersPanel(self)
+        self.chapter_finder = ChapterFinder(self)
         self._suppress_sync = False
         self._theme = "dark"
 
@@ -77,8 +81,12 @@ class MainWindow(QMainWindow):
         self._build_actions()
         self._build_toolbar()
         self._build_statusbar()
+        self._build_chapters()
         self.apply_theme(self.store.get_setting("theme", "dark") or "dark")
 
+        self.chapters.navigate.connect(self._on_chapter_activated)
+        self.chapters.visibilityChanged.connect(self._on_chapters_visibility)
+        self.chapter_finder.ready.connect(self._on_chapters_ready)
         self.view.pageChanged.connect(self._on_page_changed)
         self.view.zoomChanged.connect(self._on_zoom_changed)
         self.view.textCommitted.connect(self._on_text_committed)
@@ -124,6 +132,12 @@ class MainWindow(QMainWindow):
             [QKeySequence.StandardKey.Redo, QKeySequence("Ctrl+Shift+Z")]
         )
         self.act_redo.triggered.connect(self.undo_stack.redo)
+
+        self.act_chapters = QAction("Chapters", self)
+        self.act_chapters.setCheckable(True)
+        self.act_chapters.setShortcut(QKeySequence("F9"))
+        self.act_chapters.setToolTip("Show or hide the chapters panel (F9)")
+        self.act_chapters.toggled.connect(self._on_chapters_toggled)
 
         self.act_select = QAction("Select", self)
         self.act_select.setCheckable(True)
@@ -179,12 +193,15 @@ class MainWindow(QMainWindow):
         self.act_fit_page = QAction("Fit page", self)
         self.act_fit_page.setShortcut(QKeySequence("Ctrl+2"))
         self.act_fit_page.triggered.connect(self.view.fit_page)
+        self.addAction(self.act_fit_page)
 
-        self.act_prev = QAction("Previous page", self)
+        self.act_prev = QAction("Prev", self)
+        self.act_prev.setToolTip("Previous page (Ctrl+Left)")
         self.act_prev.setShortcut(QKeySequence("Ctrl+Left"))
         self.act_prev.triggered.connect(self.view.prev_page)
 
-        self.act_next = QAction("Next page", self)
+        self.act_next = QAction("Next", self)
+        self.act_next.setToolTip("Next page (Ctrl+Right)")
         self.act_next.setShortcut(QKeySequence("Ctrl+Right"))
         self.act_next.triggered.connect(self.view.next_page)
 
@@ -213,6 +230,8 @@ class MainWindow(QMainWindow):
         self.addToolBar(bar)
         self.toolbar = bar
 
+        bar.addAction(self.act_chapters)
+        bar.addSeparator()
         bar.addAction(self.act_open)
 
         self.recent_menu = QMenu("Open recent", self)
@@ -242,7 +261,6 @@ class MainWindow(QMainWindow):
 
         bar.addAction(self.act_zoom_in)
         bar.addAction(self.act_fit_width)
-        bar.addAction(self.act_fit_page)
         bar.addSeparator()
         bar.addAction(self.act_prev)
 
@@ -370,6 +388,8 @@ class MainWindow(QMainWindow):
         self.undo_stack.clear()
         self.renderer.set_document(doc)
         self.view.set_document(doc, self.renderer)
+        self.chapters.set_loading()
+        self.chapter_finder.start(doc)
 
         self.store.set_setting("last_dir", str(path.parent))
         self.store.add_recent(path)
@@ -428,6 +448,45 @@ class MainWindow(QMainWindow):
             action = self.recent_menu.addAction(Path(path).name)
             action.setToolTip(path)
             action.triggered.connect(lambda _checked=False, target=path: self.open_path(target))
+
+    # -- chapters panel -----------------------------------------------------
+
+    def _build_chapters(self) -> None:
+        self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.chapters)
+        self.chapters.setMinimumWidth(200)
+        self.resizeDocks([self.chapters], [270], Qt.Orientation.Horizontal)
+        visible = (self.store.get_setting("chapters_visible", "1") or "1") == "1"
+        self.chapters.setVisible(visible)
+        self._suppress_sync = True
+        self.act_chapters.setChecked(visible)
+        self._suppress_sync = False
+
+    @Slot(bool)
+    def _on_chapters_toggled(self, checked: bool) -> None:
+        if self._suppress_sync:
+            return
+        self.chapters.setVisible(checked)
+        self.store.set_setting("chapters_visible", "1" if checked else "0")
+
+    @Slot(bool)
+    def _on_chapters_visibility(self, visible: bool) -> None:
+        """Keep the toolbar toggle in step when the dock is closed by its own button."""
+        if self._suppress_sync:
+            return
+        self._suppress_sync = True
+        self.act_chapters.setChecked(visible)
+        self._suppress_sync = False
+        self.store.set_setting("chapters_visible", "1" if visible else "0")
+
+    @Slot(list, str)
+    def _on_chapters_ready(self, chapters: list, source: str) -> None:
+        self.chapters.set_chapters(chapters, source)
+        self.chapters.set_current_page(self.view.current_page)
+
+    @Slot(int, float)
+    def _on_chapter_activated(self, pno: int, y: float) -> None:
+        self.view.goto_position(pno, None if y < 0 else y)
+        self._sync_page_widgets(self.view.current_page)
 
     # -- window geometry ----------------------------------------------------
 
@@ -793,6 +852,7 @@ class MainWindow(QMainWindow):
     @Slot(int)
     def _on_page_changed(self, pno: int) -> None:
         self._sync_page_widgets(pno)
+        self.chapters.set_current_page(pno)
 
     @Slot(float)
     def _on_zoom_changed(self, zoom: float) -> None:
@@ -865,6 +925,7 @@ class MainWindow(QMainWindow):
             return
         self.persist_state()
         self._save_geometry()
+        self.chapter_finder.shutdown()
         self.renderer.shutdown()
         if self.doc is not None:
             self.doc.close()

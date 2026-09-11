@@ -34,26 +34,33 @@ def main() -> int:
     win = MainWindow(store)
     win.resize(1180, 860)
     win.show()
-    win.open_path(ROOT / "tests/out/sample.pdf")
-    spin(900)
+    win.open_path(ROOT / "tests/out/book.pdf")
+    spin(1200)
 
     # Show the tools in action rather than a bare page.
     doc = win.doc
     doc.add_highlight(
         0,
-        doc.snap_selection(0, pymupdf.Point(80, 130), pymupdf.Point(470, 168)),
+        doc.snap_selection(0, pymupdf.Point(75, 168), pymupdf.Point(500, 200)),
         to_pdf_rgb("#ffd54f"),
     )
-    doc.add_freetext(
+    xref = doc.add_freetext(
         0,
-        pymupdf.Rect(70, 690, 440, 740),
-        "Annotations are written into the PDF itself.",
-        15,
+        doc.fit_text_rect(
+            pymupdf.Rect(300, 470, 520, 490),
+            "Text boxes are live: drag to move, resize from any handle, "
+            "double-click to re-edit. The text re-wraps as you go.",
+            12,
+            "helv",
+        ),
+        "Text boxes are live: drag to move, resize from any handle, "
+        "double-click to re-edit. The text re-wraps as you go.",
+        12,
         to_pdf_rgb("#ff6f00"),
     )
-    win.act_highlight.setChecked(True)
     win.view.invalidate_page(0)
-    spin(500)
+    win.view.select_xref(0, xref)
+    spin(600)
     for theme in ("dark", "light"):
         win.apply_theme(theme)
         spin(700)

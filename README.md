@@ -31,6 +31,9 @@ annotations** that any other viewer can read.
   underneath, merged into one rectangle per line, so a multi-line sweep looks like a
   marker pen rather than a loose translucent box. Pages with no extractable text fall
   back to the swept rectangle.
+- **A chapters panel.** The left dock lists the document's outline; when a PDF has no
+  outline, Emberleaf infers one from heading font size and weight instead. Click to jump,
+  filter by name, and the chapter you are reading stays highlighted as you scroll.
 - **It remembers where you were.** Page, zoom level and zoom *mode* are stored per
   document in SQLite, keyed by content hash so the memory survives a rename.
 - **Proper saving.** In-place saves are incremental, so annotations are appended to the
@@ -123,6 +126,7 @@ To remove everything:
 | `Ctrl+1` / `Ctrl+2` | Fit width / Fit page |
 | `Ctrl+←` / `Ctrl+→` | Previous / next page |
 | `PgUp` / `PgDn` / `Home` / `End` | Page navigation |
+| `F9` | Show/hide the chapters panel |
 | `Ctrl+Shift+L` | Toggle light/dark theme |
 
 ## Tests
@@ -133,9 +137,11 @@ To remove everything:
 
 GUI tests run on Qt's offscreen platform, so no display is needed. They cover rendering
 and navigation, page/zoom memory across a rename, the text and highlight tools end to
-end, undo/redo, and — importantly — an **interoperability test** that renders the saved
-annotations with poppler's `pdftoppm`, the same engine Xreader and evince use, and
-asserts the ink actually appears.
+end, the full text-box lifecycle (drag out, move, resize, re-wrap, re-edit, restyle,
+delete, undo/redo), the chapters panel against both a real outline and a document with
+none, and — importantly — an **interoperability test** that renders the saved annotations
+with poppler's `pdftoppm`, the same engine Xreader and evince use, and asserts the ink
+actually appears.
 
 ## Project layout
 
@@ -148,6 +154,8 @@ src/emberleaf/      application package
   document.py       PyMuPDF wrapper: rendering, text geometry, annotations, saving
   commands.py       undo/redo
   db.py             SQLite state store
+  outline.py        chapter extraction and heading detection
+  chapters.py       the chapters dock
   theme.py          palettes and QSS substitution
   textbox.py        the in-place text editor
   widgets.py        colour swatch button
