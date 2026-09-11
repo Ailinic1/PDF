@@ -1,9 +1,160 @@
 # Emberleaf
 
-> **Emberleaf** — *ember* for the glowing orange shards of its icon, *leaf* for a page of a
-> document: a fast, warm-toned PDF reader and annotation editor that stays out of your way.
+> **Emberleaf** — *ember* for the glowing amber shards in its icon, *leaf* for a page of
+> paper: a fast, warm-toned PDF reader and annotation editor that stays out of your way.
 
-A lightweight, modern desktop PDF editor for Linux (built and tested on Linux Mint /
-Cinnamon), inspired by PDF-XChange Editor. Speed and a small footprint come first.
+A lightweight desktop PDF editor for Linux (built and tested on Linux Mint / Cinnamon),
+inspired by PDF-XChange Editor. It prioritises speed and a small footprint over
+feature-completeness: open a PDF, read it, mark it up, and have those marks be **real PDF
+annotations** that any other viewer can read.
 
-Status: scaffolding. See `DECISIONS.md` for design decisions.
+![Emberleaf, dark theme](resources/screenshots/dark.png)
+
+<details>
+<summary>Light theme</summary>
+
+![Emberleaf, light theme](resources/screenshots/light.png)
+</details>
+
+## What it does
+
+- **Fast rendering.** Pages are rasterised on a worker thread with a bitmap cache and a
+  one-page prefetch, so scrolling and zooming stay smooth. Zoom is a pure view transform,
+  so it never rebuilds the page layout.
+- **Text annotations.** Pick the text tool, click anywhere on a page, and type into an
+  in-place box that already looks like the result. It is saved as a real `FreeText`
+  annotation with a generated appearance stream — not a flattened image.
+- **A real highlighter.** Drag across text and the highlight snaps to the words
+  underneath, merged into one rectangle per line, so a multi-line sweep looks like a
+  marker pen rather than a loose translucent box. Pages with no extractable text fall
+  back to the swept rectangle.
+- **It remembers where you were.** Page, zoom level and zoom *mode* are stored per
+  document in SQLite, keyed by content hash so the memory survives a rename.
+- **Proper saving.** In-place saves are incremental, so annotations are appended to the
+  existing file and stay readable everywhere.
+- **Undo/redo** for every annotation action.
+- **Warm themes.** Dark and light palettes both taken from the application icon, applied
+  through a Qt stylesheet so the whole app feels like one piece.
+
+## Requirements
+
+- Python 3.11+
+- Linux with X11 or Wayland
+- **`libxcb-cursor0`** — Qt 6.5+ refuses to start on X11 without it:
+
+  ```bash
+  sudo apt install libxcb-cursor0
+  ```
+
+Python dependencies: PySide6 (GUI), PyMuPDF (rendering *and* annotation editing), Pillow
+and optionally cairosvg (icon generation). SQLite comes with Python.
+
+## Quick start (from source)
+
+```bash
+git clone https://github.com/Ailinic1/PDF.git emberleaf
+cd emberleaf
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+.venv/bin/python -m emberleaf                     # or: .venv/bin/python -m emberleaf file.pdf
+```
+
+Note: running `python -m emberleaf` from the project root works because the package lives
+in `src/`; if you run it from elsewhere, set `PYTHONPATH=/path/to/emberleaf/src`.
+
+## Build a single-file executable
+
+```bash
+./scripts/build.sh          # generates icons, then runs PyInstaller
+```
+
+This produces `dist/emberleaf` (~97 MB — PySide6 and MuPDF are large; running from source
+is much lighter). The build script regenerates `resources/icons/*.png` and
+`packaging/emberleaf.ico` from `resources/icon.svg` and prints which rasteriser it used.
+
+## Install and set as the default PDF viewer
+
+```bash
+./scripts/install.sh              # installs into ~/.local, no root needed
+./scripts/install.sh --default    # ...and registers Emberleaf for application/pdf
+```
+
+`install.sh` installs:
+
+| What | Where |
+| --- | --- |
+| binary (or a source launcher, if you have not built one) | `~/.local/bin/emberleaf` |
+| desktop entry | `~/.local/share/applications/emberleaf.desktop` |
+| icons (16–512 px + SVG) | `~/.local/share/icons/hicolor/<size>x<size>/apps/` |
+| saved state | `~/.config/emberleaf/state.db` |
+
+To change the default handler yourself, at any time:
+
+```bash
+xdg-mime default emberleaf.desktop application/pdf
+xdg-mime query default application/pdf        # confirm
+```
+
+To remove everything:
+
+```bash
+./scripts/uninstall.sh            # add --purge to also delete ~/.config/emberleaf
+```
+
+## Keyboard shortcuts
+
+| Key | Action |
+| --- | --- |
+| `Ctrl+O` | Open |
+| `Ctrl+S` / `Ctrl+Shift+S` | Save / Save as |
+| `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / Redo |
+| `T` / `H` | Text tool / Highlight tool |
+| `Esc` | Cancel the text box, or disarm the active tool |
+| `Ctrl+Enter` | Place the text box you are typing in |
+| `Ctrl` + mouse wheel | Zoom at the pointer |
+| `Ctrl++` / `Ctrl+-` | Zoom in / out |
+| `Ctrl+1` / `Ctrl+2` | Fit width / Fit page |
+| `Ctrl+←` / `Ctrl+→` | Previous / next page |
+| `PgUp` / `PgDn` / `Home` / `End` | Page navigation |
+| `Ctrl+Shift+L` | Toggle light/dark theme |
+
+## Tests
+
+```bash
+./scripts/run_tests.sh
+```
+
+GUI tests run on Qt's offscreen platform, so no display is needed. They cover rendering
+and navigation, page/zoom memory across a rename, the text and highlight tools end to
+end, undo/redo, and — importantly — an **interoperability test** that renders the saved
+annotations with poppler's `pdftoppm`, the same engine Xreader and evince use, and
+asserts the ink actually appears.
+
+## Project layout
+
+```
+src/emberleaf/      application package
+  app.py            entry point
+  mainwindow.py     toolbars, actions, document lifecycle
+  viewer.py         the page canvas and the pointer tools
+  render.py         threaded rasteriser + bitmap cache
+  document.py       PyMuPDF wrapper: rendering, text geometry, annotations, saving
+  commands.py       undo/redo
+  db.py             SQLite state store
+  theme.py          palettes and QSS substitution
+  textbox.py        the in-place text editor
+  widgets.py        colour swatch button
+resources/          icon.svg, generated icons, QSS theme, screenshots
+packaging/          .desktop entry, PyInstaller spec, .ico
+scripts/            build, install, uninstall, icon generation, tests
+tests/              offscreen GUI tests and the poppler interop test
+```
+
+## Design decisions
+
+Every judgement call made while building this — and why — is recorded in
+[`DECISIONS.md`](DECISIONS.md).
+
+## Licence
+
+MIT.

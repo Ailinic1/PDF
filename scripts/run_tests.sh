@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Run Emberleaf's test suite. GUI tests run against Qt's offscreen platform, so no
+# display is required.
+#
+#   ./scripts/run_tests.sh
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+if [[ -x ".venv/bin/python" ]]; then
+    PY=".venv/bin/python"
+else
+    PY="$(command -v python3)"
+fi
+
+export QT_QPA_PLATFORM=offscreen
+
+echo "==> generating the sample document"
+"$PY" scripts/make_sample_pdf.py tests/out/sample.pdf >/dev/null
+
+FAILED=0
+for test in tests/smoke_viewer.py tests/test_state_memory.py tests/test_text_tool.py \
+            tests/test_highlight_tool.py tests/test_interop.py; do
+    echo
+    echo "==> $test"
+    if "$PY" "$test"; then
+        echo "    PASS"
+    else
+        echo "    FAIL"
+        FAILED=1
+    fi
+done
+
+echo
+if [[ "$FAILED" -eq 0 ]]; then
+    echo "==> all tests passed"
+else
+    echo "==> some tests FAILED" >&2
+fi
+exit "$FAILED"

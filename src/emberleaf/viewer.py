@@ -92,6 +92,8 @@ class PdfView(QGraphicsView):
     #: ``(page, rect, text, fontsize, colour hex, PDF base font)``
     textCommitted = Signal(int, QRectF, str, float, str, str)
     highlightRequested = Signal(int, list)
+    #: Escape pressed with no text box open: the window should disarm the active tool.
+    toolCleared = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -300,13 +302,13 @@ class PdfView(QGraphicsView):
     def _refresh_visible(self) -> None:
         if self.renderer is None or not self._items:
             return
-        visible = self.visible_pages()
-        if not visible:
-            visible = [self._current_page]
-        lo = max(0, min(visible) - PREFETCH)
-        hi = min(len(self._items) - 1, max(visible) + PREFETCH)
+        visible = self.visible_pages() or [self._current_page]
+        first, last = min(visible), max(visible)
         zoom = self.render_zoom()
-        for pno in list(range(min(visible), max(visible) + 1)) + list(range(lo, hi + 1)):
+        # Visible pages first, then the prefetch ring, so the queue is in priority order.
+        for pno in visible:
+            self.renderer.request(pno, zoom)
+        for pno in range(max(0, first - PREFETCH), min(len(self._items), last + PREFETCH + 1)):
             self.renderer.request(pno, zoom)
 
     def invalidate_page(self, pno: int) -> None:
@@ -355,13 +357,9 @@ class PdfView(QGraphicsView):
             self.viewport().setCursor(cursor)
 
     def page_item_at(self, viewport_pos) -> PageItem | None:
-        scene_pos = self.mapToScene(viewport_pos)
+        """The page under the pointer, or ``None`` in the gap between pages."""
         for item in self.items(viewport_pos):
             if isinstance(item, PageItem):
-                return item
-        # Clicks in the gap between pages: fall back to the nearest page vertically.
-        for item in self._items:
-            if item.sceneBoundingRect().contains(scene_pos):
                 return item
         return None
 
@@ -512,6 +510,13 @@ class PdfView(QGraphicsView):
 
     def keyPressEvent(self, event) -> None:
         key = event.key()
+        if key == Qt.Key.Key_Escape:
+            if self.text_editor_active:
+                self.cancel_text()
+            else:
+                self.toolCleared.emit()
+            event.accept()
+            return
         if key in (Qt.Key.Key_PageDown, Qt.Key.Key_Space):
             self.next_page()
             event.accept()

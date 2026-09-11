@@ -112,3 +112,28 @@ non-interactively.
   should do on its own.
 - **Everything installs under `~/.local`**, so no root is needed and `uninstall.sh`
   reverses it exactly.
+
+## Scope and polish
+
+- **Single window, single document.** Opening a second file replaces the current one
+  (prompting first if there are unsaved annotations). Tabs and split views are the sort of
+  feature that makes an editor heavy, which is the opposite of the brief.
+- **No single-instance guard.** Launching Emberleaf twice gives two windows. The SQLite
+  store uses WAL, so concurrent instances do not corrupt each other's state.
+- **Existing annotations are rendered but not editable.** Emberleaf creates and undoes its
+  own annotations; it does not offer selection, moving or deletion of annotations that
+  were already in the file. That is the natural next feature, not a lightweight one.
+- **Window geometry and the chosen theme** are remembered in the same store as the
+  per-document state, so there is exactly one place state lives.
+- **Escape disarms the active tool**, matching how pointer tools behave elsewhere.
+
+## Testing
+
+- **GUI tests run on Qt's `offscreen` platform**, so the suite needs no display and can
+  run over SSH or in CI.
+- **The interoperability test uses poppler, not PyMuPDF**, to check the saved file.
+  Verifying PyMuPDF's output with PyMuPDF would prove very little; `pdftoppm` is the same
+  renderer Xreader and evince use, so if the ink shows up there, it shows up for users.
+- **Colour-counting assertions** are used instead of image diffs: they check the thing
+  that matters (the annotation is visible in the right colour) without being brittle
+  about antialiasing or font metrics.

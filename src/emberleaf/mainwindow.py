@@ -61,6 +61,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(APP_NAME)
         self.setCentralWidget(self.view)
         self.resize(1100, 820)
+        self._restore_geometry()
         self.setAcceptDrops(True)
         path = icon_path()
         if path is not None:
@@ -75,6 +76,7 @@ class MainWindow(QMainWindow):
         self.view.zoomChanged.connect(self._on_zoom_changed)
         self.view.textCommitted.connect(self._on_text_committed)
         self.view.highlightRequested.connect(self._on_highlight_requested)
+        self.view.toolCleared.connect(self.clear_tool)
         self.undo_stack.pageDirty.connect(self._on_page_dirty)
         self.undo_stack.changed.connect(self._update_undo_actions)
 
@@ -390,6 +392,20 @@ class MainWindow(QMainWindow):
             action.setToolTip(path)
             action.triggered.connect(lambda _checked=False, target=path: self.open_path(target))
 
+    # -- window geometry ----------------------------------------------------
+
+    def _restore_geometry(self) -> None:
+        saved = self.store.get_setting("geometry")
+        if not saved:
+            return
+        try:
+            self.restoreGeometry(bytes.fromhex(saved))
+        except ValueError:
+            log.debug("ignoring malformed saved geometry")
+
+    def _save_geometry(self) -> None:
+        self.store.set_setting("geometry", bytes(self.saveGeometry()).hex())
+
     # -- theming ------------------------------------------------------------
 
     def apply_theme(self, name: str) -> None:
@@ -429,6 +445,13 @@ class MainWindow(QMainWindow):
         color = self.highlight_color_button.color()
         self.view.set_highlight_color(color)
         self.store.set_setting("highlight_color", color)
+
+    @Slot()
+    def clear_tool(self) -> None:
+        """Disarm whichever annotation tool is active (Escape, or after an edit)."""
+        checked = self.tool_group.checkedAction()
+        if checked is not None:
+            checked.setChecked(False)
 
     @Slot(bool)
     def _on_tool_toggled(self, _checked: bool) -> None:
@@ -679,6 +702,7 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
         self.persist_state()
+        self._save_geometry()
         self.renderer.shutdown()
         if self.doc is not None:
             self.doc.close()
