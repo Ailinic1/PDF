@@ -5,10 +5,11 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt, QTimer, Slot
-from PySide6.QtGui import QAction, QIcon, QKeySequence
+from PySide6.QtCore import QRectF, QSize, Qt, QTimer, Slot
+from PySide6.QtGui import QAction, QActionGroup, QIcon, QKeySequence
 from PySide6.QtWidgets import (
     QComboBox,
+    QDoubleSpinBox,
     QFileDialog,
     QLabel,
     QMainWindow,
@@ -21,12 +22,14 @@ from PySide6.QtWidgets import (
 )
 
 from . import APP_NAME, APP_VERSION
+from .commands import AddFreeText, UndoStack
 from .config import icon_path
 from .db import StateStore, ViewState
-from .document import PdfDocument, PdfError
+from .document import FREETEXT_FONTS, PdfDocument, PdfError, pymupdf
 from .render import PageRenderer
-from .theme import DARK
-from .viewer import MAX_ZOOM, MIN_ZOOM, PdfView
+from .theme import DEFAULT_TEXT_COLOR, TEXT_COLORS, to_pdf_rgb
+from .viewer import MAX_ZOOM, MIN_ZOOM, PdfView, Tool
+from .widgets import ColorSwatchButton
 
 log = logging.getLogger(__name__)
 
@@ -42,6 +45,7 @@ class MainWindow(QMainWindow):
         self.doc: PdfDocument | None = None
         self.renderer = PageRenderer(self)
         self.view = PdfView(self)
+        self.undo_stack = UndoStack(self)
         self._suppress_sync = False
 
         self.setWindowTitle(APP_NAME)
@@ -58,6 +62,9 @@ class MainWindow(QMainWindow):
 
         self.view.pageChanged.connect(self._on_page_changed)
         self.view.zoomChanged.connect(self._on_zoom_changed)
+        self.view.textCommitted.connect(self._on_text_committed)
+        self.undo_stack.pageDirty.connect(self._on_page_dirty)
+        self.undo_stack.changed.connect(self._update_undo_actions)
 
         self._flush_timer = QTimer(self)
         self._flush_timer.setInterval(STATE_FLUSH_MS)
@@ -73,6 +80,37 @@ class MainWindow(QMainWindow):
         self.act_open.setShortcut(QKeySequence.StandardKey.Open)
         self.act_open.setToolTip("Open a PDF (Ctrl+O)")
         self.act_open.triggered.connect(self.open_dialog)
+
+        self.act_save = QAction("Save", self)
+        self.act_save.setShortcut(QKeySequence.StandardKey.Save)
+        self.act_save.setToolTip("Save annotations into the PDF (Ctrl+S)")
+        self.act_save.triggered.connect(self.save)
+
+        self.act_save_as = QAction("Save as...", self)
+        self.act_save_as.setShortcut(QKeySequence.StandardKey.SaveAs)
+        self.act_save_as.triggered.connect(self.save_as)
+
+        self.act_undo = QAction("Undo", self)
+        self.act_undo.setShortcut(QKeySequence.StandardKey.Undo)
+        self.act_undo.triggered.connect(self.undo_stack.undo)
+
+        self.act_redo = QAction("Redo", self)
+        self.act_redo.setShortcuts(
+            [QKeySequence.StandardKey.Redo, QKeySequence("Ctrl+Shift+Z")]
+        )
+        self.act_redo.triggered.connect(self.undo_stack.redo)
+
+        self.act_text = QAction("Text", self)
+        self.act_text.setCheckable(True)
+        self.act_text.setShortcut(QKeySequence("T"))
+        self.act_text.setToolTip("Text tool: click a page to place a text box (T)")
+        self.act_text.toggled.connect(self._on_tool_toggled)
+
+        self.tool_group = QActionGroup(self)
+        self.tool_group.setExclusionPolicy(
+            QActionGroup.ExclusionPolicy.ExclusiveOptional
+        )
+        self.tool_group.addAction(self.act_text)
 
         self.act_zoom_in = QAction("Zoom in", self)
         self.act_zoom_in.setShortcuts([QKeySequence.StandardKey.ZoomIn, QKeySequence("Ctrl+=")])
@@ -105,6 +143,8 @@ class MainWindow(QMainWindow):
 
         self.act_about = QAction("About Emberleaf", self)
         self.act_about.triggered.connect(self._show_about)
+        for action in (self.act_save_as, self.act_about):
+            self.addAction(action)
 
     def _build_toolbar(self) -> None:
         bar = QToolBar("Main", self)
@@ -126,6 +166,7 @@ class MainWindow(QMainWindow):
         recent_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         bar.addWidget(recent_button)
 
+        bar.addAction(self.act_save)
         bar.addSeparator()
         bar.addAction(self.act_zoom_out)
 
@@ -159,6 +200,51 @@ class MainWindow(QMainWindow):
         self.page_total.setObjectName("pageTotal")
         bar.addWidget(self.page_total)
         bar.addAction(self.act_next)
+        bar.addSeparator()
+        bar.addAction(self.act_undo)
+        bar.addAction(self.act_redo)
+
+        self._build_annotate_toolbar()
+
+    def _build_annotate_toolbar(self) -> None:
+        bar = QToolBar("Annotate", self)
+        bar.setObjectName("annotateToolBar")
+        bar.setMovable(False)
+        bar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.addToolBarBreak()
+        self.addToolBar(bar)
+        self.annotate_toolbar = bar
+
+        bar.addAction(self.act_text)
+
+        self.font_box = QComboBox(self)
+        self.font_box.addItems(list(FREETEXT_FONTS))
+        self.font_box.setToolTip("Text font")
+        self.font_box.currentTextChanged.connect(self._push_text_style)
+        bar.addWidget(self.font_box)
+
+        self.size_spin = QDoubleSpinBox(self)
+        self.size_spin.setRange(6.0, 96.0)
+        self.size_spin.setDecimals(0)
+        self.size_spin.setSingleStep(1.0)
+        self.size_spin.setSuffix(" pt")
+        self.size_spin.setFixedWidth(76)
+        self.size_spin.setToolTip("Text size")
+        self.size_spin.valueChanged.connect(self._push_text_style)
+        bar.addWidget(self.size_spin)
+
+        self.text_color_button = ColorSwatchButton(
+            self.store.get_setting("text_color", DEFAULT_TEXT_COLOR) or DEFAULT_TEXT_COLOR,
+            TEXT_COLORS,
+            "Text colour",
+            self,
+        )
+        self.text_color_button.colorChanged.connect(self._push_text_style)
+        bar.addWidget(self.text_color_button)
+
+        self.font_box.setCurrentText(self.store.get_setting("text_font", "Helvetica"))
+        self.size_spin.setValue(float(self.store.get_setting("text_size", "14") or 14))
+        self._push_text_style()
 
     def _build_statusbar(self) -> None:
         self.status_file = QLabel("No document", self)
@@ -184,6 +270,8 @@ class MainWindow(QMainWindow):
         if not path.is_file():
             QMessageBox.warning(self, APP_NAME, f"No such file:\n{path}")
             return False
+        if not self.maybe_save():
+            return False
         self.persist_state()
         try:
             doc = PdfDocument(path)
@@ -194,6 +282,7 @@ class MainWindow(QMainWindow):
         if self.doc is not None:
             self.doc.close()
         self.doc = doc
+        self.undo_stack.clear()
         self.renderer.set_document(doc)
         self.view.set_document(doc, self.renderer)
 
@@ -255,16 +344,150 @@ class MainWindow(QMainWindow):
             action.setToolTip(path)
             action.triggered.connect(lambda _checked=False, target=path: self.open_path(target))
 
+    # -- tools --------------------------------------------------------------
+
+    @Slot()
+    def _push_text_style(self) -> None:
+        """Send the toolbar's font settings to the view (and any open text box)."""
+        family = self.font_box.currentText() or "Helvetica"
+        size = self.size_spin.value()
+        color = self.text_color_button.color()
+        self.view.set_text_style(size, color, family)
+        self.store.set_setting("text_font", family)
+        self.store.set_setting("text_size", str(int(size)))
+        self.store.set_setting("text_color", color)
+
+    @Slot(bool)
+    def _on_tool_toggled(self, _checked: bool) -> None:
+        checked = self.tool_group.checkedAction()
+        if checked is self.act_text:
+            self.view.set_tool(Tool.TEXT)
+            self.status_right.setText("Text tool: click a page to place a text box")
+        else:
+            self.view.set_tool(Tool.NONE)
+            self.status_right.setText("")
+
+    @Slot(int, QRectF, str, float, str, str)
+    def _on_text_committed(
+        self, pno: int, rect: QRectF, text: str, fontsize: float, color: str, fontname: str
+    ) -> None:
+        if self.doc is None:
+            return
+        # Pad the rectangle a little: PyMuPDF insets FreeText content, and a rect that
+        # exactly matches the typed block can clip the final line.
+        pad = max(4.0, fontsize * 0.45)
+        box = pymupdf.Rect(
+            rect.left() - 2.0,
+            rect.top() - 2.0,
+            rect.right() + pad,
+            rect.bottom() + pad,
+        )
+        self.undo_stack.push(
+            AddFreeText(
+                doc=self.doc,
+                pno=pno,
+                rect=box,
+                text=text,
+                fontsize=float(fontsize),
+                color=to_pdf_rgb(color),
+                fontname=fontname,
+            )
+        )
+        self.status_right.setText(f"Text added on page {pno + 1}")
+
+    @Slot(int)
+    def _on_page_dirty(self, pno: int) -> None:
+        self.view.invalidate_page(pno)
+        self._update_title()
+        self._update_enabled()
+
+    @Slot()
+    def _update_undo_actions(self) -> None:
+        self.act_undo.setEnabled(self.undo_stack.can_undo)
+        self.act_redo.setEnabled(self.undo_stack.can_redo)
+        self.act_undo.setText(self.undo_stack.undo_label)
+        self.act_redo.setText(self.undo_stack.redo_label)
+
+    # -- saving -------------------------------------------------------------
+
+    @Slot()
+    def save(self) -> bool:
+        if self.doc is None:
+            return False
+        if self.doc.path is None:
+            return self.save_as()
+        return self._write(self.doc.path)
+
+    @Slot()
+    def save_as(self) -> bool:
+        if self.doc is None:
+            return False
+        suggested = str(self.doc.path or Path.home() / "untitled.pdf")
+        path, _filter = QFileDialog.getSaveFileName(
+            self, "Save PDF as", suggested, "PDF documents (*.pdf)"
+        )
+        if not path:
+            return False
+        if not path.lower().endswith(".pdf"):
+            path += ".pdf"
+        return self._write(path)
+
+    def _write(self, path: str | Path) -> bool:
+        assert self.doc is not None
+        try:
+            xrefs_kept = self.doc.save(path)
+        except PdfError as exc:
+            QMessageBox.critical(self, APP_NAME, f"Could not save:\n{exc}")
+            return False
+        if not xrefs_kept:
+            # A full rewrite may renumber objects, so xref-keyed history is no longer
+            # safe to replay.
+            self.undo_stack.clear()
+        self.renderer.invalidate()
+        self.view.viewport().update()
+        self.persist_state()
+        self._update_title()
+        self._update_enabled()
+        mode = "incremental" if xrefs_kept else "rewritten"
+        self.status_right.setText(f"Saved ({mode})")
+        self.status_file.setText(str(self.doc.path))
+        return True
+
+    def maybe_save(self) -> bool:
+        """Ask about unsaved annotations. Returns False to abort the pending action."""
+        if self.doc is None or not self.doc.dirty:
+            return True
+        answer = QMessageBox.question(
+            self,
+            APP_NAME,
+            f"{self.doc.display_name} has unsaved annotations.",
+            QMessageBox.StandardButton.Save
+            | QMessageBox.StandardButton.Discard
+            | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Save,
+        )
+        if answer == QMessageBox.StandardButton.Save:
+            return self.save()
+        return answer == QMessageBox.StandardButton.Discard
+
     # -- ui sync ------------------------------------------------------------
 
     def _update_title(self) -> None:
         if self.doc is None:
             self.setWindowTitle(APP_NAME)
             return
-        self.setWindowTitle(f"{self.doc.display_name} - {APP_NAME}")
+        marker = "* " if self.doc.dirty else ""
+        self.setWindowTitle(f"{marker}{self.doc.display_name} - {APP_NAME}")
 
     def _update_enabled(self) -> None:
         has_doc = self.doc is not None
+        self.act_save.setEnabled(has_doc and self.doc.dirty)
+        self.act_save_as.setEnabled(has_doc)
+        self.act_text.setEnabled(has_doc)
+        self.font_box.setEnabled(has_doc)
+        self.size_spin.setEnabled(has_doc)
+        self.text_color_button.setEnabled(has_doc)
+        self._update_undo_actions()
         for action in (
             self.act_zoom_in,
             self.act_zoom_out,
@@ -352,6 +575,9 @@ class MainWindow(QMainWindow):
     # -- shutdown -----------------------------------------------------------
 
     def closeEvent(self, event) -> None:
+        if not self.maybe_save():
+            event.ignore()
+            return
         self.persist_state()
         self.renderer.shutdown()
         if self.doc is not None:

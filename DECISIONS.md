@@ -33,3 +33,28 @@ non-interactively.
 - **Zoom *mode* is stored, not just the zoom factor**, so a document read in fit-width
   reopens in fit-width at the new window size rather than at a stale pixel zoom.
 - State is flushed every 4 s and on close, so a crash loses at most a few seconds.
+
+## Text annotations
+
+- **Real `FreeText` annotations**, created with `page.add_freetext_annot` and
+  `annot.update()` so an appearance stream is generated. Verified by rendering the saved
+  file with a *fresh* PyMuPDF reader and checking the ink colour actually appears, which
+  is what other viewers (Xreader, evince) do.
+- **Only the three PDF base fonts** (Helvetica, Times, Courier) are offered. They need no
+  font embedding, so files stay small and render identically everywhere.
+- **Tool options live in a second toolbar**, not inside the pop-up text box. The box stays
+  a plain text area, and changing the size/colour/font while it is open restyles it live,
+  so it remains WYSIWYG without duplicating controls.
+- **The annotation rectangle is derived from where the text area actually ended up** on
+  screen (not from the raw click), so a box that was nudged inwards to stay on screen
+  still lands where the user saw it. The rectangle is padded by ~0.45 em because PyMuPDF
+  insets FreeText content and an exact-fit rectangle clips the last line.
+
+## Undo/redo and saving
+
+- **Undo is xref-keyed**: each command remembers the object number it created and deletes
+  it to undo. Xrefs survive *incremental* saves, which is what in-place `Save` uses.
+- **A full rewrite clears the undo stack.** `Save as` (and any in-place save that cannot
+  be incremental) runs with `garbage=3`, which may renumber objects, so replaying old
+  xrefs would be unsafe. After such a save the document is re-opened from the file just
+  written, keeping later in-place saves incremental.

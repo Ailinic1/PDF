@@ -10,13 +10,14 @@ from __future__ import annotations
 import logging
 from enum import Enum
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QPointF, QRectF, QSizeF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter, QPen, QTransform, QWheelEvent
 from PySide6.QtWidgets import QGraphicsItem, QGraphicsScene, QGraphicsView
 
-from .document import PdfDocument
+from .document import FREETEXT_FONTS, PdfDocument
 from .render import PageRenderer
-from .theme import DARK
+from .textbox import TextBoxEditor
+from .theme import DARK, DEFAULT_TEXT_COLOR
 
 log = logging.getLogger(__name__)
 
@@ -88,8 +89,8 @@ class PdfView(QGraphicsView):
 
     pageChanged = Signal(int)
     zoomChanged = Signal(float)
-    #: Emitted when the armed tool wants the window to act on a page position.
-    textRequested = Signal(int, QPointF)
+    #: ``(page, rect, text, fontsize, colour hex, PDF base font)``
+    textCommitted = Signal(int, QRectF, str, float, str, str)
     highlightRequested = Signal(int, list)
 
     def __init__(self, parent=None):
@@ -103,6 +104,10 @@ class PdfView(QGraphicsView):
         self._fit_mode = "none"
         self._current_page = 0
         self._tool = Tool.NONE
+        self.text_fontsize = 14.0
+        self.text_color = DEFAULT_TEXT_COLOR
+        self.text_family = "Helvetica"
+        self._text_page: int | None = None
 
         self.setScene(QGraphicsScene(self))
         self.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.TextAntialiasing)
@@ -116,6 +121,10 @@ class PdfView(QGraphicsView):
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.apply_colors(self.colors)
+
+        self._editor = TextBoxEditor(self.viewport())
+        self._editor.committed.connect(self._finish_text)
+        self._editor.cancelled.connect(self.cancel_text)
 
         self._settle = QTimer(self)
         self._settle.setSingleShot(True)
@@ -315,6 +324,8 @@ class PdfView(QGraphicsView):
         return self._tool
 
     def set_tool(self, tool: Tool) -> None:
+        if tool is not Tool.TEXT:
+            self.cancel_text()
         self._tool = tool
         if tool is Tool.NONE:
             self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
@@ -341,7 +352,62 @@ class PdfView(QGraphicsView):
         """Viewport pixel -> PDF user-space point within ``item``'s page."""
         return item.mapFromScene(self.mapToScene(viewport_pos))
 
+    # -- text tool ----------------------------------------------------------
+
+    @property
+    def text_editor_active(self) -> bool:
+        return self._text_page is not None
+
+    def set_text_style(self, fontsize: float, color: str, family: str) -> None:
+        self.text_fontsize = float(fontsize)
+        self.text_color = color
+        self.text_family = family
+        if self.text_editor_active:
+            self._editor.apply_style(fontsize, color, family)
+
+    def begin_text(self, item: PageItem, viewport_pos) -> None:
+        """Open an editable text box with its first character at the click point."""
+        self._text_page = item.pno
+        self._editor.begin(
+            viewport_pos, self._zoom, self.text_fontsize, self.text_color, self.text_family
+        )
+
+    def cancel_text(self) -> None:
+        self._text_page = None
+        self._editor.finish()
+
+    def _finish_text(self, text: str) -> None:
+        pno = self._text_page
+        if pno is None or not (0 <= pno < len(self._items)):
+            self.cancel_text()
+            return
+        # Derive the annotation rectangle from where the text area actually ended up,
+        # so a box nudged away from the viewport edge still lands where the user sees it.
+        area = self._editor.text_area_rect()
+        item = self._items[pno]
+        origin = item.mapFromScene(self.mapToScene(area.topLeft()))
+        size = QSizeF(area.width() / self._zoom, area.height() / self._zoom)
+        self.cancel_text()
+        fontname = FREETEXT_FONTS.get(self.text_family, "helv")
+        self.textCommitted.emit(
+            pno,
+            QRectF(origin, size),
+            text,
+            float(self.text_fontsize),
+            self.text_color,
+            fontname,
+        )
+
     # -- events -------------------------------------------------------------
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self._tool is Tool.TEXT:
+            item = self.page_item_at(event.position().toPoint())
+            if item is not None:
+                self.begin_text(item, event.position().toPoint())
+                event.accept()
+                return
+        super().mousePressEvent(event)
 
     def wheelEvent(self, event: QWheelEvent) -> None:
         if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
