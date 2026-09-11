@@ -14,10 +14,10 @@ from PySide6.QtCore import QPointF, QRectF, QSizeF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter, QPen, QTransform, QWheelEvent
 from PySide6.QtWidgets import QGraphicsItem, QGraphicsScene, QGraphicsView
 
-from .document import FREETEXT_FONTS, PdfDocument
+from .document import FREETEXT_FONTS, PdfDocument, pymupdf
 from .render import PageRenderer
 from .textbox import TextBoxEditor
-from .theme import DARK, DEFAULT_TEXT_COLOR
+from .theme import DARK, DEFAULT_HIGHLIGHT_COLOR, DEFAULT_TEXT_COLOR
 
 log = logging.getLogger(__name__)
 
@@ -108,6 +108,10 @@ class PdfView(QGraphicsView):
         self.text_color = DEFAULT_TEXT_COLOR
         self.text_family = "Helvetica"
         self._text_page: int | None = None
+        self.highlight_color = DEFAULT_HIGHLIGHT_COLOR
+        self._hl_page: int | None = None
+        self._hl_start = QPointF()
+        self._hl_rects: list[QRectF] = []
 
         self.setScene(QGraphicsScene(self))
         self.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.TextAntialiasing)
@@ -315,7 +319,18 @@ class PdfView(QGraphicsView):
     # -- overlays (annotation tools hook in here) ---------------------------
 
     def paint_overlays(self, painter: QPainter, pno: int, rect: QRectF) -> None:
-        """Hook for tool previews drawn on top of the rasterised page."""
+        """Draw the live highlight preview over the rasterised page."""
+        if pno != self._hl_page or not self._hl_rects:
+            return
+        painter.save()
+        # Multiply is what makes the preview read like a marker pen: the paper takes
+        # the colour while the text underneath stays legible.
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Multiply)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(self.highlight_color))
+        for preview in self._hl_rects:
+            painter.drawRect(preview.intersected(rect))
+        painter.restore()
 
     # -- tools --------------------------------------------------------------
 
@@ -326,6 +341,8 @@ class PdfView(QGraphicsView):
     def set_tool(self, tool: Tool) -> None:
         if tool is not Tool.TEXT:
             self.cancel_text()
+        if tool is not Tool.HIGHLIGHT:
+            self._end_highlight(commit=False)
         self._tool = tool
         if tool is Tool.NONE:
             self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
@@ -398,16 +415,82 @@ class PdfView(QGraphicsView):
             fontname,
         )
 
+    # -- highlight tool -----------------------------------------------------
+
+    def set_highlight_color(self, color: str) -> None:
+        self.highlight_color = color
+
+    def _clamp_to_page(self, item: PageItem, point: QPointF) -> QPointF:
+        page = item.boundingRect()
+        return QPointF(
+            min(max(point.x(), page.left()), page.right()),
+            min(max(point.y(), page.top()), page.bottom()),
+        )
+
+    def _update_highlight(self, viewport_pos) -> None:
+        """Recompute the snapped selection for the current drag."""
+        if self._hl_page is None or self._doc is None:
+            return
+        item = self._items[self._hl_page]
+        end = self._clamp_to_page(item, item.mapFromScene(self.mapToScene(viewport_pos)))
+        rects = self._doc.snap_selection(
+            self._hl_page,
+            pymupdf.Point(self._hl_start.x(), self._hl_start.y()),
+            pymupdf.Point(end.x(), end.y()),
+        )
+        if rects:
+            self._hl_rects = [QRectF(r.x0, r.y0, r.width, r.height) for r in rects]
+        else:
+            # No text near the drag (scanned page): fall back to the swept rectangle.
+            self._hl_rects = [QRectF(self._hl_start, end).normalized()]
+        item.update()
+
+    def _end_highlight(self, commit: bool) -> None:
+        pno, rects = self._hl_page, list(self._hl_rects)
+        self._hl_page = None
+        self._hl_rects = []
+        if pno is not None and 0 <= pno < len(self._items):
+            self._items[pno].update()
+        if commit and pno is not None and rects:
+            self.highlightRequested.emit(pno, rects)
+
     # -- events -------------------------------------------------------------
 
     def mousePressEvent(self, event) -> None:
-        if event.button() == Qt.MouseButton.LeftButton and self._tool is Tool.TEXT:
-            item = self.page_item_at(event.position().toPoint())
-            if item is not None:
-                self.begin_text(item, event.position().toPoint())
-                event.accept()
-                return
+        if event.button() == Qt.MouseButton.LeftButton:
+            position = event.position().toPoint()
+            if self._tool is Tool.TEXT:
+                item = self.page_item_at(position)
+                if item is not None:
+                    self.begin_text(item, position)
+                    event.accept()
+                    return
+            elif self._tool is Tool.HIGHLIGHT:
+                item = self.page_item_at(position)
+                if item is not None:
+                    self._hl_page = item.pno
+                    self._hl_start = self._clamp_to_page(
+                        item, item.mapFromScene(self.mapToScene(position))
+                    )
+                    self._hl_rects = []
+                    event.accept()
+                    return
         super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._hl_page is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            self._update_highlight(event.position().toPoint())
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if self._hl_page is not None and event.button() == Qt.MouseButton.LeftButton:
+            self._update_highlight(event.position().toPoint())
+            self._end_highlight(commit=True)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
     def wheelEvent(self, event: QWheelEvent) -> None:
         if event.modifiers() & Qt.KeyboardModifier.ControlModifier:

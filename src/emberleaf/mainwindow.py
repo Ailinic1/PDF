@@ -22,12 +22,18 @@ from PySide6.QtWidgets import (
 )
 
 from . import APP_NAME, APP_VERSION
-from .commands import AddFreeText, UndoStack
+from .commands import AddFreeText, AddHighlight, UndoStack
 from .config import icon_path
 from .db import StateStore, ViewState
 from .document import FREETEXT_FONTS, PdfDocument, PdfError, pymupdf
 from .render import PageRenderer
-from .theme import DEFAULT_TEXT_COLOR, TEXT_COLORS, to_pdf_rgb
+from .theme import (
+    DEFAULT_HIGHLIGHT_COLOR,
+    DEFAULT_TEXT_COLOR,
+    HIGHLIGHT_COLORS,
+    TEXT_COLORS,
+    to_pdf_rgb,
+)
 from .viewer import MAX_ZOOM, MIN_ZOOM, PdfView, Tool
 from .widgets import ColorSwatchButton
 
@@ -63,6 +69,7 @@ class MainWindow(QMainWindow):
         self.view.pageChanged.connect(self._on_page_changed)
         self.view.zoomChanged.connect(self._on_zoom_changed)
         self.view.textCommitted.connect(self._on_text_committed)
+        self.view.highlightRequested.connect(self._on_highlight_requested)
         self.undo_stack.pageDirty.connect(self._on_page_dirty)
         self.undo_stack.changed.connect(self._update_undo_actions)
 
@@ -106,11 +113,18 @@ class MainWindow(QMainWindow):
         self.act_text.setToolTip("Text tool: click a page to place a text box (T)")
         self.act_text.toggled.connect(self._on_tool_toggled)
 
+        self.act_highlight = QAction("Highlight", self)
+        self.act_highlight.setCheckable(True)
+        self.act_highlight.setShortcut(QKeySequence("H"))
+        self.act_highlight.setToolTip("Highlight tool: drag across text to highlight it (H)")
+        self.act_highlight.toggled.connect(self._on_tool_toggled)
+
         self.tool_group = QActionGroup(self)
         self.tool_group.setExclusionPolicy(
             QActionGroup.ExclusionPolicy.ExclusiveOptional
         )
         self.tool_group.addAction(self.act_text)
+        self.tool_group.addAction(self.act_highlight)
 
         self.act_zoom_in = QAction("Zoom in", self)
         self.act_zoom_in.setShortcuts([QKeySequence.StandardKey.ZoomIn, QKeySequence("Ctrl+=")])
@@ -242,9 +256,23 @@ class MainWindow(QMainWindow):
         self.text_color_button.colorChanged.connect(self._push_text_style)
         bar.addWidget(self.text_color_button)
 
+        bar.addSeparator()
+        bar.addAction(self.act_highlight)
+
+        self.highlight_color_button = ColorSwatchButton(
+            self.store.get_setting("highlight_color", DEFAULT_HIGHLIGHT_COLOR)
+            or DEFAULT_HIGHLIGHT_COLOR,
+            HIGHLIGHT_COLORS,
+            "Highlight colour",
+            self,
+        )
+        self.highlight_color_button.colorChanged.connect(self._push_highlight_style)
+        bar.addWidget(self.highlight_color_button)
+
         self.font_box.setCurrentText(self.store.get_setting("text_font", "Helvetica"))
         self.size_spin.setValue(float(self.store.get_setting("text_size", "14") or 14))
         self._push_text_style()
+        self._push_highlight_style()
 
     def _build_statusbar(self) -> None:
         self.status_file = QLabel("No document", self)
@@ -357,12 +385,21 @@ class MainWindow(QMainWindow):
         self.store.set_setting("text_size", str(int(size)))
         self.store.set_setting("text_color", color)
 
+    @Slot()
+    def _push_highlight_style(self) -> None:
+        color = self.highlight_color_button.color()
+        self.view.set_highlight_color(color)
+        self.store.set_setting("highlight_color", color)
+
     @Slot(bool)
     def _on_tool_toggled(self, _checked: bool) -> None:
         checked = self.tool_group.checkedAction()
         if checked is self.act_text:
             self.view.set_tool(Tool.TEXT)
             self.status_right.setText("Text tool: click a page to place a text box")
+        elif checked is self.act_highlight:
+            self.view.set_tool(Tool.HIGHLIGHT)
+            self.status_right.setText("Highlight tool: drag across text to highlight")
         else:
             self.view.set_tool(Tool.NONE)
             self.status_right.setText("")
@@ -394,6 +431,28 @@ class MainWindow(QMainWindow):
             )
         )
         self.status_right.setText(f"Text added on page {pno + 1}")
+
+    @Slot(int, list)
+    def _on_highlight_requested(self, pno: int, rects: list) -> None:
+        if self.doc is None or not rects:
+            return
+        boxes = [
+            pymupdf.Rect(r.left(), r.top(), r.right(), r.bottom())
+            for r in rects
+            if r.width() > 0.5 and r.height() > 0.5
+        ]
+        if not boxes:
+            return
+        self.undo_stack.push(
+            AddHighlight(
+                doc=self.doc,
+                pno=pno,
+                rects=boxes,
+                color=to_pdf_rgb(self.highlight_color_button.color()),
+            )
+        )
+        lines = "line" if len(boxes) == 1 else "lines"
+        self.status_right.setText(f"Highlighted {len(boxes)} {lines} on page {pno + 1}")
 
     @Slot(int)
     def _on_page_dirty(self, pno: int) -> None:
@@ -484,6 +543,8 @@ class MainWindow(QMainWindow):
         self.act_save.setEnabled(has_doc and self.doc.dirty)
         self.act_save_as.setEnabled(has_doc)
         self.act_text.setEnabled(has_doc)
+        self.act_highlight.setEnabled(has_doc)
+        self.highlight_color_button.setEnabled(has_doc)
         self.font_box.setEnabled(has_doc)
         self.size_spin.setEnabled(has_doc)
         self.text_color_button.setEnabled(has_doc)

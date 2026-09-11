@@ -58,3 +58,20 @@ non-interactively.
   be incremental) runs with `garbage=3`, which may renumber objects, so replaying old
   xrefs would be unsafe. After such a save the document is re-opened from the file just
   written, keeping later in-place saves incremental.
+
+## Highlighting
+
+- **Snapping works on whole words in reading order.** The word nearest each end of the
+  drag is located, every word between them is taken, and those words are merged into one
+  rectangle *per line*. That is what makes a multi-line sweep look like a marker pen: the
+  spaces between words get covered, and the top and bottom hug the text lines rather than
+  the arbitrary y positions where the mouse happened to be.
+- **Vertical distance is weighted 4x** when finding the nearest word, so a drag slightly
+  above a line snaps to the line being pointed at rather than the one above it.
+- **Pages with no text fall back to the swept rectangle.** Scanned documents have nothing
+  to snap to, and a translucent box is more useful than refusing to highlight.
+- **A drag is confined to the page it started on.** Cross-page selection would need a
+  global reading order across pages for little benefit in a lightweight reader; the end
+  point is clamped to the starting page instead.
+- **The live preview uses `CompositionMode_Multiply`**, matching how the saved PDF
+  highlight composites, so the preview looks like the result.
