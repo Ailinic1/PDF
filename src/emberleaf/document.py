@@ -19,8 +19,33 @@ log = logging.getLogger(__name__)
 #: Base fonts guaranteed to be present in every PDF consumer, keyed by UI label.
 FREETEXT_FONTS = {"Helvetica": "helv", "Times": "tiro", "Courier": "cour"}
 
+#: Reverse lookup from the short PDF base-font name back to the UI label.
+FONT_LABELS = {short: label for label, short in FREETEXT_FONTS.items()}
+
+#: Line height as a multiple of the font size, matching MuPDF's FreeText layout.
+LINE_FACTOR = 1.2
+#: Padding MuPDF leaves inside a FreeText rectangle, in points.
+TEXT_INSET = 3.0
+
 #: Words closer than this (in points) to the drag point are treated as "hit".
 _SNAP_SLOP = 36.0
+
+
+@dataclass(frozen=True)
+class TextAnnot:
+    """A FreeText annotation, as Emberleaf's canvas needs to know it."""
+
+    xref: int
+    pno: int
+    rect: "pymupdf.Rect"
+    text: str
+    fontsize: float
+    fontname: str
+    color: tuple[float, float, float]
+
+    @property
+    def font_label(self) -> str:
+        return FONT_LABELS.get(self.fontname, "Helvetica")
 
 
 @dataclass(frozen=True)
@@ -29,6 +54,81 @@ class LineSpan:
 
     rect: "pymupdf.Rect"
     text: str
+
+
+def wrap_text(text: str, width: float, fontname: str, fontsize: float) -> list[str]:
+    """Greedily wrap ``text`` to ``width`` points, the way MuPDF lays FreeText out.
+
+    Used to work out how tall a text box has to be; MuPDF itself does not clip
+    overflowing FreeText, it just spills past the rectangle, so Emberleaf sizes the
+    rectangle to the content instead.
+    """
+    usable = max(width - 2 * TEXT_INSET, 1.0)
+    lines: list[str] = []
+    for paragraph in text.split("\n"):
+        if not paragraph:
+            lines.append("")
+            continue
+        current = ""
+        for word in paragraph.split(" "):
+            candidate = f"{current} {word}" if current else word
+            if pymupdf.get_text_length(candidate, fontname=fontname, fontsize=fontsize) <= usable:
+                current = candidate
+                continue
+            if current:
+                lines.append(current)
+            # A single word too wide for the box: break it character by character.
+            while pymupdf.get_text_length(word, fontname=fontname, fontsize=fontsize) > usable:
+                cut = len(word)
+                while cut > 1 and (
+                    pymupdf.get_text_length(word[:cut], fontname=fontname, fontsize=fontsize)
+                    > usable
+                ):
+                    cut -= 1
+                lines.append(word[:cut])
+                word = word[cut:]
+            current = word
+        lines.append(current)
+    return lines or [""]
+
+
+def required_height(text: str, width: float, fontname: str, fontsize: float) -> float:
+    """Height in points a FreeText rectangle needs to hold ``text`` at ``width``."""
+    lines = wrap_text(text, width, fontname, fontsize)
+    return len(lines) * fontsize * LINE_FACTOR + 2 * TEXT_INSET
+
+
+def parse_da(da: str) -> tuple[str, float, tuple[float, float, float]]:
+    """Pull the font, size and colour out of a PDF default-appearance string.
+
+    A ``/DA`` looks like ``1 0.43 0 rg /Helv 11 Tf``. Parsing it means Emberleaf can
+    edit FreeText annotations written by any application, not just its own.
+    """
+    fontname, fontsize, color = "helv", 12.0, (0.0, 0.0, 0.0)
+    tokens = (da or "").split()
+    for index, token in enumerate(tokens):
+        if token == "Tf" and index >= 2:
+            raw = tokens[index - 2].lstrip("/").lower()
+            for short in FREETEXT_FONTS.values():
+                if raw.startswith(short) or (short == "tiro" and raw.startswith("times")):
+                    fontname = short
+                    break
+            try:
+                fontsize = float(tokens[index - 1])
+            except ValueError:
+                pass
+        elif token == "rg" and index >= 3:
+            try:
+                color = tuple(float(v) for v in tokens[index - 3 : index])
+            except ValueError:
+                pass
+        elif token == "g" and index >= 1:
+            try:
+                grey = float(tokens[index - 1])
+                color = (grey, grey, grey)
+            except ValueError:
+                pass
+    return fontname, max(fontsize, 1.0), color
 
 
 class PdfError(RuntimeError):
@@ -47,6 +147,7 @@ class PdfDocument:
         self.lock = threading.RLock()
         self.path: Path | None = Path(path).resolve() if path else None
         self._words: dict[int, list[tuple]] = {}
+        self._text_annots: dict[int, list[TextAnnot]] = {}
         self.dirty = False
         try:
             if self.path is None:
@@ -212,6 +313,97 @@ class PdfDocument:
                     return True
         return False
 
+    def text_annots(self, pno: int) -> list[TextAnnot]:
+        """Every FreeText annotation on a page, newest last. Cached per page."""
+        cached = self._text_annots.get(pno)
+        if cached is not None:
+            return cached
+        found: list[TextAnnot] = []
+        with self.lock:
+            page = self.doc[pno]  # keep the page alive: annots are bound to it
+            for annot in page.annots():
+                if annot.type[1] != "FreeText":
+                    continue
+                da = self.doc.xref_get_key(annot.xref, "DA")
+                fontname, fontsize, color = parse_da(da[1] if da and da[0] == "string" else "")
+                found.append(
+                    TextAnnot(
+                        xref=annot.xref,
+                        pno=pno,
+                        rect=pymupdf.Rect(annot.rect),
+                        text=annot.info.get("content", ""),
+                        fontsize=fontsize,
+                        fontname=fontname,
+                        color=color,
+                    )
+                )
+        self._text_annots[pno] = found
+        return found
+
+    def text_annot_at(self, pno: int, point: "pymupdf.Point") -> TextAnnot | None:
+        """Topmost text box containing ``point``; later annotations win."""
+        for annot in reversed(self.text_annots(pno)):
+            if annot.rect.contains(point):
+                return annot
+        return None
+
+    def find_text_annot(self, pno: int, xref: int) -> TextAnnot | None:
+        return next((a for a in self.text_annots(pno) if a.xref == xref), None)
+
+    def update_freetext(
+        self,
+        pno: int,
+        xref: int,
+        rect: "pymupdf.Rect | None" = None,
+        text: str | None = None,
+        fontsize: float | None = None,
+        color: tuple[float, float, float] | None = None,
+        fontname: str | None = None,
+    ) -> bool:
+        """Modify an existing FreeText in place and regenerate its appearance.
+
+        Everything left as ``None`` keeps its current value. Returns whether the
+        annotation was found.
+        """
+        current = self.find_text_annot(pno, xref)
+        if current is None:
+            return False
+        new_rect = pymupdf.Rect(rect) if rect is not None else pymupdf.Rect(current.rect)
+        new_text = current.text if text is None else text
+        new_size = current.fontsize if fontsize is None else float(fontsize)
+        new_font = current.fontname if fontname is None else fontname
+        new_color = current.color if color is None else color
+
+        with self.lock:
+            page = self.doc[pno]
+            target = next((a for a in page.annots() if a.xref == xref), None)
+            if target is None:
+                return False
+            target.set_rect(new_rect)
+            if text is not None:
+                target.set_info(content=new_text)
+            target.update(fontsize=new_size, fontname=new_font, text_color=new_color)
+            self._touch(pno)
+        return True
+
+    def fit_text_rect(
+        self,
+        rect: "pymupdf.Rect",
+        text: str,
+        fontsize: float,
+        fontname: str,
+        grow_only: bool = True,
+    ) -> "pymupdf.Rect":
+        """Grow ``rect`` downwards so the wrapped text fits inside it.
+
+        MuPDF lets overflowing FreeText spill past its rectangle rather than clipping,
+        which looks broken once the box is selected, so the box is always sized to hold
+        its content.
+        """
+        needed = required_height(text, rect.width, fontname, fontsize)
+        height = max(rect.height, needed) if grow_only else needed
+        return pymupdf.Rect(rect.x0, rect.y0, rect.x1, rect.y0 + height)
+
     def annot_count(self, pno: int) -> int:
         with self.lock:
             return sum(1 for _ in self.doc[pno].annots())
@@ -219,6 +411,7 @@ class PdfDocument:
     def _touch(self, pno: int) -> None:
         self.dirty = True
         self._words.pop(pno, None)
+        self._text_annots.pop(pno, None)
 
     # -- saving -------------------------------------------------------------
 

@@ -72,6 +72,7 @@ class TextBoxEditor(QFrame):
         QShortcut(QKeySequence("Esc"), self, self._cancel)
 
         self._zoom = 1.0
+        self._min_height = 0
         self.hide()
 
     # -- lifecycle ----------------------------------------------------------
@@ -83,17 +84,32 @@ class TextBoxEditor(QFrame):
         fontsize: float,
         color: str,
         font_family: str,
+        text: str = "",
+        size_px: tuple[int, int] | None = None,
     ) -> None:
-        """Show the editor with its text area's top-left at ``viewport_point``."""
+        """Show the editor with its text area's top-left at ``viewport_point``.
+
+        ``size_px`` sizes the text area to an existing box (or to a rectangle the user
+        just dragged out); without it the box takes a comfortable default width.
+        ``text`` pre-fills it when an existing annotation is being edited.
+        """
         self._zoom = max(zoom, 0.01)
-        self.edit.clear()
-        self.apply_style(fontsize, color, font_family)
+        self.btn_ok.setText("Save" if text else "Place")
 
         viewport = self.parentWidget()
-        width = int(round(DEFAULT_WIDTH_PT * self._zoom))
-        width = max(MIN_WIDGET_WIDTH, min(width, viewport.width() - 24))
+        if size_px is not None:
+            width, self._min_height = size_px
+        else:
+            width = int(round(DEFAULT_WIDTH_PT * self._zoom))
+            self._min_height = 0
+        width = max(MIN_WIDGET_WIDTH, min(int(width), viewport.width() - 24))
         self.setFixedWidth(width)
-        self._fit_height()
+
+        self.edit.setPlainText(text)
+        self.apply_style(fontsize, color, font_family)
+        cursor = self.edit.textCursor()
+        cursor.movePosition(cursor.MoveOperation.End)
+        self.edit.setTextCursor(cursor)
 
         self.show()  # realise the layout so the text-area offset is known
         offset = self.edit.mapTo(self, self.edit.rect().topLeft())
@@ -127,14 +143,19 @@ class TextBoxEditor(QFrame):
     def finish(self) -> None:
         self.hide()
         self.edit.clear()
+        self._min_height = 0
 
     # -- internals ----------------------------------------------------------
 
     def _fit_height(self) -> None:
+        """Grow the text area to its content, never below the box being edited."""
         metrics = self.edit.fontMetrics()
         line_height = max(metrics.lineSpacing(), 8)
-        lines = max(MIN_LINES, min(self.edit.document().blockCount() + 1, MAX_LINES))
-        self.edit.setFixedHeight(lines * line_height + 8)
+        # documentLayout height accounts for wrapped lines, not just paragraphs.
+        wrapped = self.edit.document().documentLayout().documentSize().height()
+        lines = max(MIN_LINES, min(int(wrapped / line_height) + 1, MAX_LINES))
+        height = max(lines * line_height + 8, self._min_height)
+        self.edit.setFixedHeight(int(height))
         self.adjustSize()
         self.setFixedWidth(self.width())
 

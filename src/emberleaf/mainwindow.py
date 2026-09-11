@@ -6,7 +6,7 @@ import logging
 from pathlib import Path
 
 from PySide6.QtCore import QRectF, QSize, Qt, QTimer, Slot
-from PySide6.QtGui import QAction, QActionGroup, QIcon, QKeySequence
+from PySide6.QtGui import QAction, QActionGroup, QColor, QIcon, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -24,7 +24,14 @@ from PySide6.QtWidgets import (
 )
 
 from . import APP_NAME, APP_VERSION
-from .commands import AddFreeText, AddHighlight, UndoStack
+from .commands import (
+    AddFreeText,
+    AddHighlight,
+    AnnotRef,
+    DeleteFreeText,
+    UndoStack,
+    UpdateFreeText,
+)
 from .config import icon_path
 from .db import StateStore, ViewState
 from .document import FREETEXT_FONTS, PdfDocument, PdfError, pymupdf
@@ -77,6 +84,10 @@ class MainWindow(QMainWindow):
         self.view.textCommitted.connect(self._on_text_committed)
         self.view.highlightRequested.connect(self._on_highlight_requested)
         self.view.toolCleared.connect(self.clear_tool)
+        self.view.selectionChanged.connect(self._on_selection_changed)
+        self.view.annotGeometryChanged.connect(self._on_annot_geometry_changed)
+        self.view.annotTextChanged.connect(self._on_annot_text_changed)
+        self.view.annotDeleteRequested.connect(self._on_annot_delete_requested)
         self.undo_stack.pageDirty.connect(self._on_page_dirty)
         self.undo_stack.changed.connect(self._update_undo_actions)
 
@@ -114,6 +125,25 @@ class MainWindow(QMainWindow):
         )
         self.act_redo.triggered.connect(self.undo_stack.redo)
 
+        self.act_select = QAction("Select", self)
+        self.act_select.setCheckable(True)
+        self.act_select.setChecked(True)
+        self.act_select.setShortcut(QKeySequence("S"))
+        self.act_select.setToolTip(
+            "Select tool: click a text box to move, resize or edit it (S)"
+        )
+        self.act_select.toggled.connect(self._on_tool_toggled)
+
+        self.act_delete = QAction("Delete box", self)
+        self.act_delete.setToolTip("Delete the selected text box (Del)")
+        self.act_delete.triggered.connect(self.view.delete_selected)
+        self.act_delete.setEnabled(False)
+
+        self.act_edit_box = QAction("Edit box", self)
+        self.act_edit_box.setToolTip("Edit the selected text box (Enter or double-click)")
+        self.act_edit_box.triggered.connect(self.view.edit_selected)
+        self.act_edit_box.setEnabled(False)
+
         self.act_text = QAction("Text", self)
         self.act_text.setCheckable(True)
         self.act_text.setShortcut(QKeySequence("T"))
@@ -130,6 +160,7 @@ class MainWindow(QMainWindow):
         self.tool_group.setExclusionPolicy(
             QActionGroup.ExclusionPolicy.ExclusiveOptional
         )
+        self.tool_group.addAction(self.act_select)
         self.tool_group.addAction(self.act_text)
         self.tool_group.addAction(self.act_highlight)
 
@@ -242,6 +273,8 @@ class MainWindow(QMainWindow):
         self.addToolBar(bar)
         self.annotate_toolbar = bar
 
+        bar.addAction(self.act_select)
+        bar.addSeparator()
         bar.addAction(self.act_text)
 
         self.font_box = QComboBox(self)
@@ -281,6 +314,10 @@ class MainWindow(QMainWindow):
         )
         self.highlight_color_button.colorChanged.connect(self._push_highlight_style)
         bar.addWidget(self.highlight_color_button)
+
+        bar.addSeparator()
+        bar.addAction(self.act_edit_box)
+        bar.addAction(self.act_delete)
 
         # Push the theme toggle to the right-hand end of the second toolbar row.
         spacer = QWidget(self)
@@ -432,6 +469,8 @@ class MainWindow(QMainWindow):
     @Slot()
     def _push_text_style(self) -> None:
         """Send the toolbar's font settings to the view (and any open text box)."""
+        if self._suppress_sync:
+            return
         family = self.font_box.currentText() or "Helvetica"
         size = self.size_spin.value()
         color = self.text_color_button.color()
@@ -439,6 +478,44 @@ class MainWindow(QMainWindow):
         self.store.set_setting("text_font", family)
         self.store.set_setting("text_size", str(int(size)))
         self.store.set_setting("text_color", color)
+        self._restyle_selection(size, color, family)
+
+    def _restyle_selection(self, size: float, color: str, family: str) -> None:
+        """Apply a toolbar style change to the selected box, if there is one."""
+        annot = self.view.selected_annot
+        if self.doc is None or annot is None:
+            return
+        fontname = FREETEXT_FONTS.get(family, "helv")
+        rgb = to_pdf_rgb(color)
+        if (
+            abs(annot.fontsize - size) < 0.01
+            and annot.fontname == fontname
+            and max(abs(a - b) for a, b in zip(annot.color, rgb)) < 0.004
+        ):
+            return
+        fitted = self.doc.fit_text_rect(
+            annot.rect, annot.text, size, fontname, grow_only=False
+        )
+        self.undo_stack.push(
+            UpdateFreeText(
+                doc=self.doc,
+                ref=self.undo_stack.refs.ref_for(annot.pno, annot.xref),
+                before={
+                    "fontsize": annot.fontsize,
+                    "fontname": annot.fontname,
+                    "color": annot.color,
+                    "rect": annot.rect,
+                },
+                after={
+                    "fontsize": float(size),
+                    "fontname": fontname,
+                    "color": rgb,
+                    "rect": fitted,
+                },
+                label="Restyle text box",
+            )
+        )
+        self.view.select_xref(annot.pno, annot.xref)
 
     @Slot()
     def _push_highlight_style(self) -> None:
@@ -448,10 +525,8 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def clear_tool(self) -> None:
-        """Disarm whichever annotation tool is active (Escape, or after an edit)."""
-        checked = self.tool_group.checkedAction()
-        if checked is not None:
-            checked.setChecked(False)
+        """Fall back to the select tool (Escape, or after placing a text box)."""
+        self.act_select.setChecked(True)
 
     @Slot(bool)
     def _on_tool_toggled(self, _checked: bool) -> None:
@@ -463,7 +538,7 @@ class MainWindow(QMainWindow):
             self.view.set_tool(Tool.HIGHLIGHT)
             self.status_right.setText("Highlight tool: drag across text to highlight")
         else:
-            self.view.set_tool(Tool.NONE)
+            self.view.set_tool(Tool.SELECT)
             self.status_right.setText("")
 
     @Slot(int, QRectF, str, float, str, str)
@@ -472,19 +547,15 @@ class MainWindow(QMainWindow):
     ) -> None:
         if self.doc is None:
             return
-        # Pad the rectangle a little: PyMuPDF insets FreeText content, and a rect that
-        # exactly matches the typed block can clip the final line.
-        pad = max(4.0, fontsize * 0.45)
-        box = pymupdf.Rect(
-            rect.left() - 2.0,
-            rect.top() - 2.0,
-            rect.right() + pad,
-            rect.bottom() + pad,
-        )
+        box = pymupdf.Rect(rect.left(), rect.top(), rect.right(), rect.bottom())
+        # MuPDF lets overflowing FreeText spill out of its rectangle rather than
+        # clipping, so the box is always grown to hold the wrapped text.
+        box = self.doc.fit_text_rect(box, text, float(fontsize), fontname)
+        ref = AnnotRef(pno)
         self.undo_stack.push(
             AddFreeText(
                 doc=self.doc,
-                pno=pno,
+                ref=ref,
                 rect=box,
                 text=text,
                 fontsize=float(fontsize),
@@ -492,6 +563,11 @@ class MainWindow(QMainWindow):
                 fontname=fontname,
             )
         )
+        # Drop back to the select tool with the new box selected, so it can be
+        # positioned straight away.
+        self.clear_tool()
+        if ref.xref is not None:
+            self.view.select_xref(pno, ref.xref)
         self.status_right.setText(f"Text added on page {pno + 1}")
 
     @Slot(int, list)
@@ -508,7 +584,7 @@ class MainWindow(QMainWindow):
         self.undo_stack.push(
             AddHighlight(
                 doc=self.doc,
-                pno=pno,
+                ref=AnnotRef(pno),
                 rects=boxes,
                 color=to_pdf_rgb(self.highlight_color_button.color()),
             )
@@ -516,9 +592,95 @@ class MainWindow(QMainWindow):
         lines = "line" if len(boxes) == 1 else "lines"
         self.status_right.setText(f"Highlighted {len(boxes)} {lines} on page {pno + 1}")
 
+    @Slot(int, int)
+    def _on_selection_changed(self, pno: int, xref: int) -> None:
+        """Mirror the selected box's styling into the annotation toolbar."""
+        selected = pno >= 0 and xref >= 0
+        self.act_delete.setEnabled(selected)
+        self.act_edit_box.setEnabled(selected)
+        annot = self.view.selected_annot if selected else None
+        if annot is None:
+            self.status_right.setText("")
+            return
+        self._suppress_sync = True
+        self.font_box.setCurrentText(annot.font_label)
+        self.size_spin.setValue(annot.fontsize)
+        self.text_color_button.set_color(QColor.fromRgbF(*annot.color).name())
+        self._suppress_sync = False
+        self.status_right.setText(
+            "Text box selected - drag to move, handles to resize, double-click to edit"
+        )
+
+    @Slot(int, int, QRectF, QRectF)
+    def _on_annot_geometry_changed(
+        self, pno: int, xref: int, old: QRectF, new: QRectF
+    ) -> None:
+        if self.doc is None:
+            return
+        annot = self.doc.find_text_annot(pno, xref)
+        if annot is None:
+            return
+        target = pymupdf.Rect(new.left(), new.top(), new.right(), new.bottom())
+        # If the drag changed the height the user has stated one, so it is honoured as a
+        # minimum. A width-only drag leaves the height to the re-wrapped content.
+        height_set = abs(new.height() - old.height()) > 0.01
+        target = self.doc.fit_text_rect(
+            target, annot.text, annot.fontsize, annot.fontname, grow_only=height_set
+        )
+        moved = abs(new.width() - old.width()) < 0.01 and not height_set
+        self.undo_stack.push(
+            UpdateFreeText(
+                doc=self.doc,
+                ref=self.undo_stack.refs.ref_for(pno, xref),
+                before={"rect": pymupdf.Rect(old.left(), old.top(), old.right(), old.bottom())},
+                after={"rect": target},
+                label="Move text box" if moved else "Resize text box",
+            )
+        )
+
+    @Slot(int, int, str)
+    def _on_annot_text_changed(self, pno: int, xref: int, text: str) -> None:
+        if self.doc is None:
+            return
+        annot = self.doc.find_text_annot(pno, xref)
+        if annot is None or text == annot.text:
+            return
+        # Editing the content re-fits the box to it, in both directions.
+        fitted = self.doc.fit_text_rect(
+            annot.rect, text, annot.fontsize, annot.fontname, grow_only=False
+        )
+        self.undo_stack.push(
+            UpdateFreeText(
+                doc=self.doc,
+                ref=self.undo_stack.refs.ref_for(pno, xref),
+                before={"text": annot.text, "rect": annot.rect},
+                after={"text": text, "rect": fitted},
+            )
+        )
+        self.view.select_xref(pno, xref)
+        self.status_right.setText("Text box updated")
+
+    @Slot(int, int)
+    def _on_annot_delete_requested(self, pno: int, xref: int) -> None:
+        if self.doc is None:
+            return
+        snapshot = self.doc.find_text_annot(pno, xref)
+        if snapshot is None:
+            return
+        self.view.clear_selection()
+        self.undo_stack.push(
+            DeleteFreeText(
+                doc=self.doc,
+                ref=self.undo_stack.refs.ref_for(pno, xref),
+                snapshot=snapshot,
+            )
+        )
+        self.status_right.setText("Text box deleted")
+
     @Slot(int)
     def _on_page_dirty(self, pno: int) -> None:
         self.view.invalidate_page(pno)
+        self.view.refresh_selection()
         self._update_title()
         self._update_enabled()
 

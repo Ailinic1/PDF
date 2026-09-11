@@ -21,7 +21,8 @@ echo "==> generating the sample document"
 
 FAILED=0
 for test in tests/smoke_viewer.py tests/test_state_memory.py tests/test_text_tool.py \
-            tests/test_highlight_tool.py tests/test_interop.py; do
+            tests/test_textbox_editing.py tests/test_highlight_tool.py \
+            tests/test_interop.py; do
     echo
     echo "==> $test"
     if "$PY" "$test"; then

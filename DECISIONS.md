@@ -137,3 +137,31 @@ non-interactively.
 - **Colour-counting assertions** are used instead of image diffs: they check the thing
   that matters (the annotation is visible in the right colour) without being brittle
   about antialiasing or font metrics.
+
+## Text boxes as live objects
+
+- **The select tool is the default**, and dragging empty space still pans. Rather than
+  adding a separate hand tool, a press is only intercepted when it actually lands on a
+  text box or one of its handles; everything else falls through to panning.
+- **Dragging during a move/resize shows a ghost, and commits on release.** Rewriting the
+  annotation on every mouse-move would mean re-rasterising the page ~15 times a second
+  while holding the document lock the render thread needs, which stalls the UI and makes
+  the page flicker. A translucent preview of the box at its new position is smooth,
+  lock-free, and is what comparable editors do.
+- **Height rule: the box hugs its text, unless you said otherwise.** MuPDF does not clip
+  overflowing FreeText - it spills past the rectangle - so a box must always be big enough
+  for its content. Emberleaf therefore re-fits the height when the *content* changes
+  (typing, restyling) or when only the width was dragged, but treats a height you dragged
+  yourself as a minimum to respect.
+- **Wrapping is measured with `pymupdf.get_text_length`** against the same base-14 fonts
+  MuPDF uses to lay the annotation out, so the height Emberleaf computes matches what is
+  rendered.
+- **Styling is read back out of the `/DA` string**, which means Emberleaf can select and
+  edit FreeText annotations created by other applications, not only its own.
+- **Commands share an `AnnotRef`, not a raw xref.** Undoing a delete re-creates the
+  annotation with a *new* object number; without a shared mutable handle, every earlier
+  command in the stack would still point at the old number and silently do nothing. The
+  registry hands out one ref per live annotation.
+- **Existing highlights are still not selectable.** Making text boxes editable was the
+  request; giving highlights the same treatment is the obvious follow-on but was left
+  out rather than half-done.

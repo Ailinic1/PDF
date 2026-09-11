@@ -21,9 +21,12 @@ annotations** that any other viewer can read.
 - **Fast rendering.** Pages are rasterised on a worker thread with a bitmap cache and a
   one-page prefetch, so scrolling and zooming stay smooth. Zoom is a pure view transform,
   so it never rebuilds the page layout.
-- **Text annotations.** Pick the text tool, click anywhere on a page, and type into an
-  in-place box that already looks like the result. It is saved as a real `FreeText`
-  annotation with a generated appearance stream — not a flattened image.
+- **Text boxes are live objects.** Click to drop one, or drag out the size you want. Text
+  wraps inside the box and the box auto-fits its content. Afterwards you can select it,
+  drag it around, resize it from any of eight handles, double-click to re-edit the text,
+  restyle it from the toolbar, nudge it with the arrow keys, or delete it — all undoable.
+  Each one is a real `FreeText` annotation with a generated appearance stream, not a
+  flattened image, and Emberleaf can edit FreeText written by other applications too.
 - **A real highlighter.** Drag across text and the highlight snaps to the words
   underneath, merged into one rectangle per line, so a multi-line sweep looks like a
   marker pen rather than a loose translucent box. Pages with no extractable text fall
@@ -108,7 +111,11 @@ To remove everything:
 | `Ctrl+O` | Open |
 | `Ctrl+S` / `Ctrl+Shift+S` | Save / Save as |
 | `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / Redo |
-| `T` / `H` | Text tool / Highlight tool |
+| `S` / `T` / `H` | Select tool / Text tool / Highlight tool |
+| Double-click | Edit the text box under the pointer |
+| `Enter` / `F2` | Edit the selected text box |
+| `Del` | Delete the selected text box |
+| Arrow keys | Nudge the selected box (`Shift` for 10× steps) |
 | `Esc` | Cancel the text box, or disarm the active tool |
 | `Ctrl+Enter` | Place the text box you are typing in |
 | `Ctrl` + mouse wheel | Zoom at the pointer |

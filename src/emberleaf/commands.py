@@ -1,15 +1,19 @@
 """Undo/redo for annotation edits.
 
-Each command knows how to re-create its annotation and how to remove it again by
-xref. Xrefs stay valid across PyMuPDF *incremental* saves, which is what Emberleaf
-uses for in-place saves; a full rewrite may renumber objects, so the window clears the
-stack in that case.
+Commands do not store raw xrefs. Deleting an annotation and undoing that delete
+re-creates it with a *new* object number, so every command that touches the same
+logical annotation shares an :class:`AnnotRef` whose ``xref`` is updated in place.
+Without that, undoing past a delete would leave earlier edits pointing at an object
+number that no longer exists.
+
+Xrefs themselves survive PyMuPDF *incremental* saves, which is what in-place saving
+uses; a full rewrite may renumber objects, so the window clears the stack in that case.
 """
 
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QObject, Signal
@@ -17,11 +21,47 @@ from PySide6.QtCore import QObject, Signal
 if TYPE_CHECKING:  # pragma: no cover
     import pymupdf
 
-    from .document import PdfDocument
+    from .document import PdfDocument, TextAnnot
 
 log = logging.getLogger(__name__)
 
 UNDO_LIMIT = 120
+
+
+class AnnotRef:
+    """A stable handle to one annotation, surviving delete/undo cycles."""
+
+    __slots__ = ("pno", "xref")
+
+    def __init__(self, pno: int, xref: int | None = None):
+        self.pno = pno
+        self.xref = xref
+
+    def __repr__(self) -> str:  # pragma: no cover - debugging aid
+        return f"AnnotRef(pno={self.pno}, xref={self.xref})"
+
+
+class RefRegistry:
+    """Hands out one :class:`AnnotRef` per live annotation."""
+
+    def __init__(self) -> None:
+        self._refs: list[AnnotRef] = []
+
+    def ref_for(self, pno: int, xref: int) -> AnnotRef:
+        for ref in self._refs:
+            if ref.pno == pno and ref.xref == xref:
+                return ref
+        ref = AnnotRef(pno, xref)
+        self._refs.append(ref)
+        return ref
+
+    def track(self, ref: AnnotRef) -> AnnotRef:
+        if ref not in self._refs:
+            self._refs.append(ref)
+        return ref
+
+    def clear(self) -> None:
+        del self._refs[:]
 
 
 @dataclass
@@ -29,24 +69,82 @@ class AddFreeText:
     """Insert a FreeText annotation."""
 
     doc: "PdfDocument"
-    pno: int
+    ref: AnnotRef
     rect: "pymupdf.Rect"
     text: str
     fontsize: float
     color: tuple[float, float, float]
     fontname: str = "helv"
     label: str = "Add text"
-    xref: int | None = field(default=None, repr=False)
+
+    @property
+    def pno(self) -> int:
+        return self.ref.pno
 
     def do(self) -> None:
-        self.xref = self.doc.add_freetext(
-            self.pno, self.rect, self.text, self.fontsize, self.color, self.fontname
+        self.ref.xref = self.doc.add_freetext(
+            self.ref.pno, self.rect, self.text, self.fontsize, self.color, self.fontname
         )
 
     def undo(self) -> None:
-        if self.xref is not None:
-            self.doc.delete_annot(self.pno, self.xref)
-            self.xref = None
+        if self.ref.xref is not None:
+            self.doc.delete_annot(self.ref.pno, self.ref.xref)
+            self.ref.xref = None
+
+
+@dataclass
+class UpdateFreeText:
+    """Change a FreeText's geometry, content or styling.
+
+    ``before`` and ``after`` are keyword dicts for ``PdfDocument.update_freetext``;
+    whatever they omit is left alone.
+    """
+
+    doc: "PdfDocument"
+    ref: AnnotRef
+    before: dict
+    after: dict
+    label: str = "Edit text"
+
+    @property
+    def pno(self) -> int:
+        return self.ref.pno
+
+    def _apply(self, values: dict) -> None:
+        if self.ref.xref is None:
+            return
+        self.doc.update_freetext(self.ref.pno, self.ref.xref, **values)
+
+    def do(self) -> None:
+        self._apply(self.after)
+
+    def undo(self) -> None:
+        self._apply(self.before)
+
+
+@dataclass
+class DeleteFreeText:
+    """Remove a text box, remembering enough to put it back."""
+
+    doc: "PdfDocument"
+    ref: AnnotRef
+    snapshot: "TextAnnot"
+    label: str = "Delete text box"
+
+    @property
+    def pno(self) -> int:
+        return self.ref.pno
+
+    def do(self) -> None:
+        if self.ref.xref is not None:
+            self.doc.delete_annot(self.ref.pno, self.ref.xref)
+            self.ref.xref = None
+
+    def undo(self) -> None:
+        snap = self.snapshot
+        self.ref.xref = self.doc.add_freetext(
+            self.ref.pno, snap.rect, snap.text, snap.fontsize, snap.color, snap.fontname
+        )
 
 
 @dataclass
@@ -54,19 +152,22 @@ class AddHighlight:
     """Insert a Highlight annotation over pre-computed text rectangles."""
 
     doc: "PdfDocument"
-    pno: int
+    ref: AnnotRef
     rects: list["pymupdf.Rect"]
     color: tuple[float, float, float]
     label: str = "Add highlight"
-    xref: int | None = field(default=None, repr=False)
+
+    @property
+    def pno(self) -> int:
+        return self.ref.pno
 
     def do(self) -> None:
-        self.xref = self.doc.add_highlight(self.pno, self.rects, self.color)
+        self.ref.xref = self.doc.add_highlight(self.ref.pno, self.rects, self.color)
 
     def undo(self) -> None:
-        if self.xref is not None:
-            self.doc.delete_annot(self.pno, self.xref)
-            self.xref = None
+        if self.ref.xref is not None:
+            self.doc.delete_annot(self.ref.pno, self.ref.xref)
+            self.ref.xref = None
 
 
 class UndoStack(QObject):
@@ -80,9 +181,11 @@ class UndoStack(QObject):
         self._limit = limit
         self._undo: list = []
         self._redo: list = []
+        self.refs = RefRegistry()
 
     def push(self, command) -> None:
         command.do()
+        self.refs.track(command.ref)
         self._undo.append(command)
         del self._redo[:]
         if len(self._undo) > self._limit:
@@ -111,6 +214,7 @@ class UndoStack(QObject):
     def clear(self) -> None:
         del self._undo[:]
         del self._redo[:]
+        self.refs.clear()
         self.changed.emit()
 
     @property

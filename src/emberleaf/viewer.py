@@ -11,10 +11,10 @@ import logging
 from enum import Enum
 
 from PySide6.QtCore import QPointF, QRectF, QSizeF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QPainter, QPen, QTransform, QWheelEvent
+from PySide6.QtGui import QColor, QFont, QPainter, QPen, QTransform, QWheelEvent
 from PySide6.QtWidgets import QGraphicsItem, QGraphicsScene, QGraphicsView
 
-from .document import FREETEXT_FONTS, PdfDocument, pymupdf
+from .document import FONT_LABELS, FREETEXT_FONTS, PdfDocument, TextAnnot, pymupdf
 from .render import PageRenderer
 from .textbox import TextBoxEditor
 from .theme import DARK, DEFAULT_HIGHLIGHT_COLOR, DEFAULT_TEXT_COLOR
@@ -29,13 +29,92 @@ ZOOM_STEPS = [0.25, 0.33, 0.5, 0.67, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0, 6.0, 8
 #: How many pages either side of the viewport to rasterise ahead of time.
 PREFETCH = 1
 
+#: Selection handle size and grab tolerance, in viewport pixels (constant on screen).
+HANDLE_PX = 8.0
+HANDLE_GRAB_PX = 11.0
+#: Smallest text box the user can drag out, in points.
+MIN_BOX_W = 36.0
+MIN_BOX_H = 14.0
+#: A press-drag shorter than this is treated as a plain click.
+DRAG_SLOP_PX = 4.0
+
 
 class Tool(Enum):
     """Which pointer tool is armed."""
 
-    NONE = "none"
+    SELECT = "select"
     TEXT = "text"
     HIGHLIGHT = "highlight"
+
+
+class Handle(Enum):
+    """Which part of a selected box a drag grabbed."""
+
+    MOVE = "move"
+    N = "n"
+    S = "s"
+    E = "e"
+    W = "w"
+    NE = "ne"
+    NW = "nw"
+    SE = "se"
+    SW = "sw"
+
+
+#: Handle -> the mouse cursor that advertises what dragging it will do.
+_HANDLE_CURSORS = {
+    Handle.MOVE: Qt.CursorShape.SizeAllCursor,
+    Handle.N: Qt.CursorShape.SizeVerCursor,
+    Handle.S: Qt.CursorShape.SizeVerCursor,
+    Handle.E: Qt.CursorShape.SizeHorCursor,
+    Handle.W: Qt.CursorShape.SizeHorCursor,
+    Handle.NW: Qt.CursorShape.SizeFDiagCursor,
+    Handle.SE: Qt.CursorShape.SizeFDiagCursor,
+    Handle.NE: Qt.CursorShape.SizeBDiagCursor,
+    Handle.SW: Qt.CursorShape.SizeBDiagCursor,
+}
+
+
+def handle_points(rect: QRectF) -> dict[Handle, QPointF]:
+    """The eight resize grips around a box."""
+    cx, cy = rect.center().x(), rect.center().y()
+    return {
+        Handle.NW: QPointF(rect.left(), rect.top()),
+        Handle.N: QPointF(cx, rect.top()),
+        Handle.NE: QPointF(rect.right(), rect.top()),
+        Handle.E: QPointF(rect.right(), cy),
+        Handle.SE: QPointF(rect.right(), rect.bottom()),
+        Handle.S: QPointF(cx, rect.bottom()),
+        Handle.SW: QPointF(rect.left(), rect.bottom()),
+        Handle.W: QPointF(rect.left(), cy),
+    }
+
+
+def resize_rect(rect: QRectF, handle: Handle, dx: float, dy: float) -> QRectF:
+    """Apply a drag delta to ``rect``, honouring which handle was grabbed."""
+    if handle is Handle.MOVE:
+        return rect.translated(dx, dy)
+    left, top, right, bottom = rect.left(), rect.top(), rect.right(), rect.bottom()
+    if handle in (Handle.W, Handle.NW, Handle.SW):
+        left += dx
+    if handle in (Handle.E, Handle.NE, Handle.SE):
+        right += dx
+    if handle in (Handle.N, Handle.NW, Handle.NE):
+        top += dy
+    if handle in (Handle.S, Handle.SW, Handle.SE):
+        bottom += dy
+    # Keep the box usable even if the user drags an edge past its opposite.
+    if right - left < MIN_BOX_W:
+        if handle in (Handle.W, Handle.NW, Handle.SW):
+            left = right - MIN_BOX_W
+        else:
+            right = left + MIN_BOX_W
+    if bottom - top < MIN_BOX_H:
+        if handle in (Handle.N, Handle.NW, Handle.NE):
+            top = bottom - MIN_BOX_H
+        else:
+            bottom = top + MIN_BOX_H
+    return QRectF(QPointF(left, top), QPointF(right, bottom))
 
 
 class PageItem(QGraphicsItem):
@@ -94,6 +173,13 @@ class PdfView(QGraphicsView):
     highlightRequested = Signal(int, list)
     #: Escape pressed with no text box open: the window should disarm the active tool.
     toolCleared = Signal()
+    #: ``(page, xref)``; ``(-1, -1)`` when the selection is cleared.
+    selectionChanged = Signal(int, int)
+    #: ``(page, xref, old rect, new rect)`` after a move or resize drag.
+    annotGeometryChanged = Signal(int, int, QRectF, QRectF)
+    #: ``(page, xref, new text)`` after editing an existing box.
+    annotTextChanged = Signal(int, int, str)
+    annotDeleteRequested = Signal(int, int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -105,7 +191,6 @@ class PdfView(QGraphicsView):
         self._zoom = 1.0
         self._fit_mode = "none"
         self._current_page = 0
-        self._tool = Tool.NONE
         self.text_fontsize = 14.0
         self.text_color = DEFAULT_TEXT_COLOR
         self.text_family = "Helvetica"
@@ -114,6 +199,17 @@ class PdfView(QGraphicsView):
         self._hl_page: int | None = None
         self._hl_start = QPointF()
         self._hl_rects: list[QRectF] = []
+        self._tool = Tool.SELECT
+        self._selected: TextAnnot | None = None
+        self._drag_handle: Handle | None = None
+        self._drag_origin = QPointF()
+        self._drag_start_rect = QRectF()
+        self._drag_rect: QRectF | None = None
+        self._new_box_page: int | None = None
+        self._new_box_start = QPointF()
+        self._new_box_origin = QPointF()
+        self._new_box_rect: QRectF | None = None
+        self._edit_target: tuple[int, int] | None = None
 
         self.setScene(QGraphicsScene(self))
         self.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.TextAntialiasing)
@@ -321,7 +417,9 @@ class PdfView(QGraphicsView):
     # -- overlays (annotation tools hook in here) ---------------------------
 
     def paint_overlays(self, painter: QPainter, pno: int, rect: QRectF) -> None:
-        """Draw the live highlight preview over the rasterised page."""
+        """Draw tool previews and the text-box selection frame over the page."""
+        self._paint_selection(painter, pno)
+        self._paint_new_box(painter, pno)
         if pno != self._hl_page or not self._hl_rects:
             return
         painter.save()
@@ -345,8 +443,11 @@ class PdfView(QGraphicsView):
             self.cancel_text()
         if tool is not Tool.HIGHLIGHT:
             self._end_highlight(commit=False)
+        if tool is not Tool.SELECT:
+            self.clear_selection()
         self._tool = tool
-        if tool is Tool.NONE:
+        if tool is Tool.SELECT:
+            # Dragging empty space still pans; presses on a text box are intercepted.
             self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
             self.viewport().setCursor(Qt.CursorShape.OpenHandCursor)
         else:
@@ -371,7 +472,7 @@ class PdfView(QGraphicsView):
 
     @property
     def text_editor_active(self) -> bool:
-        return self._text_page is not None
+        return self._text_page is not None or self._edit_target is not None
 
     def set_text_style(self, fontsize: float, color: str, family: str) -> None:
         self.text_fontsize = float(fontsize)
@@ -380,18 +481,37 @@ class PdfView(QGraphicsView):
         if self.text_editor_active:
             self._editor.apply_style(fontsize, color, family)
 
-    def begin_text(self, item: PageItem, viewport_pos) -> None:
-        """Open an editable text box with its first character at the click point."""
+    def begin_text(self, item: PageItem, viewport_pos, page_rect: QRectF | None = None) -> None:
+        """Open an editable text box, either at a click point or in a dragged rectangle."""
         self._text_page = item.pno
+        self._edit_target = None
+        size_px = None
+        if page_rect is not None:
+            viewport_pos = self.mapFromScene(item.mapToScene(page_rect.topLeft()))
+            size_px = (
+                int(page_rect.width() * self._zoom),
+                int(page_rect.height() * self._zoom),
+            )
         self._editor.begin(
-            viewport_pos, self._zoom, self.text_fontsize, self.text_color, self.text_family
+            viewport_pos,
+            self._zoom,
+            self.text_fontsize,
+            self.text_color,
+            self.text_family,
+            size_px=size_px,
         )
 
     def cancel_text(self) -> None:
         self._text_page = None
+        self._edit_target = None
         self._editor.finish()
 
     def _finish_text(self, text: str) -> None:
+        if self._edit_target is not None:
+            pno, xref = self._edit_target
+            self.cancel_text()
+            self.annotTextChanged.emit(pno, xref, text)
+            return
         pno = self._text_page
         if pno is None or not (0 <= pno < len(self._items)):
             self.cancel_text()
@@ -411,6 +531,161 @@ class PdfView(QGraphicsView):
             float(self.text_fontsize),
             self.text_color,
             fontname,
+        )
+
+    # -- selection overlay --------------------------------------------------
+
+    def _paint_selection(self, painter: QPainter, pno: int) -> None:
+        selected = self._selected
+        if selected is None or selected.pno != pno:
+            return
+        live = self._drag_rect or self._rect_of(selected)
+        accent = QColor(self.colors["accent"])
+        amber = QColor(self.colors["accent2"])
+        scale = 1.0 / max(self._zoom, 0.01)
+
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        if self._drag_rect is not None:
+            # Ghost of where the box is heading; the real one stays put until commit.
+            self._paint_ghost(painter, selected, live)
+
+        frame = QPen(accent)
+        frame.setCosmetic(True)
+        frame.setWidth(1)
+        frame.setStyle(Qt.PenStyle.DashLine)
+        painter.setPen(frame)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRect(live)
+
+        size = HANDLE_PX * scale
+        edge = QPen(QColor(self.colors["base"]))
+        edge.setCosmetic(True)
+        painter.setPen(edge)
+        painter.setBrush(amber)
+        for point in handle_points(live).values():
+            painter.drawRect(
+                QRectF(point.x() - size / 2, point.y() - size / 2, size, size)
+            )
+        painter.restore()
+
+    def _paint_ghost(self, painter: QPainter, annot: TextAnnot, live: QRectF) -> None:
+        """A translucent preview of the box contents at the dragged position."""
+        painter.save()
+        wash = QColor(self.colors["accent2"])
+        wash.setAlpha(38)
+        painter.fillRect(live, wash)
+        font = QFont(FONT_LABELS.get(annot.fontname, "Helvetica"))
+        font.setPointSizeF(max(annot.fontsize, 1.0))
+        painter.setFont(font)
+        ink = QColor.fromRgbF(*annot.color)
+        ink.setAlpha(150)
+        painter.setPen(ink)
+        painter.drawText(
+            live.adjusted(3, 3, -3, -3),
+            int(Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignTop),
+            annot.text,
+        )
+        painter.restore()
+
+    def _paint_new_box(self, painter: QPainter, pno: int) -> None:
+        if self._new_box_page != pno or self._new_box_rect is None:
+            return
+        painter.save()
+        pen = QPen(QColor(self.colors["accent"]))
+        pen.setCosmetic(True)
+        pen.setStyle(Qt.PenStyle.DashLine)
+        painter.setPen(pen)
+        wash = QColor(self.colors["accent2"])
+        wash.setAlpha(30)
+        painter.setBrush(wash)
+        painter.drawRect(self._new_box_rect)
+        painter.restore()
+
+    # -- selection ----------------------------------------------------------
+
+    @staticmethod
+    def _rect_of(annot: TextAnnot) -> QRectF:
+        return QRectF(
+            annot.rect.x0, annot.rect.y0, annot.rect.width, annot.rect.height
+        )
+
+    @property
+    def selected_annot(self) -> TextAnnot | None:
+        return self._selected
+
+    def select_annot(self, annot: TextAnnot | None) -> None:
+        previous = self._selected
+        self._selected = annot
+        for item in (previous, annot):
+            if item is not None and 0 <= item.pno < len(self._items):
+                self._items[item.pno].update()
+        if annot is None:
+            self.selectionChanged.emit(-1, -1)
+        else:
+            self.selectionChanged.emit(annot.pno, annot.xref)
+
+    def clear_selection(self) -> None:
+        if self._selected is not None:
+            self.select_annot(None)
+
+    def refresh_selection(self) -> None:
+        """Re-read the selected box from the document after it changed."""
+        if self._selected is None or self._doc is None:
+            return
+        current = self._doc.find_text_annot(self._selected.pno, self._selected.xref)
+        self._selected = current
+        if current is None:
+            self.selectionChanged.emit(-1, -1)
+        else:
+            self._items[current.pno].update()
+
+    def select_xref(self, pno: int, xref: int) -> None:
+        if self._doc is None:
+            return
+        self.select_annot(self._doc.find_text_annot(pno, xref))
+
+    def _handle_at(self, pno: int, point: QPointF) -> Handle | None:
+        """Which grip (if any) is under a page-space point."""
+        selected = self._selected
+        if selected is None or selected.pno != pno:
+            return None
+        rect = self._rect_of(selected)
+        tolerance = HANDLE_GRAB_PX / max(self._zoom, 0.01)
+        for handle, centre in handle_points(rect).items():
+            if (
+                abs(centre.x() - point.x()) <= tolerance
+                and abs(centre.y() - point.y()) <= tolerance
+            ):
+                return handle
+        return Handle.MOVE if rect.contains(point) else None
+
+    def delete_selected(self) -> None:
+        if self._selected is not None:
+            self.annotDeleteRequested.emit(self._selected.pno, self._selected.xref)
+
+    def edit_selected(self) -> None:
+        """Open the in-place editor on the selected box."""
+        selected = self._selected
+        if selected is None or not (0 <= selected.pno < len(self._items)):
+            return
+        item = self._items[selected.pno]
+        rect = self._rect_of(selected)
+        top_left = self.mapFromScene(item.mapToScene(rect.topLeft()))
+        self._edit_target = (selected.pno, selected.xref)
+        self._text_page = None
+        self._editor.begin(
+            top_left,
+            self._zoom,
+            selected.fontsize,
+            QColor.fromRgbF(*selected.color).name(),
+            FONT_LABELS.get(selected.fontname, "Helvetica"),
+            text=selected.text,
+            size_px=(
+                int(rect.width() * self._zoom),
+                int(rect.height() * self._zoom),
+            ),
         )
 
     # -- highlight tool -----------------------------------------------------
@@ -455,40 +730,168 @@ class PdfView(QGraphicsView):
     # -- events -------------------------------------------------------------
 
     def mousePressEvent(self, event) -> None:
-        if event.button() == Qt.MouseButton.LeftButton:
-            position = event.position().toPoint()
-            if self._tool is Tool.TEXT:
-                item = self.page_item_at(position)
-                if item is not None:
-                    self.begin_text(item, position)
-                    event.accept()
-                    return
-            elif self._tool is Tool.HIGHLIGHT:
-                item = self.page_item_at(position)
-                if item is not None:
-                    self._hl_page = item.pno
-                    self._hl_start = self._clamp_to_page(
-                        item, item.mapFromScene(self.mapToScene(position))
-                    )
-                    self._hl_rects = []
-                    event.accept()
-                    return
+        if event.button() != Qt.MouseButton.LeftButton:
+            super().mousePressEvent(event)
+            return
+        position = event.position().toPoint()
+        item = self.page_item_at(position)
+
+        if self._tool is Tool.TEXT:
+            if item is not None:
+                self._new_box_page = item.pno
+                self._new_box_start = self._clamp_to_page(
+                    item, item.mapFromScene(self.mapToScene(position))
+                )
+                self._new_box_origin = position
+                self._new_box_rect = None
+                event.accept()
+                return
+        elif self._tool is Tool.HIGHLIGHT:
+            if item is not None:
+                self._hl_page = item.pno
+                self._hl_start = self._clamp_to_page(
+                    item, item.mapFromScene(self.mapToScene(position))
+                )
+                self._hl_rects = []
+                event.accept()
+                return
+        elif self._tool is Tool.SELECT and item is not None:
+            page_point = item.mapFromScene(self.mapToScene(position))
+            handle = self._handle_at(item.pno, page_point)
+            if handle is None and self._doc is not None:
+                annot = self._doc.text_annot_at(item.pno, _to_point(page_point))
+                if annot is not None:
+                    self.select_annot(annot)
+                    handle = Handle.MOVE
+                else:
+                    self.clear_selection()
+            if handle is not None and self._selected is not None:
+                self._drag_handle = handle
+                self._drag_origin = page_point
+                self._drag_start_rect = self._rect_of(self._selected)
+                self._drag_rect = None
+                event.accept()
+                return
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event) -> None:
-        if self._hl_page is not None and event.buttons() & Qt.MouseButton.LeftButton:
-            self._update_highlight(event.position().toPoint())
+        position = event.position().toPoint()
+        if self._drag_handle is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            self._update_box_drag(position)
             event.accept()
             return
+        if self._new_box_page is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            item = self._items[self._new_box_page]
+            end = self._clamp_to_page(item, item.mapFromScene(self.mapToScene(position)))
+            self._new_box_rect = QRectF(self._new_box_start, end).normalized()
+            item.update()
+            event.accept()
+            return
+        if self._hl_page is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            self._update_highlight(position)
+            event.accept()
+            return
+        if self._tool is Tool.SELECT and not event.buttons():
+            self._update_hover_cursor(position)
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:
-        if self._hl_page is not None and event.button() == Qt.MouseButton.LeftButton:
-            self._update_highlight(event.position().toPoint())
+        if event.button() != Qt.MouseButton.LeftButton:
+            super().mouseReleaseEvent(event)
+            return
+        position = event.position().toPoint()
+
+        if self._drag_handle is not None:
+            self._end_box_drag(position)
+            event.accept()
+            return
+        if self._new_box_page is not None:
+            self._end_new_box(position)
+            event.accept()
+            return
+        if self._hl_page is not None:
+            self._update_highlight(position)
             self._end_highlight(commit=True)
             event.accept()
             return
         super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        if self._tool is Tool.SELECT and event.button() == Qt.MouseButton.LeftButton:
+            position = event.position().toPoint()
+            item = self.page_item_at(position)
+            if item is not None and self._doc is not None:
+                page_point = item.mapFromScene(self.mapToScene(position))
+                annot = self._doc.text_annot_at(item.pno, _to_point(page_point))
+                if annot is not None:
+                    self._drag_handle = None
+                    self._drag_rect = None
+                    self.select_annot(annot)
+                    self.edit_selected()
+                    event.accept()
+                    return
+        super().mouseDoubleClickEvent(event)
+
+    # -- box drag helpers ---------------------------------------------------
+
+    def _update_box_drag(self, position) -> None:
+        selected = self._selected
+        if selected is None:
+            return
+        item = self._items[selected.pno]
+        current = item.mapFromScene(self.mapToScene(position))
+        delta = current - self._drag_origin
+        rect = resize_rect(self._drag_start_rect, self._drag_handle, delta.x(), delta.y())
+        self._drag_rect = _clamp_rect(rect, item.boundingRect())
+        item.update()
+
+    def _end_box_drag(self, position) -> None:
+        selected = self._selected
+        if selected is None:
+            self._drag_handle = None
+            self._drag_rect = None
+            return
+        self._update_box_drag(position)  # settle on the final pointer position
+        self._drag_handle = None
+        new_rect = self._drag_rect
+        self._drag_rect = None
+        old_rect = self._rect_of(selected)
+        self._items[selected.pno].update()
+        if new_rect is None or new_rect == old_rect:
+            return  # a plain click: selection only
+        self.annotGeometryChanged.emit(selected.pno, selected.xref, old_rect, new_rect)
+
+    def _end_new_box(self, position) -> None:
+        pno = self._new_box_page
+        rect = self._new_box_rect
+        origin = self._new_box_origin
+        self._new_box_page = None
+        self._new_box_rect = None
+        if pno is None:
+            return
+        item = self._items[pno]
+        item.update()
+        travel = max(abs(position.x() - origin.x()), abs(position.y() - origin.y()))
+        if rect is not None and travel >= DRAG_SLOP_PX and rect.width() >= MIN_BOX_W:
+            self.begin_text(item, origin, page_rect=rect)
+        else:
+            self.begin_text(item, origin)
+
+    def _update_hover_cursor(self, position) -> None:
+        """Advertise move/resize affordances while hovering a selected box."""
+        cursor = Qt.CursorShape.OpenHandCursor
+        item = self.page_item_at(position)
+        if item is not None:
+            page_point = item.mapFromScene(self.mapToScene(position))
+            handle = self._handle_at(item.pno, page_point)
+            if handle is not None:
+                cursor = _HANDLE_CURSORS[handle]
+            elif self._doc is not None and self._doc.text_annot_at(
+                item.pno, _to_point(page_point)
+            ):
+                cursor = Qt.CursorShape.PointingHandCursor
+        if self.viewport().cursor().shape() != cursor:
+            self.viewport().setCursor(cursor)
 
     def wheelEvent(self, event: QWheelEvent) -> None:
         if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
@@ -513,10 +916,39 @@ class PdfView(QGraphicsView):
         if key == Qt.Key.Key_Escape:
             if self.text_editor_active:
                 self.cancel_text()
+            elif self._selected is not None:
+                self.clear_selection()
             else:
                 self.toolCleared.emit()
             event.accept()
             return
+        if self._selected is not None and not self.text_editor_active:
+            if key in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
+                self.delete_selected()
+                event.accept()
+                return
+            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_F2):
+                self.edit_selected()
+                event.accept()
+                return
+            nudge = 1.0 if not (event.modifiers() & Qt.KeyboardModifier.ShiftModifier) else 10.0
+            arrows = {
+                Qt.Key.Key_Left: (-nudge, 0.0),
+                Qt.Key.Key_Right: (nudge, 0.0),
+                Qt.Key.Key_Up: (0.0, -nudge),
+                Qt.Key.Key_Down: (0.0, nudge),
+            }
+            if key in arrows and not (event.modifiers() & Qt.KeyboardModifier.ControlModifier):
+                dx, dy = arrows[key]
+                old_rect = self._rect_of(self._selected)
+                page = self._items[self._selected.pno].boundingRect()
+                new_rect = _clamp_rect(old_rect.translated(dx, dy), page)
+                if new_rect != old_rect:
+                    self.annotGeometryChanged.emit(
+                        self._selected.pno, self._selected.xref, old_rect, new_rect
+                    )
+                event.accept()
+                return
         if key in (Qt.Key.Key_PageDown, Qt.Key.Key_Space):
             self.next_page()
             event.accept()
@@ -534,6 +966,28 @@ class PdfView(QGraphicsView):
             event.accept()
             return
         super().keyPressEvent(event)
+
+
+def _to_point(point: QPointF) -> "pymupdf.Point":
+    return pymupdf.Point(point.x(), point.y())
+
+
+def _clamp_rect(rect: QRectF, bounds: QRectF) -> QRectF:
+    """Keep a box inside its page, moving rather than shrinking it where possible."""
+    result = QRectF(rect)
+    if result.width() > bounds.width():
+        result.setWidth(bounds.width())
+    if result.height() > bounds.height():
+        result.setHeight(bounds.height())
+    if result.left() < bounds.left():
+        result.moveLeft(bounds.left())
+    if result.top() < bounds.top():
+        result.moveTop(bounds.top())
+    if result.right() > bounds.right():
+        result.moveRight(bounds.right())
+    if result.bottom() > bounds.bottom():
+        result.moveBottom(bounds.bottom())
+    return result
 
 
 def _next_step(zoom: float, direction: int) -> float:
