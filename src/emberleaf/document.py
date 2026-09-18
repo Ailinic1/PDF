@@ -24,8 +24,19 @@ FONT_LABELS = {short: label for label, short in FREETEXT_FONTS.items()}
 
 #: Line height as a multiple of the font size, matching MuPDF's FreeText layout.
 LINE_FACTOR = 1.2
-#: Padding MuPDF leaves inside a FreeText rectangle, in points.
-TEXT_INSET = 3.0
+#: Where MuPDF puts the first baseline, in ems below the top of the rectangle. Its
+#: appearance stream starts the text at ``height + 0.4 * fontsize`` measured up from the
+#: rectangle's bottom edge and then steps down one line before drawing, which works out
+#: as ``LINE_FACTOR - 0.4`` ems below the top. Emberleaf's in-place editor uses the same
+#: figure so the caret sits on the same baseline the PDF will use.
+FIRST_BASELINE_FACTOR = LINE_FACTOR - 0.4
+#: MuPDF wraps FreeText at the full rectangle width and starts the text flush with its
+#: left edge, so there is no inset to subtract.
+TEXT_INSET = 0.0
+
+#: PDF annotation flag bit 2: "do not display". Used while a note is being edited
+#: in place, so its baked-in appearance does not show through the live text.
+HIDDEN_FLAG = 1 << 1
 
 #: Words closer than this (in points) to the drag point are treated as "hit".
 _SNAP_SLOP = 36.0
@@ -59,8 +70,8 @@ class LineSpan:
 def wrap_text(text: str, width: float, fontname: str, fontsize: float) -> list[str]:
     """Greedily wrap ``text`` to ``width`` points, the way MuPDF lays FreeText out.
 
-    Used to work out how tall a text box has to be; MuPDF itself does not clip
-    overflowing FreeText, it just spills past the rectangle, so Emberleaf sizes the
+    Used to work out how tall a text box has to be. MuPDF clips a FreeText appearance
+    to its rectangle, so text that does not fit would simply vanish; Emberleaf sizes the
     rectangle to the content instead.
     """
     usable = max(width - 2 * TEXT_INSET, 1.0)
@@ -93,9 +104,13 @@ def wrap_text(text: str, width: float, fontname: str, fontsize: float) -> list[s
 
 
 def required_height(text: str, width: float, fontname: str, fontsize: float) -> float:
-    """Height in points a FreeText rectangle needs to hold ``text`` at ``width``."""
+    """Height in points a FreeText rectangle needs to hold ``text`` at ``width``.
+
+    One line box per wrapped line is enough: the deepest Base-14 descender reaches
+    ``FIRST_BASELINE_FACTOR + 0.3`` ems, which still fits inside ``LINE_FACTOR`` ems.
+    """
     lines = wrap_text(text, width, fontname, fontsize)
-    return len(lines) * fontsize * LINE_FACTOR + 2 * TEXT_INSET
+    return len(lines) * fontsize * LINE_FACTOR
 
 
 def parse_da(da: str) -> tuple[str, float, tuple[float, float, float]]:
@@ -316,6 +331,30 @@ class PdfDocument:
                     page.delete_annot(annot)
                     self._touch(pno)
                     return True
+        return False
+
+    def set_annot_hidden(self, pno: int, xref: int, hidden: bool) -> bool:
+        """Show or hide one annotation without counting as an edit.
+
+        The in-place editor draws the note itself while you type, so the baked-in
+        appearance underneath has to get out of the way or the text would be drawn
+        twice. Hiding is a display flag, it is always put back, and it deliberately
+        leaves :attr:`dirty` alone so opening an editor never makes the document look
+        unsaved.
+        """
+        with self.lock:
+            page = self.doc[pno]
+            for annot in page.annots():
+                if annot.xref != xref:
+                    continue
+                flags = annot.flags
+                updated = flags | HIDDEN_FLAG if hidden else flags & ~HIDDEN_FLAG
+                if updated != flags:
+                    was_dirty = self.dirty
+                    annot.set_flags(updated)
+                    self._touch(pno)
+                    self.dirty = was_dirty
+                return True
         return False
 
     def text_annots(self, pno: int) -> list[TextAnnot]:

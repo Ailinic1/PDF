@@ -113,6 +113,31 @@ class PageRenderer(QObject):
                 best = image
         return best
 
+    def render_now(self, pno: int, zoom: float) -> None:
+        """Rasterise a page on the calling thread and cache it straight away.
+
+        Used where a frame of stale bitmap would be visible: opening an in-place editor
+        hides the annotation it is standing in for, and the page has to come back
+        without that annotation immediately, not one worker round-trip later.
+        """
+        if self._doc is None:
+            return
+        key = (pno, _zkey(zoom))
+        if key in self._cache:
+            return
+        try:
+            samples, width, height, stride = self._doc.render(pno, key[1])
+            image = QImage(samples, width, height, stride, QImage.Format.Format_RGB888).copy()
+        except Exception as exc:
+            log.warning("immediate render failed for page %s: %s", pno, exc)
+            return
+        self._pending.discard(key)
+        self._cache[key] = image
+        self._bytes += image.sizeInBytes()
+        self._cache.move_to_end(key)
+        self._trim(protect=key)
+        self.pageReady.emit(pno, key[1])
+
     def request(self, pno: int, zoom: float) -> None:
         if self._doc is None:
             return

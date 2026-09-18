@@ -27,6 +27,11 @@ annotations** that any other viewer can read.
   restyle it from the toolbar, nudge it with the arrow keys, or delete it — all undoable.
   Each one is a real `FreeText` annotation with a generated appearance stream, not a
   flattened image, and Emberleaf can edit FreeText written by other applications too.
+- **Editing happens on the page itself.** There is no editor panel and no overlay window:
+  the caret simply appears in the note, in the same font, size, colour and position the
+  PDF will use, because the editor draws with MuPDF's own font programs on MuPDF's own
+  baseline grid. A note looks identical whether or not you are typing in it — checked by
+  a test that compares the two renderings pixel by pixel.
 - **A real highlighter.** Drag across text and the highlight snaps to the words
   underneath, merged into one rectangle per line, so a multi-line sweep looks like a
   marker pen rather than a loose translucent box. Pages with no extractable text fall
@@ -115,12 +120,12 @@ To remove everything:
 | `Ctrl+S` / `Ctrl+Shift+S` | Save / Save as |
 | `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / Redo |
 | `S` / `T` / `H` | Select tool / Text tool / Highlight tool |
-| Double-click | Edit the text box under the pointer |
+| Double-click | Edit the text box under the pointer, caret where you clicked |
 | `Enter` / `F2` | Edit the selected text box |
 | `Del` | Delete the selected text box |
 | Arrow keys | Nudge the selected box (`Shift` for 10× steps) |
 | `Esc` | Cancel the text box, or disarm the active tool |
-| `Ctrl+Enter` | Place the text box you are typing in |
+| `Ctrl+Enter` | Keep the text you are typing (clicking away does the same) |
 | `Ctrl` + mouse wheel | Zoom at the pointer |
 | `Ctrl++` / `Ctrl+-` | Zoom in / out |
 | `Ctrl+1` / `Ctrl+2` | Fit width / Fit page |
@@ -138,8 +143,9 @@ To remove everything:
 GUI tests run on Qt's offscreen platform, so no display is needed. They cover rendering
 and navigation, page/zoom memory across a rename, the text and highlight tools end to
 end, the full text-box lifecycle (drag out, move, resize, re-wrap, re-edit, restyle,
-delete, undo/redo), the chapters panel against both a real outline and a document with
-none, and — importantly — an **interoperability test** that renders the saved annotations
+delete, undo/redo), a **pixel-comparison test** that opens the in-place editor over a
+note and insists the canvas does not change, the chapters panel against both a real
+outline and a document with none, and — importantly — an **interoperability test** that renders the saved annotations
 with poppler's `pdftoppm`, the same engine Xreader and evince use, and asserts the ink
 actually appears.
 
@@ -157,7 +163,8 @@ src/emberleaf/      application package
   outline.py        chapter extraction and heading detection
   chapters.py       the chapters dock
   theme.py          palettes and QSS substitution
-  textbox.py        the in-place text editor
+  inline_edit.py    the in-place, chrome-free text editor
+  pdffont.py        MuPDF's Base-14 font programs, handed to Qt
   widgets.py        colour swatch button
 resources/          icon.svg, generated icons, QSS theme, screenshots
 packaging/          .desktop entry, PyInstaller spec, .ico

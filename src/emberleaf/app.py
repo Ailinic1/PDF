@@ -14,6 +14,7 @@ from . import APP_ID, APP_NAME, APP_VERSION, ORG_DOMAIN
 from .config import icon_path
 from .db import StateStore
 from .mainwindow import MainWindow
+from .pdffont import register_base14
 
 log = logging.getLogger(__name__)
 
@@ -41,6 +42,7 @@ def main(argv: list[str] | None = None) -> int:
     QApplication.setDesktopFileName(APP_ID)
 
     app = QApplication(sys.argv[:1])
+    register_base14()
     path = icon_path()
     if path is not None:
         app.setWindowIcon(QIcon(str(path)))

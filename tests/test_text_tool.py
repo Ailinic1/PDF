@@ -64,9 +64,9 @@ def main() -> int:
     spin(150)
     assert win.view.text_editor_active, "text box did not open"
 
-    win.view._editor.edit.setPlainText("Hello from Emberleaf")
+    win.view.editor.set_text("Hello from Emberleaf")
     spin(50)
-    win.view._editor._commit()
+    win.view.editor.commit()
     spin(200)
     assert not win.view.text_editor_active
     assert win.doc.annot_count(win.view.current_page) == 1, "annotation not created"

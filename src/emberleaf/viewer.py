@@ -14,9 +14,17 @@ from PySide6.QtCore import QPointF, QRectF, QSizeF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen, QTransform, QWheelEvent
 from PySide6.QtWidgets import QGraphicsItem, QGraphicsScene, QGraphicsView
 
-from .document import FONT_LABELS, FREETEXT_FONTS, PdfDocument, TextAnnot, pymupdf
+from .document import (
+    FONT_LABELS,
+    FREETEXT_FONTS,
+    LINE_FACTOR,
+    PdfDocument,
+    TextAnnot,
+    pymupdf,
+)
+from .inline_edit import InlineTextItem
+from .pdffont import qt_family
 from .render import PageRenderer
-from .textbox import TextBoxEditor
 from .theme import DARK, DEFAULT_HIGHLIGHT_COLOR, DEFAULT_TEXT_COLOR
 
 log = logging.getLogger(__name__)
@@ -37,6 +45,8 @@ MIN_BOX_W = 36.0
 MIN_BOX_H = 14.0
 #: A press-drag shorter than this is treated as a plain click.
 DRAG_SLOP_PX = 4.0
+#: Width of a text box dropped with a single click, in PDF points.
+DEFAULT_BOX_WIDTH_PT = 260.0
 
 
 class Tool(Enum):
@@ -179,6 +189,8 @@ class PdfView(QGraphicsView):
     annotGeometryChanged = Signal(int, int, QRectF, QRectF)
     #: ``(page, xref, new text)`` after editing an existing box.
     annotTextChanged = Signal(int, int, str)
+    #: An in-place editor opened (``True``) or closed (``False``).
+    editingChanged = Signal(bool)
     annotDeleteRequested = Signal(int, int)
 
     def __init__(self, parent=None):
@@ -210,6 +222,9 @@ class PdfView(QGraphicsView):
         self._new_box_origin = QPointF()
         self._new_box_rect: QRectF | None = None
         self._edit_target: tuple[int, int] | None = None
+        self._editor: InlineTextItem | None = None
+        #: The annotation hidden behind the open editor, so it can be shown again.
+        self._hidden_annot: tuple[int, int] | None = None
 
         self.setScene(QGraphicsScene(self))
         self.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.TextAntialiasing)
@@ -223,10 +238,6 @@ class PdfView(QGraphicsView):
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.apply_colors(self.colors)
-
-        self._editor = TextBoxEditor(self.viewport())
-        self._editor.committed.connect(self._finish_text)
-        self._editor.cancelled.connect(self.cancel_text)
 
         self._settle = QTimer(self)
         self._settle.setSingleShot(True)
@@ -246,6 +257,7 @@ class PdfView(QGraphicsView):
         self.rebuild_scene()
 
     def rebuild_scene(self) -> None:
+        self.cancel_text()  # the editor lives in the scene that is about to be cleared
         scene = self.scene()
         scene.clear()
         self._items = []
@@ -482,65 +494,152 @@ class PdfView(QGraphicsView):
 
     @property
     def text_editor_active(self) -> bool:
-        return self._text_page is not None or self._edit_target is not None
+        return self._editor is not None
+
+    @property
+    def editor(self) -> InlineTextItem | None:
+        """The open in-place editor, if there is one."""
+        return self._editor
 
     def set_text_style(self, fontsize: float, color: str, family: str) -> None:
         self.text_fontsize = float(fontsize)
         self.text_color = color
         self.text_family = family
-        if self.text_editor_active:
-            self._editor.apply_style(fontsize, color, family)
+        editor = self._editor
+        if editor is not None:
+            # Restyling while typing: keep the text and the rectangle, change the ink.
+            editor.configure(
+                editor.page_rect,
+                editor.text(),
+                FREETEXT_FONTS.get(family, "helv"),
+                float(fontsize),
+                QColor(color),
+            )
+            editor.activate()
 
     def begin_text(self, item: PageItem, viewport_pos, page_rect: QRectF | None = None) -> None:
         """Open an editable text box, either at a click point or in a dragged rectangle."""
+        if page_rect is None:
+            origin = self._clamp_to_page(item, item.mapFromScene(self.mapToScene(viewport_pos)))
+            page = item.boundingRect()
+            width = min(DEFAULT_BOX_WIDTH_PT, max(page.right() - origin.x(), MIN_BOX_W))
+            page_rect = QRectF(
+                origin, QSizeF(width, LINE_FACTOR * float(self.text_fontsize))
+            )
+            page_rect = _clamp_rect(page_rect, page)
         self._text_page = item.pno
         self._edit_target = None
-        size_px = None
-        if page_rect is not None:
-            viewport_pos = self.mapFromScene(item.mapToScene(page_rect.topLeft()))
-            size_px = (
-                int(page_rect.width() * self._zoom),
-                int(page_rect.height() * self._zoom),
-            )
-        self._editor.begin(
-            viewport_pos,
-            self._zoom,
-            self.text_fontsize,
-            self.text_color,
-            self.text_family,
-            size_px=size_px,
+        self._open_editor(
+            item.pno,
+            page_rect,
+            "",
+            FREETEXT_FONTS.get(self.text_family, "helv"),
+            float(self.text_fontsize),
+            QColor(self.text_color),
         )
 
+    def edit_annot(self, annot: TextAnnot, caret_at: QPointF | None = None) -> None:
+        """Edit an existing text box in place, hiding the baked-in appearance."""
+        if not (0 <= annot.pno < len(self._items)):
+            return
+        self.cancel_text()
+        self._edit_target = (annot.pno, annot.xref)
+        self._text_page = None
+        if self._doc is not None and self._doc.set_annot_hidden(annot.pno, annot.xref, True):
+            self._hidden_annot = (annot.pno, annot.xref)
+            self._rerender_page(annot.pno)
+        self._open_editor(
+            annot.pno,
+            self._rect_of(annot),
+            annot.text,
+            annot.fontname,
+            annot.fontsize,
+            QColor.fromRgbF(*annot.color),
+            caret_at=caret_at,
+        )
+
+    def _open_editor(
+        self,
+        pno: int,
+        rect: QRectF,
+        text: str,
+        fontname: str,
+        fontsize: float,
+        color: QColor,
+        caret_at: QPointF | None = None,
+    ) -> None:
+        editor = InlineTextItem(self._items[pno])
+        editor.configure(rect, text, fontname, fontsize, color)
+        editor.committed.connect(self._finish_text)
+        editor.cancelled.connect(self.cancel_text)
+        self._editor = editor
+        self.setFocus(Qt.FocusReason.OtherFocusReason)
+        editor.activate()
+        if caret_at is not None:
+            editor.place_cursor_at(caret_at)
+        self._items[pno].update()
+        self.editingChanged.emit(True)
+
+    def _rerender_page(self, pno: int) -> None:
+        """Re-rasterise one page immediately, so nothing flashes as an editor opens."""
+        if self.renderer is not None:
+            self.renderer.invalidate(pno)
+            self.renderer.render_now(pno, self.render_zoom())
+        if 0 <= pno < len(self._items):
+            self._items[pno].update()
+
     def cancel_text(self) -> None:
+        self._close_editor()
+
+    def _close_editor(self) -> None:
+        """Tear the editor down and put the annotation it was standing in for back."""
+        editor = self._editor
+        self._editor = None
         self._text_page = None
         self._edit_target = None
-        self._editor.finish()
+        if editor is not None:
+            editor.deactivate()
+            scene = editor.scene()
+            editor.setParentItem(None)
+            if scene is not None:
+                scene.removeItem(editor)
+            editor.deleteLater()
+        hidden = self._hidden_annot
+        self._hidden_annot = None
+        if hidden is not None and self._doc is not None:
+            pno, xref = hidden
+            self._doc.set_annot_hidden(pno, xref, False)
+            self._rerender_page(pno)
+        self.setFocus(Qt.FocusReason.OtherFocusReason)
+        if editor is not None:
+            self.editingChanged.emit(False)
 
     def _finish_text(self, text: str) -> None:
-        if self._edit_target is not None:
-            pno, xref = self._edit_target
-            self.cancel_text()
-            self.annotTextChanged.emit(pno, xref, text)
+        editor = self._editor
+        if editor is None:
             return
+        rect = editor.page_rect
+        # The rectangle is grown to the text the user can actually see, so what is
+        # written into the PDF is what was on screen a moment ago.
+        rect.setHeight(max(rect.height(), editor.content_height()))
+        target = self._edit_target
         pno = self._text_page
-        if pno is None or not (0 <= pno < len(self._items)):
-            self.cancel_text()
+        self._close_editor()
+
+        if target is not None:
+            self.annotTextChanged.emit(target[0], target[1], text)
             return
-        # Derive the annotation rectangle from where the text area actually ended up,
-        # so a box nudged away from the viewport edge still lands where the user sees it.
-        area = self._editor.text_area_rect()
-        item = self._items[pno]
-        origin = item.mapFromScene(self.mapToScene(area.topLeft()))
-        size = QSizeF(area.width() / self._zoom, area.height() / self._zoom)
-        self.cancel_text()
-        fontname = FREETEXT_FONTS.get(self.text_family, "helv")
+        if pno is None or not (0 <= pno < len(self._items)):
+            return
+        if not text.strip():
+            return
         self.textCommitted.emit(
             pno,
-            QRectF(origin, size),
+            rect,
             text,
             float(self.text_fontsize),
             self.text_color,
-            fontname,
+            FREETEXT_FONTS.get(self.text_family, "helv"),
         )
 
     # -- selection overlay --------------------------------------------------
@@ -548,6 +647,10 @@ class PdfView(QGraphicsView):
     def _paint_selection(self, painter: QPainter, pno: int) -> None:
         selected = self._selected
         if selected is None or selected.pno != pno:
+            return
+        if self._editor is not None:
+            # While a box is being edited it has to look exactly like a box that is
+            # not being edited, so the frame and handles stay away.
             return
         live = self._drag_rect or self._rect_of(selected)
         accent = QColor(self.colors["accent"])
@@ -586,8 +689,8 @@ class PdfView(QGraphicsView):
         wash = QColor(self.colors["accent2"])
         wash.setAlpha(38)
         painter.fillRect(live, wash)
-        font = QFont(FONT_LABELS.get(annot.fontname, "Helvetica"))
-        font.setPointSizeF(max(annot.fontsize, 1.0))
+        font = QFont(qt_family(annot.fontname))
+        font.setPointSizeF(max(annot.fontsize, 1.0) * 0.75)
         painter.setFont(font)
         ink = QColor.fromRgbF(*annot.color)
         ink.setAlpha(150)
@@ -677,26 +780,8 @@ class PdfView(QGraphicsView):
 
     def edit_selected(self) -> None:
         """Open the in-place editor on the selected box."""
-        selected = self._selected
-        if selected is None or not (0 <= selected.pno < len(self._items)):
-            return
-        item = self._items[selected.pno]
-        rect = self._rect_of(selected)
-        top_left = self.mapFromScene(item.mapToScene(rect.topLeft()))
-        self._edit_target = (selected.pno, selected.xref)
-        self._text_page = None
-        self._editor.begin(
-            top_left,
-            self._zoom,
-            selected.fontsize,
-            QColor.fromRgbF(*selected.color).name(),
-            FONT_LABELS.get(selected.fontname, "Helvetica"),
-            text=selected.text,
-            size_px=(
-                int(rect.width() * self._zoom),
-                int(rect.height() * self._zoom),
-            ),
-        )
+        if self._selected is not None:
+            self.edit_annot(self._selected)
 
     # -- highlight tool -----------------------------------------------------
 
@@ -744,6 +829,15 @@ class PdfView(QGraphicsView):
             super().mousePressEvent(event)
             return
         position = event.position().toPoint()
+        if self._editor is not None:
+            scene_point = self.mapToScene(position)
+            if self._editor.sceneBoundingRect().contains(scene_point):
+                # Inside the box: the editor places the caret or starts a selection.
+                super().mousePressEvent(event)
+                return
+            # Clicking away keeps what was typed, the way PDF-XChange does, and the
+            # click then goes on to do whatever it would normally have done.
+            self._editor.commit()
         item = self.page_item_at(position)
 
         if self._tool is Tool.TEXT:
@@ -827,6 +921,9 @@ class PdfView(QGraphicsView):
         super().mouseReleaseEvent(event)
 
     def mouseDoubleClickEvent(self, event) -> None:
+        if self._editor is not None:
+            super().mouseDoubleClickEvent(event)
+            return
         if self._tool is Tool.SELECT and event.button() == Qt.MouseButton.LeftButton:
             position = event.position().toPoint()
             item = self.page_item_at(position)
@@ -837,7 +934,7 @@ class PdfView(QGraphicsView):
                     self._drag_handle = None
                     self._drag_rect = None
                     self.select_annot(annot)
-                    self.edit_selected()
+                    self.edit_annot(annot, caret_at=page_point)
                     event.accept()
                     return
         super().mouseDoubleClickEvent(event)
@@ -923,10 +1020,12 @@ class PdfView(QGraphicsView):
 
     def keyPressEvent(self, event) -> None:
         key = event.key()
+        if self._editor is not None:
+            # Typing, navigating and Escape all belong to the editor while it is open.
+            super().keyPressEvent(event)
+            return
         if key == Qt.Key.Key_Escape:
-            if self.text_editor_active:
-                self.cancel_text()
-            elif self._selected is not None:
+            if self._selected is not None:
                 self.clear_selection()
             else:
                 self.toolCleared.emit()

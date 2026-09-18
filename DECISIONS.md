@@ -186,3 +186,55 @@ non-interactively.
 - Detection is a heuristic and says so: when nothing stands out, the panel explains that
   the PDF has no outline and no headings that differ from its body text, rather than
   showing an empty box.
+
+## Editing text in place
+
+The editor used to be a panel: a bordered frame with its own background, a hint label and
+Place/Cancel buttons, floating over the page. It worked, but a note looked like one thing
+while you read it and something else while you typed in it. PDF-XChange does not do that,
+and neither does Emberleaf any more.
+
+- **The editor is a scene item, not an overlay widget.** `InlineTextItem` is a
+  `QGraphicsTextItem` parented to the page it belongs to, so it lives in PDF user space:
+  it scrolls with the page, zooms with the page, and needs no repositioning code at all.
+  An overlay widget would have had to be re-placed on every scroll and zoom, and would
+  still have been a rectangle of *widget* sitting on top of a rectangle of *paper*.
+- **It borrows MuPDF's own font programs.** `pdffont.qt_family` pulls the Base-14 face out
+  of MuPDF (`pymupdf.Font("helv").buffer`) and registers it with Qt, so the editor and the
+  saved PDF draw from one set of outlines. A look-alike system font would have re-spaced
+  the text the moment the caret appeared.
+- **...and registers them before anything else has drawn text.** Nimbus Sans is usually
+  installed system-wide too, and the two copies do not rasterise identically - the system
+  one comes out about a quarter lighter through a scaled transform. Qt keeps whichever it
+  resolved first, so registration happens as the window is constructed, ahead of any
+  layout. This was found by measuring, not by reasoning: see `tests/test_inline_editing.py`.
+- **Text is laid out at 256 px and the item is scaled down to points.** Qt rounds font
+  sizes to whole pixels, so laying out an 11 pt note directly would round every glyph
+  advance and the line would visibly re-space against the PDF's. At 256 px the same
+  rounding is a 0.2% effect, and the item's scale factor carries it back to exact points.
+- **The geometry comes from MuPDF's appearance stream, not from guesswork.** Reading what
+  `add_freetext_annot` actually emits shows text starting flush with the rectangle's left
+  edge - there is no inset - with the first baseline `1.2 - 0.4 = 0.8` ems below the top
+  and a 1.2 em line advance. `FIRST_BASELINE_FACTOR` and `LINE_FACTOR` are those numbers,
+  and the editor measures where Qt put its own first baseline and shifts itself to match.
+  `TEXT_INSET` is consequently 0, and `required_height` no longer pads by six points it
+  never needed.
+- **The annotation underneath is hidden while it is edited.** Otherwise the baked-in
+  appearance would show through the live text and every glyph would be drawn twice. The
+  hide is the PDF `Hidden` flag, it is always put back, and it deliberately does not mark
+  the document dirty - opening an editor is not an edit. The page is re-rasterised
+  synchronously (`PageRenderer.render_now`) so the swap happens within one frame instead
+  of flashing doubled text for a worker round-trip.
+- **The selection frame stays away while editing**, for the same reason the panel went:
+  a note being edited has to look like a note that is not.
+- **The caret is drawn by hand with a cosmetic pen.** Qt's own caret is one *document*
+  unit wide, which after the 256 px scale-down is a fraction of a screen pixel - invisible.
+  A cosmetic pen keeps it 1.6 px at every zoom.
+- **Clicking away keeps what you typed**, as PDF-XChange does; Escape discards it and
+  Ctrl+Enter is still there. Committing on focus loss was rejected because reaching for the
+  font size in the toolbar would have counted as leaving.
+- **The proof is a pixel comparison, not an eyeball.** `tests/test_inline_editing.py` grabs
+  the canvas with a note rendered into the page, opens the editor over it, grabs again, and
+  requires the ink to sit in the same place to within half a point with the coverage within
+  a few percent. It currently measures a mean difference of about 3/255 and no shift at
+  all. That test is what makes "you cannot tell" a claim rather than an opinion.

@@ -174,7 +174,7 @@ QPushButton:pressed {
     color: #2b1a10;
 }
 
-QPushButton:default, QPushButton#textBoxPlace {
+QPushButton:default {
     background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
                                 stop:0 @accent_hi, stop:1 @accent);
     color: #2b1a10;
@@ -303,22 +303,6 @@ QProgressBar::chunk {
 }
 
 /* ---- the on-canvas text box ------------------------------------------- */
-
-QFrame#textBoxEditor {
-    background: @surface;
-    border: 1px solid @accent;
-    border-radius: 6px;
-}
-
-QPlainTextEdit#textBoxInput {
-    border: 1px solid @border;
-    border-radius: 4px;
-}
-
-QLabel#textBoxHint {
-    color: @text_dim;
-    font-size: 11px;
-}
 
 /* ---- chapters panel --------------------------------------------------- */
 

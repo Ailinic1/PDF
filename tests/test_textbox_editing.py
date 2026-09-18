@@ -92,17 +92,18 @@ def main() -> int:
     drag(win.view, page_to_view(win, 0, 70, 560), page_to_view(win, 0, 250, 600))
     spin(150)
     assert win.view.text_editor_active, "dragging with the text tool did not open an editor"
-    win.view._editor.edit.setPlainText(LONG)
+    win.view.editor.set_text(LONG)
     spin(50)
-    win.view._editor._commit()
+    win.view.editor.commit()
     spin(200)
 
     box = only_box(win)
     print(f"created: rect={box.rect}  width={box.rect.width:.0f}pt")
-    # The box was dragged ~180pt wide; the wrapped text needs several lines, so the
-    # height must have grown well past the 40pt that was dragged out.
+    # The box was dragged ~180pt wide; at 11pt the text wraps to four lines, so the
+    # height must have grown from the 40pt dragged out to four lines of MuPDF's
+    # 1.2 em grid (52.8pt).
     assert 150 < box.rect.width < 220, box.rect.width
-    assert box.rect.height > 60, f"box did not grow to fit wrapped text: {box.rect.height}"
+    assert box.rect.height > 50, f"box did not grow to fit wrapped text: {box.rect.height}"
     assert win.view.tool is Tool.SELECT, "should return to the select tool after placing"
     assert win.view.selected_annot is not None, "new box should be selected"
     print(f"wrapped height = {box.rect.height:.0f}pt -> auto-fitted to content")
@@ -135,9 +136,9 @@ def main() -> int:
     send(win.view, QMouseEvent.Type.MouseButtonDblClick, centre, Qt.MouseButton.LeftButton)
     spin(150)
     assert win.view.text_editor_active, "double-click did not open the editor"
-    assert win.view._editor.edit.toPlainText() == LONG, "editor was not pre-filled"
-    win.view._editor.edit.setPlainText("Edited after the fact.")
-    win.view._editor._commit()
+    assert win.view.editor.text() == LONG, "editor was not pre-filled"
+    win.view.editor.set_text("Edited after the fact.")
+    win.view.editor.commit()
     spin(200)
     edited = only_box(win)
     print(f"edited:  {edited.text!r}, height now {edited.rect.height:.0f}pt")

@@ -37,6 +37,7 @@ from .config import icon_path
 from .db import StateStore, ViewState
 from .document import FREETEXT_FONTS, PdfDocument, PdfError, pymupdf
 from .outline import ChapterFinder
+from .pdffont import register_base14
 from .render import PageRenderer
 from .theme import (
     DEFAULT_HIGHLIGHT_COLOR,
@@ -59,6 +60,8 @@ STATE_FLUSH_MS = 4000
 class MainWindow(QMainWindow):
     def __init__(self, store: StateStore, parent: QWidget | None = None):
         super().__init__(parent)
+        # Before any widget has laid text out: see register_base14().
+        register_base14()
         self.store = store
         self.doc: PdfDocument | None = None
         self.renderer = PageRenderer(self)
@@ -95,6 +98,7 @@ class MainWindow(QMainWindow):
         self.view.selectionChanged.connect(self._on_selection_changed)
         self.view.annotGeometryChanged.connect(self._on_annot_geometry_changed)
         self.view.annotTextChanged.connect(self._on_annot_text_changed)
+        self.view.editingChanged.connect(self._on_editing_changed)
         self.view.annotDeleteRequested.connect(self._on_annot_delete_requested)
         self.undo_stack.pageDirty.connect(self._on_page_dirty)
         self.undo_stack.changed.connect(self._update_undo_actions)
@@ -669,6 +673,16 @@ class MainWindow(QMainWindow):
         self.status_right.setText(
             "Text box selected - drag to move, handles to resize, double-click to edit"
         )
+
+    @Slot(bool)
+    def _on_editing_changed(self, editing: bool) -> None:
+        """The editor has no chrome of its own, so the hint lives in the status bar."""
+        if editing:
+            self.status_right.setText(
+                "Editing in place - click away or Ctrl+Enter to keep, Esc to discard"
+            )
+        elif self.status_right.text().startswith("Editing in place"):
+            self.status_right.setText("")
 
     @Slot(int, int, QRectF, QRectF)
     def _on_annot_geometry_changed(
