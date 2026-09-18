@@ -23,7 +23,8 @@ from .document import (
     pymupdf,
 )
 from .inline_edit import InlineTextItem
-from .pdffont import qt_family
+from .pdffont import qt_family, qt_family_from_buffer
+from .textedit import TextBlock
 from .render import PageRenderer
 from .theme import DARK, DEFAULT_HIGHLIGHT_COLOR, DEFAULT_TEXT_COLOR
 
@@ -49,6 +50,10 @@ DRAG_SLOP_PX = 4.0
 DEFAULT_BOX_WIDTH_PT = 260.0
 #: Below this, a viewport has not been laid out yet and is not worth fitting to.
 MIN_VIEWPORT_PX = 120
+#: Points of margin around the patch that hides page text while it is being edited.
+PATCH_PAD_PT = 1.0
+#: Samples taken across a block to work out the paper colour behind its text.
+PATCH_SAMPLES = 2500
 
 
 class Tool(Enum):
@@ -57,6 +62,8 @@ class Tool(Enum):
     SELECT = "select"
     TEXT = "text"
     HIGHLIGHT = "highlight"
+    #: Edit the words already in the PDF, as opposed to annotating over them.
+    PAGE_TEXT = "page_text"
 
 
 class Handle(Enum):
@@ -193,6 +200,8 @@ class PdfView(QGraphicsView):
     annotTextChanged = Signal(int, int, str)
     #: An in-place editor opened (``True``) or closed (``False``).
     editingChanged = Signal(bool)
+    #: ``(page, block, new text)`` after editing the page's own text.
+    pageTextChanged = Signal(int, object, str)
     annotDeleteRequested = Signal(int, int)
 
     def __init__(self, parent=None):
@@ -227,6 +236,10 @@ class PdfView(QGraphicsView):
         self._editor: InlineTextItem | None = None
         #: The annotation hidden behind the open editor, so it can be shown again.
         self._hidden_annot: tuple[int, int] | None = None
+        #: The paragraph of page text being edited, and the patch covering it.
+        self._page_block: TextBlock | None = None
+        self._patch: tuple[int, QRectF, QColor] | None = None
+        self._hover_block: tuple[int, QRectF] | None = None
 
         self.setScene(QGraphicsScene(self))
         self.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.TextAntialiasing)
@@ -457,6 +470,8 @@ class PdfView(QGraphicsView):
 
     def paint_overlays(self, painter: QPainter, pno: int, rect: QRectF) -> None:
         """Draw tool previews and the text-box selection frame over the page."""
+        self._paint_patch(painter, pno)
+        self._paint_hover_block(painter, pno)
         self._paint_selection(painter, pno)
         self._paint_new_box(painter, pno)
         if pno != self._hl_page or not self._hl_rects:
@@ -478,12 +493,14 @@ class PdfView(QGraphicsView):
         return self._tool
 
     def set_tool(self, tool: Tool) -> None:
-        if tool is not Tool.TEXT:
+        if tool is not Tool.TEXT and tool is not Tool.PAGE_TEXT:
             self.cancel_text()
         if tool is not Tool.HIGHLIGHT:
             self._end_highlight(commit=False)
         if tool is not Tool.SELECT:
             self.clear_selection()
+        if tool is not Tool.PAGE_TEXT:
+            self._set_hover_block(None, None)
         self._tool = tool
         if tool is Tool.SELECT:
             # Dragging empty space still pans; presses on a text box are intercepted.
@@ -492,7 +509,9 @@ class PdfView(QGraphicsView):
         else:
             self.setDragMode(QGraphicsView.DragMode.NoDrag)
             cursor = (
-                Qt.CursorShape.IBeamCursor if tool is Tool.TEXT else Qt.CursorShape.CrossCursor
+                Qt.CursorShape.IBeamCursor
+                if tool in (Tool.TEXT, Tool.PAGE_TEXT)
+                else Qt.CursorShape.CrossCursor
             )
             self.viewport().setCursor(cursor)
 
@@ -523,8 +542,9 @@ class PdfView(QGraphicsView):
         self.text_color = color
         self.text_family = family
         editor = self._editor
-        if editor is not None:
+        if editor is not None and self._page_block is None:
             # Restyling while typing: keep the text and the rectangle, change the ink.
+            # Page text is not restyled this way - it keeps the document's own face.
             editor.configure(
                 editor.page_rect,
                 editor.text(),
@@ -584,10 +604,27 @@ class PdfView(QGraphicsView):
         fontsize: float,
         color: QColor,
         caret_at: QPointF | None = None,
+        family: str | None = None,
+        line_height: float | None = None,
+        baseline: float | None = None,
+        justify: bool = False,
     ) -> None:
         editor = InlineTextItem(self._items[pno])
-        editor.configure(rect, text, fontname, fontsize, color)
-        editor.committed.connect(self._finish_text)
+        editor.configure(
+            rect,
+            text,
+            fontname,
+            fontsize,
+            color,
+            family=family,
+            line_height=line_height,
+            baseline=baseline,
+            justify=justify,
+        )
+        if self._page_block is not None:
+            editor.committed.connect(self._finish_page_text)
+        else:
+            editor.committed.connect(self._finish_text)
         editor.cancelled.connect(self.cancel_text)
         self._editor = editor
         self.setFocus(Qt.FocusReason.OtherFocusReason)
@@ -621,6 +658,11 @@ class PdfView(QGraphicsView):
             if scene is not None:
                 scene.removeItem(editor)
             editor.deleteLater()
+        self._page_block = None
+        patch = self._patch
+        self._patch = None
+        if patch is not None and 0 <= patch[0] < len(self._items):
+            self._items[patch[0]].update()
         hidden = self._hidden_annot
         self._hidden_annot = None
         if hidden is not None and self._doc is not None:
@@ -658,6 +700,140 @@ class PdfView(QGraphicsView):
             self.text_color,
             FREETEXT_FONTS.get(self.text_family, "helv"),
         )
+
+    # -- editing the page's own text ----------------------------------------
+
+    def block_at(self, item: PageItem, page_point: QPointF) -> TextBlock | None:
+        """The paragraph of page text under a point, if any."""
+        if self._doc is None:
+            return None
+        return self._doc.text_block_at(item.pno, _to_point(page_point))
+
+    def begin_page_text(self, item: PageItem, page_point: QPointF) -> bool:
+        """Edit the paragraph under the pointer, in place.
+
+        The page is rasterised with that paragraph still on it, so the original has to
+        be covered while the live text stands in for it. The cover is painted in the
+        paper's own colour, sampled from the page as rendered, and nothing is written
+        to the document until the edit is kept.
+        """
+        block = self.block_at(item, page_point)
+        if block is None or self._doc is None:
+            return False
+        self.cancel_text()
+
+        rect = QRectF(
+            block.rect.x0, block.rect.y0, block.rect.width, block.rect.height
+        )
+        self._page_block = block
+        self._patch = (
+            item.pno,
+            rect.adjusted(-PATCH_PAD_PT, -PATCH_PAD_PT, PATCH_PAD_PT, PATCH_PAD_PT),
+            self._sample_paper(item, rect),
+        )
+        font = self._doc.edit_font(block, block.text)
+        family = (
+            qt_family_from_buffer(font.label, font.buffer, font.short)
+            if font.embedded
+            else qt_family(font.short)
+        )
+        item.update()
+        self._open_editor(
+            item.pno,
+            rect,
+            block.text,
+            font.short,
+            block.fontsize,
+            QColor.fromRgbF(*block.color),
+            caret_at=page_point,
+            family=family,
+            line_height=block.pitch,
+            baseline=block.lines[0].baseline,
+            justify=block.justified,
+        )
+        return True
+
+    def _sample_paper(self, item: PageItem, rect: QRectF) -> QColor:
+        """The colour of the paper behind a block: the commonest pixel in it.
+
+        Text covers a minority of a paragraph's rectangle, so the most frequent colour
+        in it is the background - which works on tinted paper and behind a wash, not
+        only on white.
+        """
+        fallback = QColor(self.colors["page"])
+        image = None
+        if self.renderer is not None:
+            image = self.renderer.get(item.pno, self.render_zoom()) or self.renderer.get_any(
+                item.pno
+            )
+        if image is None or image.isNull():
+            return fallback
+        page = item.boundingRect()
+        scale_x = image.width() / max(page.width(), 1.0)
+        scale_y = image.height() / max(page.height(), 1.0)
+        left, top = int(rect.left() * scale_x), int(rect.top() * scale_y)
+        right = min(int(rect.right() * scale_x), image.width() - 1)
+        bottom = min(int(rect.bottom() * scale_y), image.height() - 1)
+        if right <= left or bottom <= top:
+            return fallback
+        step = max(1, int(((right - left) * (bottom - top) / PATCH_SAMPLES) ** 0.5))
+        counts: dict[int, int] = {}
+        for y in range(max(top, 0), bottom, step):
+            for x in range(max(left, 0), right, step):
+                pixel = image.pixel(x, y)
+                counts[pixel] = counts.get(pixel, 0) + 1
+        if not counts:
+            return fallback
+        return QColor(max(counts.items(), key=lambda item_: item_[1])[0])
+
+    def _paint_patch(self, painter: QPainter, pno: int) -> None:
+        if self._patch is None or self._patch[0] != pno:
+            return
+        painter.fillRect(self._patch[1], self._patch[2])
+
+    def _paint_hover_block(self, painter: QPainter, pno: int) -> None:
+        """Outline the paragraph the page-text tool would open."""
+        if self._hover_block is None or self._hover_block[0] != pno:
+            return
+        painter.save()
+        pen = QPen(QColor(self.colors["accent"]))
+        pen.setCosmetic(True)
+        pen.setStyle(Qt.PenStyle.DashLine)
+        painter.setPen(pen)
+        wash = QColor(self.colors["accent2"])
+        wash.setAlpha(24)
+        painter.setBrush(wash)
+        painter.drawRect(self._hover_block[1])
+        painter.restore()
+
+    def _set_hover_block(self, pno: int | None, rect: QRectF | None) -> None:
+        previous = self._hover_block
+        self._hover_block = None if pno is None or rect is None else (pno, rect)
+        for entry in (previous, self._hover_block):
+            if entry is not None and 0 <= entry[0] < len(self._items):
+                self._items[entry[0]].update()
+
+    def _update_block_hover(self, position) -> None:
+        item = self.page_item_at(position)
+        if item is None or self._editor is not None:
+            self._set_hover_block(None, None)
+            return
+        block = self.block_at(item, item.mapFromScene(self.mapToScene(position)))
+        if block is None:
+            self._set_hover_block(None, None)
+            return
+        self._set_hover_block(
+            item.pno,
+            QRectF(block.rect.x0, block.rect.y0, block.rect.width, block.rect.height),
+        )
+
+    def _finish_page_text(self, text: str) -> None:
+        block = self._page_block
+        if block is None:
+            return
+        self._close_editor()
+        if text.strip() and text.strip() != block.text.strip():
+            self.pageTextChanged.emit(block.pno, block, text.strip())
 
     # -- selection overlay --------------------------------------------------
 
@@ -867,6 +1043,13 @@ class PdfView(QGraphicsView):
                 self._new_box_rect = None
                 event.accept()
                 return
+        elif self._tool is Tool.PAGE_TEXT:
+            if item is not None:
+                page_point = item.mapFromScene(self.mapToScene(position))
+                self._set_hover_block(None, None)
+                if self.begin_page_text(item, page_point):
+                    event.accept()
+                    return
         elif self._tool is Tool.HIGHLIGHT:
             if item is not None:
                 self._hl_page = item.pno
@@ -914,6 +1097,8 @@ class PdfView(QGraphicsView):
             return
         if self._tool is Tool.SELECT and not event.buttons():
             self._update_hover_cursor(position)
+        elif self._tool is Tool.PAGE_TEXT and not event.buttons():
+            self._update_block_hover(position)
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:

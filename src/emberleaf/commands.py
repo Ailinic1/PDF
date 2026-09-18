@@ -22,6 +22,7 @@ if TYPE_CHECKING:  # pragma: no cover
     import pymupdf
 
     from .document import PdfDocument, TextAnnot
+    from .textedit import TextBlock
 
 log = logging.getLogger(__name__)
 
@@ -170,6 +171,46 @@ class AddHighlight:
             self.ref.xref = None
 
 
+@dataclass
+class ReplacePageText:
+    """Rewrite a paragraph of the page's own text.
+
+    Undo restores the page's content stream verbatim rather than typesetting the old
+    words again, so undoing an edit leaves the page byte-for-byte as it was - which
+    re-typesetting could only approximate.
+    """
+
+    doc: "PdfDocument"
+    pno: int
+    block: "TextBlock"
+    text: str
+    before: bytes | None = None
+    after: bytes | None = None
+    #: How many lines the paragraph gained, for the window to mention.
+    lines_added: int = 0
+    label: str = "Edit page text"
+    #: Whether the edit has been performed once. The block description is only valid
+    #: against the page as it was, so it is never re-typeset: a redo replays the
+    #: content stream the first attempt produced.
+    applied: bool = False
+
+    def do(self) -> None:
+        if self.after is not None:
+            self.doc.set_page_content(self.pno, self.after)
+            return
+        if self.applied:
+            return
+        self.applied = True
+        result = self.doc.replace_block_text(self.block, self.text)
+        if result is not None:
+            self.before, self.after = result.before, result.after
+            self.lines_added = result.lines_added
+
+    def undo(self) -> None:
+        if self.before is not None:
+            self.doc.set_page_content(self.pno, self.before)
+
+
 class UndoStack(QObject):
     """A plain two-list undo stack; emits which page needs re-rendering."""
 
@@ -185,7 +226,9 @@ class UndoStack(QObject):
 
     def push(self, command) -> None:
         command.do()
-        self.refs.track(command.ref)
+        ref = getattr(command, "ref", None)
+        if ref is not None:  # page-text edits are not tied to an annotation
+            self.refs.track(ref)
         self._undo.append(command)
         del self._redo[:]
         if len(self._undo) > self._limit:

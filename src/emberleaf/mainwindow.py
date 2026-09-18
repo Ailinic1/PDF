@@ -29,6 +29,7 @@ from .commands import (
     AddHighlight,
     AnnotRef,
     DeleteFreeText,
+    ReplacePageText,
     UndoStack,
     UpdateFreeText,
 )
@@ -142,6 +143,7 @@ class MainWindow(QMainWindow):
         view.annotGeometryChanged.connect(active(tab, self._on_annot_geometry_changed))
         view.annotTextChanged.connect(active(tab, self._on_annot_text_changed))
         view.editingChanged.connect(active(tab, self._on_editing_changed))
+        view.pageTextChanged.connect(active(tab, self._on_page_text_changed))
         view.annotDeleteRequested.connect(active(tab, self._on_annot_delete_requested))
         tab.undo_stack.pageDirty.connect(active(tab, self._on_page_dirty))
         tab.undo_stack.changed.connect(active(tab, self._update_undo_actions))
@@ -230,6 +232,14 @@ class MainWindow(QMainWindow):
         self.act_text.setToolTip("Text tool: click a page to place a text box (T)")
         self.act_text.toggled.connect(self._on_tool_toggled)
 
+        self.act_edit_text = QAction("Edit text", self)
+        self.act_edit_text.setCheckable(True)
+        self.act_edit_text.setShortcut(QKeySequence("E"))
+        self.act_edit_text.setToolTip(
+            "Edit text tool: click a paragraph to change the PDF's own words (E)"
+        )
+        self.act_edit_text.toggled.connect(self._on_tool_toggled)
+
         self.act_highlight = QAction("Highlight", self)
         self.act_highlight.setCheckable(True)
         self.act_highlight.setShortcut(QKeySequence("H"))
@@ -242,6 +252,7 @@ class MainWindow(QMainWindow):
         )
         self.tool_group.addAction(self.act_select)
         self.tool_group.addAction(self.act_text)
+        self.tool_group.addAction(self.act_edit_text)
         self.tool_group.addAction(self.act_highlight)
 
         self.act_zoom_in = QAction("Zoom in", self)
@@ -417,6 +428,9 @@ class MainWindow(QMainWindow):
         )
         self.text_color_button.colorChanged.connect(self._push_text_style)
         bar.addWidget(self.text_color_button)
+
+        bar.addSeparator()
+        bar.addAction(self.act_edit_text)
 
         bar.addSeparator()
         bar.addAction(self.act_highlight)
@@ -822,6 +836,11 @@ class MainWindow(QMainWindow):
         if checked is self.act_text:
             view.set_tool(Tool.TEXT)
             self.status_right.setText("Text tool: click a page to place a text box")
+        elif checked is self.act_edit_text:
+            view.set_tool(Tool.PAGE_TEXT)
+            self.status_right.setText(
+                "Edit text tool: click a paragraph to rewrite the PDF's own words"
+            )
         elif checked is self.act_highlight:
             view.set_tool(Tool.HIGHLIGHT)
             self.status_right.setText("Highlight tool: drag across text to highlight")
@@ -898,6 +917,26 @@ class MainWindow(QMainWindow):
         self.status_right.setText(
             "Text box selected - drag to move, handles to resize, double-click to edit"
         )
+
+    def _on_page_text_changed(self, pno: int, block, text: str) -> None:
+        """Commit an edit to the page's own text."""
+        doc = self.doc
+        if doc is None:
+            return
+        command = ReplacePageText(doc=doc, pno=pno, block=block, text=text)
+        self.undo_stack.push(command)
+        if command.after is None:
+            self.status_right.setText("Nothing changed")
+            return
+        font = doc.edit_font(block, text)
+        how = "in the document's own font" if font.embedded else f"in {font.short}"
+        message = f"Rewrote a paragraph on page {pno + 1} {how}"
+        if command.lines_added:
+            # Nothing below the paragraph moves, so say so rather than let the reader
+            # discover it.
+            lines = "line" if command.lines_added == 1 else "lines"
+            message += f" - it grew by {command.lines_added} {lines}"
+        self.status_right.setText(message)
 
     @Slot(bool)
     def _on_editing_changed(self, editing: bool) -> None:
@@ -1106,6 +1145,7 @@ class MainWindow(QMainWindow):
             action.setEnabled(self.tabs.count() > 1)
         self.act_save_as.setEnabled(has_doc)
         self.act_text.setEnabled(has_doc)
+        self.act_edit_text.setEnabled(has_doc)
         self.act_highlight.setEnabled(has_doc)
         self.highlight_color_button.setEnabled(has_doc)
         self.font_box.setEnabled(has_doc)

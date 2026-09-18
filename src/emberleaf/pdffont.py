@@ -68,9 +68,34 @@ def register_base14() -> None:
         qt_family(short)
 
 
-def layout_font(fontname: str) -> QFont:
+def qt_family_from_buffer(key: str, buffer: bytes, fallback: str = "helv") -> str:
+    """Register an arbitrary font program with Qt and return its family name.
+
+    Used when a page's own embedded font is being edited: the caret has to draw with
+    the same program the page does, or the text would change shape on being clicked.
+    ``key`` is whatever names that program - registering it twice is wasteful, not
+    wrong, so the result is cached.
+    """
+    cached = _families.get(key)
+    if cached is not None:
+        return cached
+    family = qt_family(fallback)
+    try:
+        font_id = QFontDatabase.addApplicationFontFromData(bytes(buffer))
+        names = QFontDatabase.applicationFontFamilies(font_id) if font_id >= 0 else []
+        if names:
+            family = names[0]
+        else:
+            log.debug("Qt would not load the embedded font %s", key)
+    except Exception as exc:  # pragma: no cover - damaged font programs
+        log.warning("could not hand Qt the embedded font %s: %s", key, exc)
+    _families[key] = family
+    return family
+
+
+def layout_font(fontname: str, family: str | None = None) -> QFont:
     """The :data:`LAYOUT_PX`-sized font the inline editors lay text out with."""
-    font = QFont(qt_family(fontname))
+    font = QFont(family or qt_family(fontname))
     font.setPixelSize(int(LAYOUT_PX))
     font.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
     return font

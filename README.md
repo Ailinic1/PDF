@@ -36,6 +36,11 @@ annotations** that any other viewer can read.
   PDF will use, because the editor draws with MuPDF's own font programs on MuPDF's own
   baseline grid. A note looks identical whether or not you are typing in it — checked by
   a test that compares the two renderings pixel by pixel.
+- **Edit the PDF's own text.** Not just annotations on top of it: pick the Edit text
+  tool, click a paragraph, and type. Emberleaf re-typesets it in the document's own
+  embedded font, on its original baselines, keeping it justified if it was justified, and
+  leaves every line above your first change untouched glyph for glyph. Undo restores the
+  page exactly, byte for byte.
 - **A real highlighter.** Drag across text and the highlight snaps to the words
   underneath, merged into one rectangle per line, so a multi-line sweep looks like a
   marker pen rather than a loose translucent box. Pages with no extractable text fall
@@ -45,9 +50,12 @@ annotations** that any other viewer can read.
   filter by name, and the chapter you are reading stays highlighted as you scroll.
 - **It remembers where you were.** Page, zoom level and zoom *mode* are stored per
   document in SQLite, keyed by content hash so the memory survives a rename.
-- **Proper saving.** In-place saves are incremental, so annotations are appended to the
-  existing file and stay readable everywhere.
-- **Undo/redo** for every annotation action.
+- **Proper saving.** Annotation-only saves are incremental, appended to the existing file
+  so they stay readable everywhere. Editing the page's own text rules that out, so the
+  file is rewritten — via a temporary file that is moved into place, never over the
+  original in flight.
+- **Undo/redo** for every annotation action, and for text edits — which restore the
+  page's content stream verbatim rather than typesetting the old words again.
 - **Warm themes.** Dark and light palettes both taken from the application icon, applied
   through a Qt stylesheet so the whole app feels like one piece.
 
@@ -124,7 +132,7 @@ To remove everything:
 | `Ctrl+O` | Open |
 | `Ctrl+S` / `Ctrl+Shift+S` | Save / Save as |
 | `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / Redo |
-| `S` / `T` / `H` | Select tool / Text tool / Highlight tool |
+| `S` / `T` / `E` / `H` | Select / Text / Edit text / Highlight tool |
 | Double-click | Edit the text box under the pointer, caret where you clicked |
 | `Enter` / `F2` | Edit the selected text box |
 | `Del` | Delete the selected text box |
@@ -154,7 +162,10 @@ end, the full text-box lifecycle (drag out, move, resize, re-wrap, re-edit, rest
 delete, undo/redo), a **pixel-comparison test** that opens the in-place editor over a
 note and insists the canvas does not change, the chapters panel against both a real
 outline and a document with none, tabs (three documents open at once, with independent
-histories, per-tab page memory and session restore), and — importantly — an
+histories, per-tab page memory and session restore), editing the page's own text
+(through the tool, including a justified paragraph in an embedded font, with the
+neighbouring paragraph checked pixel-for-pixel and undo checked byte-for-byte), and —
+importantly — an
 **interoperability test** that renders the saved annotations
 with poppler's `pdftoppm`, the same engine Xreader and evince use, and asserts the ink
 actually appears.
@@ -169,6 +180,7 @@ src/emberleaf/      application package
   viewer.py         the page canvas and the pointer tools
   render.py         threaded rasteriser + bitmap cache
   document.py       PyMuPDF wrapper: rendering, text geometry, annotations, saving
+  textedit.py       taking a paragraph apart and setting it again
   commands.py       undo/redo
   db.py             SQLite state store
   outline.py        chapter extraction and heading detection

@@ -279,3 +279,58 @@ to stop owning "the" document.
   style and vanishes under a stylesheet, so each tab carries a small `QToolButton` with a
   cross Emberleaf paints in the theme's own colour. Its handler looks the tab up by widget
   rather than by index, because closing and dragging renumber them.
+
+## Editing the PDF's own text
+
+A PDF has no paragraphs. It has instructions to draw glyphs at coordinates, so changing a
+word means taking a paragraph apart, setting it again and putting it back where it was.
+This is the part of PDF-XChange that is genuinely hard, and the decisions here are about
+how much fidelity is worth insisting on.
+
+- **The unit of editing is a text block - a paragraph.** A word is too small (a longer
+  word has to push the rest of the line along), a page is too large. `get_text("dict")`
+  already groups lines into blocks, and that grouping is what the tool offers.
+- **Lines above the first change are never touched.** The new text is wrapped onto the
+  paragraph's own line grid and compared line by line with the old; only from the first
+  difference onwards is anything removed or redrawn. Edit the last sentence of a
+  paragraph and the lines above it keep their original glyphs exactly.
+- **The document's own font is used whenever it can be.** The embedded program is pulled
+  out with `extract_font`, checked for every glyph the new text needs - subset fonts
+  frequently lack them, and a missing glyph renders as a blank box - and only then used.
+  Otherwise the nearest Base-14 face stands in, chosen from the span's serif, monospace,
+  bold and italic flags. Page and font table often spell the same face differently
+  (`DejaVu Serif Book` against `DejaVuSerif`), so names are matched with punctuation and
+  subset prefix stripped, preferring an exact match so `Helvetica` is not handed out for
+  a span set in `Helvetica-Bold`.
+- **Justified paragraphs stay justified.** Whether a paragraph is justified is decided by
+  how *even* its right edge is rather than how full its lines are - ragged lines end a
+  whole word apart, justified ones end within a point or two - and replacement lines are
+  then set word by word with the gaps stretched to match.
+- **Old glyphs are removed, not painted over.** The redaction carries no fill, so nothing
+  is covered with a white box, and images and vector art under the text are explicitly
+  preserved. The rectangle cleared for each line is pulled in slightly top and bottom,
+  because line boxes come from font ascent and descent and can touch their neighbours in
+  tightly set documents.
+- **Undo restores the page's content stream verbatim.** Reversing a text edit by
+  typesetting the old words again would only be approximately right; keeping the bytes
+  from before the edit is exactly right. The page is normalised to a single content
+  stream first (which `clean_contents` does without changing how it renders), so the
+  snapshot is one blob, and redo replays the stream the first attempt produced rather
+  than re-typesetting against a description of a page that no longer exists.
+- **Editing text means the file is rewritten on save, not appended to.** Redaction rules
+  out an incremental save. The rewrite goes to a temporary file beside the original which
+  is then moved into place, so an interrupted save leaves the original intact - and
+  because MuPDF will not rewrite the file it has open, this is also the only way to save
+  over it at all.
+- **A paragraph that grows says so.** Extra lines continue below on the same pitch, and
+  nothing underneath moves out of the way - a PDF has no document flow to reflow - so the
+  status bar reports the growth rather than letting the reader discover the overlap.
+- **The same in-place editor is used as for notes**, given the paragraph's own font
+  program, line pitch, first baseline and justification. While it is open the page's own
+  text is covered by a patch in the paper's colour, taken as the commonest pixel across
+  the block, which is right for tinted paper as well as white. Nothing is written to the
+  document until the edit is kept, so Escape really does cost nothing.
+- **What is left out, deliberately:** rotated and vertical text is not offered for
+  editing; a paragraph set in several faces is re-typeset in its dominant one; and text
+  inside form fields is not touched. Each would be a plausible next step, and each is
+  better missing than half-right.

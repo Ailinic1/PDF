@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,6 +14,14 @@ except ImportError:  # pragma: no cover - older PyMuPDF
     import fitz as pymupdf
 
 from .config import file_hash
+from .textedit import (
+    EditFont,
+    EditResult,
+    TextBlock,
+    TextLine,
+    blocks_from_dict,
+    choose_font,
+)
 
 log = logging.getLogger(__name__)
 
@@ -37,6 +46,9 @@ TEXT_INSET = 0.0
 #: PDF annotation flag bit 2: "do not display". Used while a note is being edited
 #: in place, so its baked-in appearance does not show through the live text.
 HIDDEN_FLAG = 1 << 1
+
+#: Resource name Emberleaf gives a font it re-embeds to rewrite text with.
+EMBED_ALIAS = "EmberleafEdit"
 
 #: Words closer than this (in points) to the drag point are treated as "hit".
 _SNAP_SLOP = 36.0
@@ -163,6 +175,7 @@ class PdfDocument:
         self.path: Path | None = Path(path).resolve() if path else None
         self._words: dict[int, list[tuple]] = {}
         self._text_annots: dict[int, list[TextAnnot]] = {}
+        self._blocks: dict[int, list[TextBlock]] = {}
         self.dirty = False
         try:
             if self.path is None:
@@ -456,6 +469,143 @@ class PdfDocument:
         self.dirty = True
         self._words.pop(pno, None)
         self._text_annots.pop(pno, None)
+        self._blocks.pop(pno, None)
+
+    # -- editing the page's own text ----------------------------------------
+
+    def text_blocks(self, pno: int) -> list[TextBlock]:
+        """The editable paragraphs on a page, cached until the page changes."""
+        cached = self._blocks.get(pno)
+        if cached is None:
+            cached = blocks_from_dict(pno, self.page_text_dict(pno))
+            self._blocks[pno] = cached
+        return cached
+
+    def text_block_at(self, pno: int, point: "pymupdf.Point") -> TextBlock | None:
+        """The smallest paragraph containing ``point``.
+
+        Smallest, because block rectangles can nest - a heading sitting inside a
+        column's bounding box, say - and the tighter one is what was pointed at.
+        """
+        hits = [block for block in self.text_blocks(pno) if block.contains(point)]
+        if not hits:
+            return None
+        return min(hits, key=lambda block: block.rect.get_area())
+
+    def font_program(self, pno: int, fontname: str) -> bytes | None:
+        """The embedded program for a span's font, if the PDF carries one.
+
+        A page's font table and its text spans routinely spell the same face
+        differently - ``DejaVu Serif Book`` in the table against ``DejaVuSerif`` in the
+        span - so names are compared with the punctuation and subset prefix stripped,
+        preferring an exact match before a prefix one. That preference matters where a
+        family ships several weights: ``Helvetica`` must not be handed out for a span
+        set in ``Helvetica-Bold``.
+        """
+        wanted = _normalise_font_name(fontname)
+        with self.lock:
+            candidates = [
+                (entry[0], entry[3])
+                for entry in self.doc[pno].get_fonts(full=False)
+                if entry[0] > 0
+            ]
+            best: int | None = None
+            best_distance = None
+            for xref, basefont in candidates:
+                name = _normalise_font_name(basefont)
+                if name == wanted:
+                    best = xref
+                    break
+                if name.startswith(wanted) or wanted.startswith(name):
+                    distance = abs(len(name) - len(wanted))
+                    if best_distance is None or distance < best_distance:
+                        best, best_distance = xref, distance
+            if best is None:
+                return None
+            try:
+                buffer = self.doc.extract_font(best)[3]
+            except Exception as exc:  # pragma: no cover - damaged fonts
+                log.warning("could not extract font %s: %s", fontname, exc)
+                return None
+            return bytes(buffer) if buffer else None
+
+    def edit_font(self, block: TextBlock, text: str) -> EditFont:
+        """The face a replacement for ``block`` would be written in."""
+        return choose_font(block, self.font_program(block.pno, block.fontname), text)
+
+    def replace_block_text(self, block: TextBlock, new_text: str) -> EditResult | None:
+        """Re-typeset one paragraph in place.
+
+        Returns the page's content stream before and after the edit, which is how the
+        undo stack puts it back: restoring the bytes is exact, where reversing the edit
+        by re-typesetting it again would only be close.
+
+        ``None`` means the text is unchanged and nothing was touched.
+        """
+        from .textedit import first_change, plan, word_positions
+
+        font = self.edit_font(block, new_text)
+        placed = plan(block, new_text, font)
+        start = first_change(block, placed)
+        doomed = list(block.lines[start:])
+        fresh = placed[start:]
+        if not doomed and not fresh:
+            return None
+
+        with self.lock:
+            page = self.doc[block.pno]
+            page.clean_contents()  # one content stream, so a snapshot is one blob
+            before = self.doc.xref_stream(page.get_contents()[0])
+
+            for line in doomed:
+                page.add_redact_annot(_redaction_rect(line, block.fontsize), fill=None)
+            if doomed:
+                # Take out the old glyphs and nothing else: no white box painted over
+                # the page, and images and vector art underneath left alone.
+                page.apply_redactions(
+                    images=pymupdf.PDF_REDACT_IMAGE_NONE,
+                    graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
+                    text=pymupdf.PDF_REDACT_TEXT_REMOVE,
+                )
+                # Redaction rewrites the page; the old object is stale from here on.
+                page = self.doc.reload_page(page)
+
+            alias = None
+            if font.embedded:
+                alias = EMBED_ALIAS
+                page.insert_font(fontname=alias, fontbuffer=font.buffer)
+            for line in fresh:
+                for x, word in word_positions(line, font, block.fontsize):
+                    page.insert_text(
+                        pymupdf.Point(x, line.baseline),
+                        word,
+                        fontsize=block.fontsize,
+                        fontname=alias or font.short,
+                        color=block.color,
+                    )
+            page.clean_contents()
+            after = self.doc.xref_stream(page.get_contents()[0])
+            self._touch(block.pno)
+        return EditResult(
+            before=before, after=after, lines_added=max(len(placed) - len(block.lines), 0)
+        )
+
+    def page_content(self, pno: int) -> bytes:
+        """The page's content stream, as one blob."""
+        with self.lock:
+            page = self.doc[pno]
+            page.clean_contents()
+            return self.doc.xref_stream(page.get_contents()[0])
+
+    def set_page_content(self, pno: int, blob: bytes) -> None:
+        """Put a whole content stream back, undoing a text edit exactly."""
+        with self.lock:
+            page = self.doc[pno]
+            page.clean_contents()
+            contents = page.get_contents()
+            if contents:
+                self.doc.update_stream(contents[0], blob)
+            self._touch(pno)
 
     # -- saving -------------------------------------------------------------
 
@@ -487,10 +637,24 @@ class PdfDocument:
                     self.content_hash = file_hash(target)
                     return True
 
-                self.doc.save(str(target), garbage=3, deflate=True)
+                if in_place:
+                    # MuPDF will not rewrite the file it has open, and editing the
+                    # page's own text rules out an incremental save. Write beside it
+                    # and move the finished file into place: an interrupted save then
+                    # leaves the original untouched rather than half-written.
+                    scratch = target.with_name(f".{target.name}.emberleaf-save")
+                    try:
+                        self.doc.save(str(scratch), garbage=3, deflate=True)
+                        self.doc.close()
+                        os.replace(scratch, target)
+                    except Exception:
+                        scratch.unlink(missing_ok=True)
+                        raise
+                else:
+                    self.doc.save(str(target), garbage=3, deflate=True)
+                    self.doc.close()
                 # Re-open from the file we just wrote so later in-place saves can be
                 # incremental again, and so our view of the xref table is accurate.
-                self.doc.close()
                 self.doc = pymupdf.open(str(target))
         except Exception as exc:
             raise PdfError(str(exc)) from exc
@@ -498,8 +662,28 @@ class PdfDocument:
         self.path = target
         self.dirty = False
         self._words.clear()
+        self._text_annots.clear()
+        self._blocks.clear()
         self.content_hash = file_hash(target)
         return False
+
+
+def _normalise_font_name(name: str) -> str:
+    """Font name with its subset prefix, spaces and punctuation taken out."""
+    return name.split("+")[-1].replace(" ", "").replace("-", "").replace("_", "").lower()
+
+
+def _redaction_rect(line: TextLine, fontsize: float) -> "pymupdf.Rect":
+    """The rectangle to clear for one line of replaced text.
+
+    Line boxes come from font ascent and descent, so in tightly set documents they can
+    touch the line above and below. Pulling the top and bottom in slightly keeps the
+    removal to the line that is actually being rewritten, and still covers its ink,
+    which never reaches the edges of its own box.
+    """
+    pad = fontsize * 0.08
+    rect = pymupdf.Rect(line.rect)
+    return pymupdf.Rect(rect.x0 - pad, rect.y0 + pad, rect.x1 + pad, rect.y1 - pad)
 
 
 def _nearest_word(words: list[tuple], point: "pymupdf.Point") -> int | None:

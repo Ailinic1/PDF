@@ -58,6 +58,8 @@ class InlineTextItem(QGraphicsTextItem):
         self.setCursor(Qt.CursorShape.IBeamCursor)
         self._rect = QRectF()
         self._fontsize = 12.0
+        self._line_height = LINE_FACTOR * 12.0
+        self._baseline: float | None = None
         self._color = QColor("#000000")
         self._caret_on = True
         self._blink = QTimer(self)
@@ -74,17 +76,33 @@ class InlineTextItem(QGraphicsTextItem):
         fontname: str,
         fontsize: float,
         color: QColor,
+        family: str | None = None,
+        line_height: float | None = None,
+        baseline: float | None = None,
+        justify: bool = False,
     ) -> None:
-        """Lay the editor over ``rect`` with the styling of the text it replaces."""
+        """Lay the editor over ``rect`` with the styling of the text it replaces.
+
+        ``family`` overrides the Base-14 face, for page text drawn in a font the
+        document carries itself. ``line_height`` and ``baseline`` (both in points) come
+        from the page when standing in for text that is already typeset; left out, they
+        default to the grid MuPDF uses for annotations. ``justify`` stretches the lines
+        the way a justified paragraph's are, so editing one does not make it go ragged
+        under the caret.
+        """
         self._rect = QRectF(rect)
         self._fontsize = max(float(fontsize), 0.5)
         self._color = QColor(color)
+        self._line_height = float(line_height) if line_height else LINE_FACTOR * self._fontsize
+        self._baseline = float(baseline) if baseline is not None else None
 
         document = self.document()
         document.setDocumentMargin(0.0)
-        document.setDefaultFont(layout_font(fontname))
+        document.setDefaultFont(layout_font(fontname, family))
         options = QTextOption()
         options.setWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        if justify:
+            options.setAlignment(Qt.AlignmentFlag.AlignJustify)
         document.setDefaultTextOption(options)
 
         self.setDefaultTextColor(self._color)
@@ -98,10 +116,11 @@ class InlineTextItem(QGraphicsTextItem):
         self.cursor_to_end()
 
     def _apply_line_height(self) -> None:
-        """Force MuPDF's line advance (1.2 em) instead of Qt's font-derived spacing."""
+        """Force the page's own line advance instead of Qt's font-derived spacing."""
         block_format = QTextBlockFormat()
         block_format.setLineHeight(
-            LINE_FACTOR * LAYOUT_PX, QTextBlockFormat.LineHeightTypes.FixedHeight.value
+            self._line_height / self._fontsize * LAYOUT_PX,
+            QTextBlockFormat.LineHeightTypes.FixedHeight.value,
         )
         cursor = QTextCursor(self.document())
         cursor.select(QTextCursor.SelectionType.Document)
@@ -114,8 +133,10 @@ class InlineTextItem(QGraphicsTextItem):
         below the top of the rectangle; Qt puts it wherever the fixed line height and
         the font's ascent leave it. The difference is the item's vertical offset.
         """
-        top = self._rect.top() + FIRST_BASELINE_FACTOR * self._fontsize - self._baseline_offset()
-        self.setPos(QPointF(self._rect.left(), top))
+        first = self._baseline
+        if first is None:
+            first = self._rect.top() + FIRST_BASELINE_FACTOR * self._fontsize
+        self.setPos(QPointF(self._rect.left(), first - self._baseline_offset()))
 
     def _baseline_offset(self) -> float:
         """Where Qt puts the first baseline, in points below the item's top edge.
@@ -153,8 +174,8 @@ class InlineTextItem(QGraphicsTextItem):
         self._place()
 
     def content_height(self) -> float:
-        """Height in points the text currently needs, on MuPDF's line grid."""
-        return self.line_count() * LINE_FACTOR * self._fontsize
+        """Height in points the text currently needs, on the line grid in use."""
+        return self.line_count() * self._line_height
 
     def line_count(self) -> int:
         document = self.document()
