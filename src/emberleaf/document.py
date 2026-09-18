@@ -21,6 +21,9 @@ from .textedit import (
     TextLine,
     blocks_from_dict,
     choose_font,
+    first_change,
+    plan,
+    word_positions,
 )
 
 log = logging.getLogger(__name__)
@@ -542,8 +545,6 @@ class PdfDocument:
 
         ``None`` means the text is unchanged and nothing was touched.
         """
-        from .textedit import first_change, plan, word_positions
-
         font = self.edit_font(block, new_text)
         placed = plan(block, new_text, font)
         start = first_change(block, placed)

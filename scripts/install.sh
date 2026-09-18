@@ -27,10 +27,17 @@ mkdir -p "$BIN_DIR" "$APP_DIR"
 
 # --- preflight ------------------------------------------------------------
 # Qt 6.5+ needs libxcb-cursor0 for its X11 platform plugin; without it the app
-# aborts at startup with "Could not load the Qt platform plugin xcb".
+# aborts at startup with "Could not load the Qt platform plugin xcb". A binary built
+# by build.sh carries its own copy, so this only matters for the source launcher,
+# which runs against the Qt in your virtualenv.
 if ! ldconfig -p 2>/dev/null | grep -q 'libxcb-cursor\.so\.0'; then
-    echo "!! libxcb-cursor0 is missing - Qt cannot start on X11 without it."
-    echo "   install it first:  sudo apt install libxcb-cursor0"
+    if [[ -x "$ROOT/dist/emberleaf" && -f "$ROOT/build/vendor/libxcb-cursor.so.0" ]]; then
+        echo "==> libxcb-cursor0 is not installed, but the built binary bundles it"
+    else
+        echo "!! libxcb-cursor0 is missing - Qt cannot start on X11 without it."
+        echo "   install it first:  sudo apt install libxcb-cursor0"
+        echo "   (or run ./scripts/build.sh, whose binary bundles its own copy)"
+    fi
 fi
 
 # --- icons ----------------------------------------------------------------

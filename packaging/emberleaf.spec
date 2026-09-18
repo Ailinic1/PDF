@@ -16,6 +16,12 @@ datas = [
     (str(RESOURCES / "theme"), "resources/theme"),
 ]
 
+# Libraries the host is missing that Qt needs anyway, dropped in by build.sh. They go
+# to the bundle root, which PyInstaller puts on the library search path at startup.
+binaries = [
+    (str(path), ".") for path in sorted((ROOT / "build" / "vendor").glob("*.so*"))
+]
+
 # Qt ships far more than a PDF reader needs; dropping these keeps the binary small.
 excludes = [
     "PySide6.Qt3DAnimation", "PySide6.Qt3DCore", "PySide6.Qt3DExtras",
@@ -36,7 +42,7 @@ excludes = [
 a = Analysis(
     [str(ROOT / "packaging" / "emberleaf_entry.py")],
     pathex=[str(ROOT / "src")],
-    binaries=[],
+    binaries=binaries,
     datas=datas,
     hiddenimports=["emberleaf"],
     hookspath=[],

@@ -63,7 +63,8 @@ annotations** that any other viewer can read.
 
 - Python 3.11+
 - Linux with X11 or Wayland
-- **`libxcb-cursor0`** — Qt 6.5+ refuses to start on X11 without it:
+- **`libxcb-cursor0`** — Qt 6.5+ refuses to start on X11 without it. You only need to
+  install it to run **from source**; the binary from `build.sh` bundles its own copy.
 
   ```bash
   sudo apt install libxcb-cursor0
@@ -92,9 +93,11 @@ in `src/`; if you run it from elsewhere, set `PYTHONPATH=/path/to/emberleaf/src`
 ./scripts/build.sh          # generates icons, then runs PyInstaller
 ```
 
-This produces `dist/emberleaf` (~97 MB — PySide6 and MuPDF are large; running from source
-is much lighter). The build script regenerates `resources/icons/*.png` and
+This produces `dist/emberleaf` (~111 MB — PySide6 and MuPDF are large; running from
+source is much lighter). The build script regenerates `resources/icons/*.png` and
 `packaging/emberleaf.ico` from `resources/icon.svg` and prints which rasteriser it used.
+If the host is missing `libxcb-cursor0`, it fetches that library (no root required) and
+bundles it, so the binary starts on X11 wherever it is copied.
 
 ## Install and set as the default PDF viewer
 

@@ -334,3 +334,20 @@ how much fidelity is worth insisting on.
   editing; a paragraph set in several faces is re-typeset in its dominant one; and text
   inside form fields is not touched. Each would be a plausible next step, and each is
   better missing than half-right.
+
+## Packaging the Qt dependency it cannot assume
+
+Qt 6.5 and later will not load their X11 platform plugin without `libxcb-cursor.so.0`,
+and that library is not installed by default on Linux Mint. Until now the build simply
+warned about it and told the reader to `sudo apt install libxcb-cursor0` - which turns
+"download and run" into "download, find the terminal, and have an administrator". A
+single-file binary that cannot start is not much of a binary.
+
+`build.sh` now checks for the library and, if the host does not have it, fetches the
+package with `apt-get download` (which needs no root, because it downloads rather than
+installs) and drops the one shared object into `build/vendor/`. The spec bundles anything
+found there at the root of the bundle, which is on the library search path at startup.
+Everything that library itself needs is part of a standard desktop already, so one file
+is enough. If the download is not possible the build carries on and says what it could
+not do, and `install.sh` only repeats the warning when it is actually installing the
+source launcher, which runs against the Qt in your virtualenv rather than the bundle's.

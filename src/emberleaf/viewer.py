@@ -493,8 +493,8 @@ class PdfView(QGraphicsView):
         return self._tool
 
     def set_tool(self, tool: Tool) -> None:
-        if tool is not Tool.TEXT and tool is not Tool.PAGE_TEXT:
-            self.cancel_text()
+        # Picking up any tool puts down whatever was being typed.
+        self.cancel_text()
         if tool is not Tool.HIGHLIGHT:
             self._end_highlight(commit=False)
         if tool is not Tool.SELECT:
@@ -784,7 +784,7 @@ class PdfView(QGraphicsView):
                 counts[pixel] = counts.get(pixel, 0) + 1
         if not counts:
             return fallback
-        return QColor(max(counts.items(), key=lambda item_: item_[1])[0])
+        return QColor.fromRgb(max(counts.items(), key=lambda item_: item_[1])[0])
 
     def _paint_patch(self, painter: QPainter, pno: int) -> None:
         if self._patch is None or self._patch[0] != pno:

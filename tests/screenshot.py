@@ -34,6 +34,8 @@ def main() -> int:
     win = MainWindow(store)
     win.resize(1180, 860)
     win.show()
+    # Two documents, so the tab strip shows what it is for.
+    win.open_path(ROOT / "tests/out/sample.pdf")
     win.open_path(ROOT / "tests/out/book.pdf")
     spin(1200)
 
@@ -47,7 +49,7 @@ def main() -> int:
     xref = doc.add_freetext(
         0,
         doc.fit_text_rect(
-            pymupdf.Rect(300, 470, 520, 490),
+            pymupdf.Rect(300, 300, 520, 320),
             "Text boxes are live: drag to move, resize from any handle, "
             "double-click to re-edit. The text re-wraps as you go.",
             12,
@@ -61,13 +63,14 @@ def main() -> int:
     win.view.invalidate_page(0)
     win.view.select_xref(0, xref)
     spin(600)
+    for tab in win.tabs.tabs():
+        tab.doc.dirty = False  # nothing here is worth saving; skip the close prompts
     for theme in ("dark", "light"):
         win.apply_theme(theme)
         spin(700)
         target = out / f"theme-{theme}.png"
         win.grab().save(str(target))
         print("wrote", target)
-    win.doc.dirty = False  # nothing here is worth saving; skip the close prompt
     win.close()
     store.close()
     return 0
