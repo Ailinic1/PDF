@@ -238,3 +238,44 @@ and neither does Emberleaf any more.
   requires the ink to sit in the same place to within half a point with the coverage within
   a few percent. It currently measures a mean difference of about 3/255 and no shift at
   all. That test is what makes "you cannot tell" a claim rather than an opinion.
+
+## Tabs
+
+One window, many documents - the layout PDF-XChange uses, and the reason the window had
+to stop owning "the" document.
+
+- **A tab owns everything about its document.** `DocumentTab` holds the `PdfDocument`, its
+  canvas, its rasteriser, its undo stack and its chapter scan. Nothing about one document
+  lives in the window any more, which is what makes the isolation real rather than
+  hopeful: there is no shared undo stack to leak an edit from one file into another.
+- **The window's `doc`, `view` and `undo_stack` became properties** that read through to
+  the tab in front. Every existing call site kept working, and the ones that could now be
+  reached with nothing open are guarded - which is a genuine new state, because closing
+  the last tab used to be impossible.
+- **Background tabs cannot drive the toolbars.** A hidden canvas still receives resize
+  events, and a fit-width triggered by one would otherwise rewrite the zoom box for the
+  document actually on screen. Every per-tab signal is wrapped so it only runs for the tab
+  in front. The chapter scan is the deliberate exception: its result is stored on its own
+  tab whatever is in front, so switching to a tab that finished scanning in the background
+  shows its chapters immediately.
+- **Page and zoom are restored the first time a tab is shown, not when it is opened.** A
+  tab that has never been displayed has a viewport a few pixels across; fitting to that
+  picks an absurd zoom, and the re-fit when it is finally shown anchors on the middle of
+  that nonsense and lands several pages away. `fit_width`/`fit_page` now refuse to measure
+  a viewport that small, and remember the mode so the resize that comes with being shown
+  does the fitting properly.
+- **The page cache follows the tab in front:** 160 MB for the document you are looking at,
+  24 MB for each of the others. Eight tabs should not mean eight full bitmap caches, and a
+  background tab that keeps a few pages comes back instantly.
+- **Opening a file that is already open selects its tab** instead of opening a second copy
+  of it, which would give the same file two independent sets of unsaved changes.
+- **Closing asks per document, and so does quitting**, switching to whichever tab it is
+  asking about so the question is never ambiguous.
+- **The session comes back.** The open paths and which one was in front are stored in the
+  same SQLite file as everything else, and reopened on the next launch; `--no-restore`
+  starts empty. Restoration reads both settings before opening anything, because opening
+  each tab writes the session back out.
+- **Close buttons are drawn, not styled.** Qt's own close button comes from the widget
+  style and vanishes under a stylesheet, so each tab carries a small `QToolButton` with a
+  cross Emberleaf paints in the theme's own colour. Its handler looks the tab up by widget
+  rather than by index, because closing and dragging renumber them.

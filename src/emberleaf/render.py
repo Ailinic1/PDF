@@ -76,6 +76,18 @@ class PageRenderer(QObject):
         self._doc = doc
         self.invalidate()
 
+    def set_cache_bytes(self, limit: int) -> None:
+        """Change the bitmap budget, trimming straight away if it shrank.
+
+        Tabs use this to hand the page cache to whichever document is in front: a
+        window with eight tabs open should not be holding eight full caches.
+        """
+        self._cache_bytes = max(int(limit), 1)
+        while self._bytes > self._cache_bytes and self._cache:
+            key, image = next(iter(self._cache.items()))
+            self._cache.pop(key)
+            self._bytes -= image.sizeInBytes()
+
     def invalidate(self, pno: int | None = None) -> None:
         """Drop cached bitmaps (for one page, or all) and ignore in-flight renders."""
         self._generation += 1

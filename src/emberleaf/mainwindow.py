@@ -36,15 +36,15 @@ from .chapters import ChaptersPanel
 from .config import icon_path
 from .db import StateStore, ViewState
 from .document import FREETEXT_FONTS, PdfDocument, PdfError, pymupdf
-from .outline import ChapterFinder
 from .pdffont import register_base14
-from .render import PageRenderer
+from .tabs import DocumentTab, DocumentTabs, Workspace
 from .theme import (
     DEFAULT_HIGHLIGHT_COLOR,
     DEFAULT_TEXT_COLOR,
     HIGHLIGHT_COLORS,
     TEXT_COLORS,
     apply_theme,
+    palette,
     to_pdf_rgb,
 )
 from .viewer import MAX_ZOOM, MIN_ZOOM, PdfView, Tool
@@ -63,17 +63,14 @@ class MainWindow(QMainWindow):
         # Before any widget has laid text out: see register_base14().
         register_base14()
         self.store = store
-        self.doc: PdfDocument | None = None
-        self.renderer = PageRenderer(self)
-        self.view = PdfView(self)
-        self.undo_stack = UndoStack(self)
+        self.tabs = DocumentTabs(self)
+        self.workspace = Workspace(self.tabs, self)
         self.chapters = ChaptersPanel(self)
-        self.chapter_finder = ChapterFinder(self)
         self._suppress_sync = False
         self._theme = "dark"
 
         self.setWindowTitle(APP_NAME)
-        self.setCentralWidget(self.view)
+        self.setCentralWidget(self.workspace)
         self.resize(1100, 820)
         self._restore_geometry()
         self.setAcceptDrops(True)
@@ -89,19 +86,8 @@ class MainWindow(QMainWindow):
 
         self.chapters.navigate.connect(self._on_chapter_activated)
         self.chapters.visibilityChanged.connect(self._on_chapters_visibility)
-        self.chapter_finder.ready.connect(self._on_chapters_ready)
-        self.view.pageChanged.connect(self._on_page_changed)
-        self.view.zoomChanged.connect(self._on_zoom_changed)
-        self.view.textCommitted.connect(self._on_text_committed)
-        self.view.highlightRequested.connect(self._on_highlight_requested)
-        self.view.toolCleared.connect(self.clear_tool)
-        self.view.selectionChanged.connect(self._on_selection_changed)
-        self.view.annotGeometryChanged.connect(self._on_annot_geometry_changed)
-        self.view.annotTextChanged.connect(self._on_annot_text_changed)
-        self.view.editingChanged.connect(self._on_editing_changed)
-        self.view.annotDeleteRequested.connect(self._on_annot_delete_requested)
-        self.undo_stack.pageDirty.connect(self._on_page_dirty)
-        self.undo_stack.changed.connect(self._update_undo_actions)
+        self.tabs.currentChanged.connect(self._on_tab_changed)
+        self.tabs.closeRequested.connect(self.close_tab)
 
         self._flush_timer = QTimer(self)
         self._flush_timer.setInterval(STATE_FLUSH_MS)
@@ -109,6 +95,82 @@ class MainWindow(QMainWindow):
         self._flush_timer.start()
 
         self._update_enabled()
+
+    # -- the open documents -------------------------------------------------
+
+    @property
+    def tab(self) -> DocumentTab | None:
+        """The tab in front, or ``None`` when nothing is open."""
+        return self.tabs.current_tab()
+
+    @property
+    def doc(self) -> PdfDocument | None:
+        tab = self.tab
+        return tab.doc if tab is not None else None
+
+    @property
+    def view(self) -> PdfView | None:
+        tab = self.tab
+        return tab.view if tab is not None else None
+
+    @property
+    def undo_stack(self) -> UndoStack | None:
+        tab = self.tab
+        return tab.undo_stack if tab is not None else None
+
+    @property
+    def renderer(self):
+        tab = self.tab
+        return tab.renderer if tab is not None else None
+
+    def _connect_tab(self, tab: DocumentTab) -> None:
+        """Wire one tab's canvas and history to the window's slots.
+
+        Everything but the chapter scan is wrapped so that a tab in the background
+        cannot drive the toolbars: a hidden canvas still gets resize events, and a
+        re-fit from one of those would otherwise rewrite the zoom box of the tab the
+        user is actually looking at.
+        """
+        view = tab.view
+        active = self._when_active
+        view.pageChanged.connect(active(tab, self._on_page_changed))
+        view.zoomChanged.connect(active(tab, self._on_zoom_changed))
+        view.textCommitted.connect(active(tab, self._on_text_committed))
+        view.highlightRequested.connect(active(tab, self._on_highlight_requested))
+        view.toolCleared.connect(active(tab, self.clear_tool))
+        view.selectionChanged.connect(active(tab, self._on_selection_changed))
+        view.annotGeometryChanged.connect(active(tab, self._on_annot_geometry_changed))
+        view.annotTextChanged.connect(active(tab, self._on_annot_text_changed))
+        view.editingChanged.connect(active(tab, self._on_editing_changed))
+        view.annotDeleteRequested.connect(active(tab, self._on_annot_delete_requested))
+        tab.undo_stack.pageDirty.connect(active(tab, self._on_page_dirty))
+        tab.undo_stack.changed.connect(active(tab, self._update_undo_actions))
+        # The chapter scan has to land even when its tab is in the background, so the
+        # panel is right the moment that tab comes forward.
+        tab.chapter_finder.ready.connect(
+            lambda chapters, source, target=tab: self._on_chapters_ready(
+                target, chapters, source
+            )
+        )
+
+    def _when_active(self, tab: DocumentTab, slot):
+        """Wrap ``slot`` so it only runs for whichever tab is in front."""
+
+        def run(*args):
+            if tab is self.tab:
+                slot(*args)
+
+        return run
+
+    def _forward(self, name: str):
+        """A toolbar action that calls ``name`` on whichever canvas is in front."""
+
+        def run(*_args):
+            view = self.view
+            if view is not None:
+                getattr(view, name)()
+
+        return run
 
     # -- construction -------------------------------------------------------
 
@@ -129,13 +191,13 @@ class MainWindow(QMainWindow):
 
         self.act_undo = QAction("Undo", self)
         self.act_undo.setShortcut(QKeySequence.StandardKey.Undo)
-        self.act_undo.triggered.connect(self.undo_stack.undo)
+        self.act_undo.triggered.connect(self.undo)
 
         self.act_redo = QAction("Redo", self)
         self.act_redo.setShortcuts(
             [QKeySequence.StandardKey.Redo, QKeySequence("Ctrl+Shift+Z")]
         )
-        self.act_redo.triggered.connect(self.undo_stack.redo)
+        self.act_redo.triggered.connect(self.redo)
 
         self.act_chapters = QAction("Chapters", self)
         self.act_chapters.setCheckable(True)
@@ -154,12 +216,12 @@ class MainWindow(QMainWindow):
 
         self.act_delete = QAction("Delete box", self)
         self.act_delete.setToolTip("Delete the selected text box (Del)")
-        self.act_delete.triggered.connect(self.view.delete_selected)
+        self.act_delete.triggered.connect(self._forward("delete_selected"))
         self.act_delete.setEnabled(False)
 
         self.act_edit_box = QAction("Edit box", self)
         self.act_edit_box.setToolTip("Edit the selected text box (Enter or double-click)")
-        self.act_edit_box.triggered.connect(self.view.edit_selected)
+        self.act_edit_box.triggered.connect(self._forward("edit_selected"))
         self.act_edit_box.setEnabled(False)
 
         self.act_text = QAction("Text", self)
@@ -184,30 +246,62 @@ class MainWindow(QMainWindow):
 
         self.act_zoom_in = QAction("Zoom in", self)
         self.act_zoom_in.setShortcuts([QKeySequence.StandardKey.ZoomIn, QKeySequence("Ctrl+=")])
-        self.act_zoom_in.triggered.connect(self.view.zoom_in)
+        self.act_zoom_in.triggered.connect(self._forward("zoom_in"))
 
         self.act_zoom_out = QAction("Zoom out", self)
         self.act_zoom_out.setShortcut(QKeySequence.StandardKey.ZoomOut)
-        self.act_zoom_out.triggered.connect(self.view.zoom_out)
+        self.act_zoom_out.triggered.connect(self._forward("zoom_out"))
 
         self.act_fit_width = QAction("Fit width", self)
         self.act_fit_width.setShortcut(QKeySequence("Ctrl+1"))
-        self.act_fit_width.triggered.connect(self.view.fit_width)
+        self.act_fit_width.triggered.connect(self._forward("fit_width"))
 
         self.act_fit_page = QAction("Fit page", self)
         self.act_fit_page.setShortcut(QKeySequence("Ctrl+2"))
-        self.act_fit_page.triggered.connect(self.view.fit_page)
+        self.act_fit_page.triggered.connect(self._forward("fit_page"))
         self.addAction(self.act_fit_page)
 
         self.act_prev = QAction("Prev", self)
         self.act_prev.setToolTip("Previous page (Ctrl+Left)")
         self.act_prev.setShortcut(QKeySequence("Ctrl+Left"))
-        self.act_prev.triggered.connect(self.view.prev_page)
+        self.act_prev.triggered.connect(self._forward("prev_page"))
 
         self.act_next = QAction("Next", self)
         self.act_next.setToolTip("Next page (Ctrl+Right)")
         self.act_next.setShortcut(QKeySequence("Ctrl+Right"))
-        self.act_next.triggered.connect(self.view.next_page)
+        self.act_next.triggered.connect(self._forward("next_page"))
+
+        self.act_close_tab = QAction("Close tab", self)
+        self.act_close_tab.setShortcuts(
+            [QKeySequence.StandardKey.Close, QKeySequence("Ctrl+W")]
+        )
+        self.act_close_tab.setToolTip("Close the document in front (Ctrl+W)")
+        self.act_close_tab.triggered.connect(self.close_current_tab)
+        self.addAction(self.act_close_tab)
+
+        self.act_next_tab = QAction("Next tab", self)
+        self.act_next_tab.setShortcuts(
+            [QKeySequence("Ctrl+Tab"), QKeySequence("Ctrl+PgDown")]
+        )
+        self.act_next_tab.triggered.connect(lambda: self.tabs.step(1))
+        self.addAction(self.act_next_tab)
+
+        self.act_prev_tab = QAction("Previous tab", self)
+        self.act_prev_tab.setShortcuts(
+            [QKeySequence("Ctrl+Shift+Tab"), QKeySequence("Ctrl+PgUp")]
+        )
+        self.act_prev_tab.triggered.connect(lambda: self.tabs.step(-1))
+        self.addAction(self.act_prev_tab)
+
+        # Alt+1..9 jumps straight to a tab; Alt+9 is always the last one, as in
+        # every browser, so it still works with more than nine documents open.
+        for slot in range(1, 10):
+            action = QAction(f"Tab {slot}", self)
+            action.setShortcut(QKeySequence(f"Alt+{slot}"))
+            action.triggered.connect(
+                lambda _checked=False, number=slot: self._select_tab(number)
+            )
+            self.addAction(action)
 
         self.act_quit = QAction("Quit", self)
         self.act_quit.setShortcut(QKeySequence.StandardKey.Quit)
@@ -372,74 +466,187 @@ class MainWindow(QMainWindow):
         if path:
             self.open_path(path)
 
-    def open_path(self, path: str | Path) -> bool:
+    def open_path(self, path: str | Path, focus: bool = True) -> bool:
+        """Open a PDF in a new tab (or bring its existing tab forward)."""
         path = Path(path).expanduser()
         if not path.is_file():
             QMessageBox.warning(self, APP_NAME, f"No such file:\n{path}")
             return False
-        if not self.maybe_save():
-            return False
-        self.persist_state()
+
+        already = self.tabs.find_path(path)
+        if already >= 0:
+            self.tabs.setCurrentIndex(already)
+            self.status_right.setText(f"{path.name} is already open")
+            return True
+
         try:
             doc = PdfDocument(path)
         except PdfError as exc:
             QMessageBox.critical(self, APP_NAME, f"Could not open {path.name}:\n{exc}")
             return False
 
-        if self.doc is not None:
-            self.doc.close()
-        self.doc = doc
-        self.undo_stack.clear()
-        self.renderer.set_document(doc)
-        self.view.set_document(doc, self.renderer)
-        self.chapters.set_loading()
-        self.chapter_finder.start(doc)
+        tab = DocumentTab(doc, self)
+        tab.view.apply_colors(palette(self._theme))
+        self._connect_tab(tab)
+        index = self.tabs.add_document(tab)
+        self.workspace.refresh()
+        if focus or self.tabs.count() == 1:
+            self.tabs.setCurrentIndex(index)
 
         self.store.set_setting("last_dir", str(path.parent))
         self.store.add_recent(path)
-
-        self._suppress_sync = True
-        self.page_spin.setMaximum(max(1, doc.page_count))
-        self.page_total.setText(f" / {doc.page_count}")
-        self._suppress_sync = False
-
-        self.restore_state()
+        self.chapters.set_loading()
+        tab.chapter_finder.start(doc)
+        self._save_session()
         self._update_title()
         self._update_enabled()
-        self.status_file.setText(str(path))
+        if tab is self.tab:
+            self.status_file.setText(str(path))
         return True
 
-    def restore_state(self) -> None:
+    def restore_state(self, tab: DocumentTab | None = None) -> None:
         """Put the reader back where they left off in this document."""
-        if self.doc is None:
+        tab = tab or self.tab
+        if tab is None or tab.doc is None:
             return
-        state = self.store.get_state(self.doc.content_hash, self.doc.path)
+        tab.restored = True
+        doc, view = tab.doc, tab.view
+        state = self.store.get_state(doc.content_hash, doc.path)
         if state is None:
-            self.view.fit_width()
-            self.view.goto_page(0)
-            self._sync_page_widgets(0)
-            return
-        if state.fit_mode == "width":
-            self.view.fit_width()
+            view.fit_width()
+            view.goto_page(0)
+        elif state.fit_mode == "width":
+            view.fit_width()
         elif state.fit_mode == "page":
-            self.view.fit_page()
+            view.fit_page()
         else:
-            self.view.set_zoom(state.zoom)
-        page = max(0, min(state.page, self.doc.page_count - 1))
-        self.view.goto_page(page)
-        self._sync_page_widgets(page)
-        self.status_right.setText(f"Resumed page {page + 1}")
+            view.set_zoom(state.zoom)
+        page = 0 if state is None else max(0, min(state.page, doc.page_count - 1))
+        view.goto_page(page)
+        if tab is self.tab:
+            self._sync_page_widgets(page)
+            if state is not None:
+                self.status_right.setText(f"Resumed page {page + 1}")
 
-    def persist_state(self) -> None:
-        if self.doc is None or self.doc.path is None:
+    def persist_state(self, tab: DocumentTab | None = None) -> None:
+        """Remember where the reader is in one document (default: all of them)."""
+        targets = [tab] if tab is not None else self.tabs.tabs()
+        for target in targets:
+            doc = target.doc
+            if doc is None or doc.path is None:
+                continue
+            state = ViewState(
+                page=target.view.current_page,
+                zoom=target.view.zoom,
+                fit_mode=target.view.fit_mode,
+            )
+            try:
+                self.store.save_state(doc.content_hash, doc.path, state)
+            except Exception as exc:  # pragma: no cover - db should not break reading
+                log.warning("could not persist view state: %s", exc)
+
+    # -- tabs ---------------------------------------------------------------
+
+    @Slot(int)
+    def _on_tab_changed(self, index: int) -> None:
+        """Point the toolbars, the chapters dock and the title at the tab in front."""
+        tab = self.tabs.tab_at(index)
+        for other in self.tabs.tabs():
+            other.set_active(other is tab)
+        self.workspace.refresh()
+        self._update_title()
+        self._update_enabled()
+        if tab is None or tab.doc is None:
+            self.chapters.clear()
+            self.status_file.setText("No document")
+            self.status_right.setText("")
             return
-        state = ViewState(
-            page=self.view.current_page, zoom=self.view.zoom, fit_mode=self.view.fit_mode
-        )
+
+        if not tab.restored:
+            # First time this tab has been on screen, so now it has a size to fit to.
+            self.restore_state(tab)
+
+        self._suppress_sync = True
+        self.page_spin.setMaximum(max(1, tab.doc.page_count))
+        self.page_total.setText(f" / {tab.doc.page_count}")
+        self.page_spin.setValue(tab.view.current_page + 1)
+        self._suppress_sync = False
+
+        if tab.chapters_source == "loading":
+            self.chapters.set_loading()
+        else:
+            self.chapters.set_chapters(tab.chapters, tab.chapters_source)
+        self.chapters.set_current_page(tab.view.current_page)
+
+        # A canvas that has just come forward has none of the toolbar's state yet.
+        self._push_text_style()
+        self._push_highlight_style()
+        self._on_tool_toggled(True)
+        self._on_zoom_changed(tab.view.zoom)
+        self.status_file.setText(str(tab.doc.path or tab.doc.display_name))
+        self.status_right.setText("")
+        tab.view.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    @Slot()
+    def close_current_tab(self) -> bool:
+        return self.close_tab(self.tabs.currentIndex())
+
+    @Slot(int)
+    def close_tab(self, index: int) -> bool:
+        """Close one document, asking about unsaved annotations first."""
+        tab = self.tabs.tab_at(index)
+        if tab is None:
+            return False
+        if not self._maybe_save_tab(tab):
+            return False
+        self.persist_state(tab)
+        name = tab.doc.display_name if tab.doc is not None else "document"
+        self.tabs.removeTab(index)
+        tab.shutdown()
+        tab.deleteLater()
+        self.workspace.refresh()
+        self._save_session()
+        if self.tabs.count() == 0:
+            self._on_tab_changed(-1)
+        self.status_right.setText(f"Closed {name}")
+        return True
+
+    def _select_tab(self, number: int) -> None:
+        """Alt+1..8 pick a tab by position; Alt+9 is always the last one."""
+        if not self.tabs.count():
+            return
+        index = self.tabs.count() - 1 if number == 9 else number - 1
+        if 0 <= index < self.tabs.count():
+            self.tabs.setCurrentIndex(index)
+
+    def _refresh_tab_title(self, tab: DocumentTab | None = None) -> None:
+        tab = tab or self.tab
+        if tab is not None:
+            self.tabs.refresh_title(tab)
+
+    # -- session ------------------------------------------------------------
+
+    def _save_session(self) -> None:
+        """Remember which documents are open, so they come back next time."""
+        paths = [str(tab.path) for tab in self.tabs.tabs() if tab.path is not None]
+        self.store.set_setting("session", "\n".join(paths))
+        self.store.set_setting("session_active", str(max(self.tabs.currentIndex(), 0)))
+
+    def restore_session(self) -> int:
+        """Reopen the documents that were open when the window was last closed."""
+        raw = self.store.get_setting("session", "") or ""
+        # Read both settings up front: opening each tab writes the session back out,
+        # which would otherwise move the remembered index out from under us.
         try:
-            self.store.save_state(self.doc.content_hash, self.doc.path, state)
-        except Exception as exc:  # pragma: no cover - db should not break reading
-            log.warning("could not persist view state: %s", exc)
+            active = int(self.store.get_setting("session_active", "0") or 0)
+        except ValueError:
+            active = 0
+        wanted = [line for line in raw.splitlines() if line and Path(line).is_file()]
+        for path in wanted:
+            self.open_path(path, focus=False)
+        if 0 <= active < self.tabs.count():
+            self.tabs.setCurrentIndex(active)
+        return self.tabs.count()
 
     @Slot()
     def _populate_recent(self) -> None:
@@ -482,15 +689,22 @@ class MainWindow(QMainWindow):
         self._suppress_sync = False
         self.store.set_setting("chapters_visible", "1" if visible else "0")
 
-    @Slot(list, str)
-    def _on_chapters_ready(self, chapters: list, source: str) -> None:
+    def _on_chapters_ready(self, tab: DocumentTab, chapters: list, source: str) -> None:
+        """A scan finished. Keep it on its own tab; show it if that tab is in front."""
+        tab.chapters = chapters
+        tab.chapters_source = source
+        if tab is not self.tab:
+            return
         self.chapters.set_chapters(chapters, source)
-        self.chapters.set_current_page(self.view.current_page)
+        self.chapters.set_current_page(tab.view.current_page)
 
     @Slot(int, float)
     def _on_chapter_activated(self, pno: int, y: float) -> None:
-        self.view.goto_position(pno, None if y < 0 else y)
-        self._sync_page_widgets(self.view.current_page)
+        view = self.view
+        if view is None:
+            return
+        view.goto_position(pno, None if y < 0 else y)
+        self._sync_page_widgets(view.current_page)
 
     # -- window geometry ----------------------------------------------------
 
@@ -511,9 +725,11 @@ class MainWindow(QMainWindow):
     def apply_theme(self, name: str) -> None:
         """Apply a theme to the application, the canvas and the open text box."""
         colors = apply_theme(QApplication.instance(), name)
-        self.view.apply_colors(colors)
-        self.renderer.invalidate()
-        self.view.viewport().update()
+        self.tabs.set_colors(colors)
+        for tab in self.tabs.tabs():
+            tab.view.apply_colors(colors)
+            tab.renderer.invalidate()
+            tab.view.viewport().update()
         self.store.set_setting("theme", name)
         self._theme = name
         self._suppress_sync = True
@@ -537,7 +753,9 @@ class MainWindow(QMainWindow):
         family = self.font_box.currentText() or "Helvetica"
         size = self.size_spin.value()
         color = self.text_color_button.color()
-        self.view.set_text_style(size, color, family)
+        view = self.view
+        if view is not None:
+            view.set_text_style(size, color, family)
         self.store.set_setting("text_font", family)
         self.store.set_setting("text_size", str(int(size)))
         self.store.set_setting("text_color", color)
@@ -545,8 +763,10 @@ class MainWindow(QMainWindow):
 
     def _restyle_selection(self, size: float, color: str, family: str) -> None:
         """Apply a toolbar style change to the selected box, if there is one."""
+        if self.view is None or self.doc is None:
+            return
         annot = self.view.selected_annot
-        if self.doc is None or annot is None:
+        if annot is None:
             return
         fontname = FREETEXT_FONTS.get(family, "helv")
         rgb = to_pdf_rgb(color)
@@ -583,7 +803,9 @@ class MainWindow(QMainWindow):
     @Slot()
     def _push_highlight_style(self) -> None:
         color = self.highlight_color_button.color()
-        self.view.set_highlight_color(color)
+        view = self.view
+        if view is not None:
+            view.set_highlight_color(color)
         self.store.set_setting("highlight_color", color)
 
     @Slot()
@@ -593,15 +815,18 @@ class MainWindow(QMainWindow):
 
     @Slot(bool)
     def _on_tool_toggled(self, _checked: bool) -> None:
+        view = self.view
+        if view is None:
+            return
         checked = self.tool_group.checkedAction()
         if checked is self.act_text:
-            self.view.set_tool(Tool.TEXT)
+            view.set_tool(Tool.TEXT)
             self.status_right.setText("Text tool: click a page to place a text box")
         elif checked is self.act_highlight:
-            self.view.set_tool(Tool.HIGHLIGHT)
+            view.set_tool(Tool.HIGHLIGHT)
             self.status_right.setText("Highlight tool: drag across text to highlight")
         else:
-            self.view.set_tool(Tool.SELECT)
+            view.set_tool(Tool.SELECT)
             self.status_right.setText("")
 
     @Slot(int, QRectF, str, float, str, str)
@@ -752,33 +977,54 @@ class MainWindow(QMainWindow):
 
     @Slot(int)
     def _on_page_dirty(self, pno: int) -> None:
-        self.view.invalidate_page(pno)
-        self.view.refresh_selection()
+        view = self.view
+        if view is None:
+            return
+        view.invalidate_page(pno)
+        view.refresh_selection()
         self._update_title()
+        self._refresh_tab_title()
         self._update_enabled()
 
     @Slot()
+    def undo(self) -> None:
+        stack = self.undo_stack
+        if stack is not None:
+            stack.undo()
+
+    @Slot()
+    def redo(self) -> None:
+        stack = self.undo_stack
+        if stack is not None:
+            stack.redo()
+
+    @Slot()
     def _update_undo_actions(self) -> None:
-        self.act_undo.setEnabled(self.undo_stack.can_undo)
-        self.act_redo.setEnabled(self.undo_stack.can_redo)
-        self.act_undo.setText(self.undo_stack.undo_label)
-        self.act_redo.setText(self.undo_stack.redo_label)
+        stack = self.undo_stack
+        self.act_undo.setEnabled(stack is not None and stack.can_undo)
+        self.act_redo.setEnabled(stack is not None and stack.can_redo)
+        self.act_undo.setText(stack.undo_label if stack is not None else "Undo")
+        self.act_redo.setText(stack.redo_label if stack is not None else "Redo")
 
     # -- saving -------------------------------------------------------------
 
     @Slot()
     def save(self) -> bool:
-        if self.doc is None:
+        return self.save_tab(self.tab)
+
+    def save_tab(self, tab: DocumentTab | None) -> bool:
+        if tab is None or tab.doc is None:
             return False
-        if self.doc.path is None:
-            return self.save_as()
-        return self._write(self.doc.path)
+        if tab.doc.path is None:
+            return self.save_as(tab)
+        return self._write(tab.doc.path, tab)
 
     @Slot()
-    def save_as(self) -> bool:
-        if self.doc is None:
+    def save_as(self, tab: DocumentTab | None = None) -> bool:
+        tab = tab or self.tab
+        if tab is None or tab.doc is None:
             return False
-        suggested = str(self.doc.path or Path.home() / "untitled.pdf")
+        suggested = str(tab.doc.path or Path.home() / "untitled.pdf")
         path, _filter = QFileDialog.getSaveFileName(
             self, "Save PDF as", suggested, "PDF documents (*.pdf)"
         )
@@ -786,58 +1032,78 @@ class MainWindow(QMainWindow):
             return False
         if not path.lower().endswith(".pdf"):
             path += ".pdf"
-        return self._write(path)
+        return self._write(path, tab)
 
-    def _write(self, path: str | Path) -> bool:
-        assert self.doc is not None
+    def _write(self, path: str | Path, tab: DocumentTab | None = None) -> bool:
+        tab = tab or self.tab
+        assert tab is not None and tab.doc is not None
         try:
-            xrefs_kept = self.doc.save(path)
+            xrefs_kept = tab.doc.save(path)
         except PdfError as exc:
             QMessageBox.critical(self, APP_NAME, f"Could not save:\n{exc}")
             return False
         if not xrefs_kept:
             # A full rewrite may renumber objects, so xref-keyed history is no longer
             # safe to replay.
-            self.undo_stack.clear()
-        self.renderer.invalidate()
-        self.view.viewport().update()
-        self.persist_state()
+            tab.undo_stack.clear()
+        tab.renderer.invalidate()
+        tab.view.viewport().update()
+        self.persist_state(tab)
         self._update_title()
+        self._refresh_tab_title(tab)
         self._update_enabled()
+        self._save_session()
         mode = "incremental" if xrefs_kept else "rewritten"
-        self.status_right.setText(f"Saved ({mode})")
-        self.status_file.setText(str(self.doc.path))
+        if tab is self.tab:
+            self.status_right.setText(f"Saved ({mode})")
+            self.status_file.setText(str(tab.doc.path))
         return True
 
     def maybe_save(self) -> bool:
-        """Ask about unsaved annotations. Returns False to abort the pending action."""
-        if self.doc is None or not self.doc.dirty:
+        """Ask about unsaved annotations in the tab in front."""
+        return self._maybe_save_tab(self.tab)
+
+    def _maybe_save_tab(self, tab: DocumentTab | None) -> bool:
+        """Ask about one tab's unsaved annotations. False aborts whatever prompted it."""
+        if tab is None or tab.doc is None or not tab.doc.dirty:
             return True
+        if tab is not self.tab:
+            # Make it obvious which document is being asked about.
+            index = self.tabs.indexOf(tab)
+            if index >= 0:
+                self.tabs.setCurrentIndex(index)
         answer = QMessageBox.question(
             self,
             APP_NAME,
-            f"{self.doc.display_name} has unsaved annotations.",
+            f"{tab.doc.display_name} has unsaved annotations.",
             QMessageBox.StandardButton.Save
             | QMessageBox.StandardButton.Discard
             | QMessageBox.StandardButton.Cancel,
             QMessageBox.StandardButton.Save,
         )
         if answer == QMessageBox.StandardButton.Save:
-            return self.save()
+            return self.save_tab(tab)
         return answer == QMessageBox.StandardButton.Discard
 
     # -- ui sync ------------------------------------------------------------
 
     def _update_title(self) -> None:
-        if self.doc is None:
+        doc = self.doc
+        if doc is None:
             self.setWindowTitle(APP_NAME)
             return
-        marker = "* " if self.doc.dirty else ""
-        self.setWindowTitle(f"{marker}{self.doc.display_name} - {APP_NAME}")
+        marker = "* " if doc.dirty else ""
+        count = self.tabs.count()
+        suffix = f" - {APP_NAME}" if count < 2 else f" (+{count - 1}) - {APP_NAME}"
+        self.setWindowTitle(f"{marker}{doc.display_name}{suffix}")
 
     def _update_enabled(self) -> None:
-        has_doc = self.doc is not None
-        self.act_save.setEnabled(has_doc and self.doc.dirty)
+        doc = self.doc
+        has_doc = doc is not None
+        self.act_save.setEnabled(has_doc and doc.dirty)
+        self.act_close_tab.setEnabled(has_doc)
+        for action in (self.act_next_tab, self.act_prev_tab):
+            action.setEnabled(self.tabs.count() > 1)
         self.act_save_as.setEnabled(has_doc)
         self.act_text.setEnabled(has_doc)
         self.act_highlight.setEnabled(has_doc)
@@ -870,8 +1136,11 @@ class MainWindow(QMainWindow):
 
     @Slot(float)
     def _on_zoom_changed(self, zoom: float) -> None:
+        view = self.view
+        if view is None:
+            return
         self._suppress_sync = True
-        mode = self.view.fit_mode
+        mode = view.fit_mode
         if mode == "width":
             self.zoom_box.setCurrentText("Fit width")
         elif mode == "page":
@@ -882,7 +1151,7 @@ class MainWindow(QMainWindow):
 
     @Slot(int)
     def _on_page_spin(self, value: int) -> None:
-        if self._suppress_sync:
+        if self._suppress_sync or self.view is None:
             return
         self.view.goto_page(value - 1)
 
@@ -891,7 +1160,7 @@ class MainWindow(QMainWindow):
         self._on_zoom_text(self.zoom_box.itemText(index))
 
     def _on_zoom_text(self, text: str) -> None:
-        if self._suppress_sync or self.doc is None:
+        if self._suppress_sync or self.view is None:
             return
         label = text.strip().lower()
         if label.startswith("fit w"):
@@ -924,23 +1193,28 @@ class MainWindow(QMainWindow):
             event.acceptProposedAction()
 
     def dropEvent(self, event) -> None:
+        opened = 0
         for url in event.mimeData().urls():
             local = url.toLocalFile()
             if local.lower().endswith(".pdf"):
-                self.open_path(local)
-                event.acceptProposedAction()
-                return
+                # Drop a handful of files at once and each gets its own tab; the
+                # first one dropped is the one you end up looking at.
+                if self.open_path(local, focus=opened == 0):
+                    opened += 1
+        if opened:
+            event.acceptProposedAction()
 
     # -- shutdown -----------------------------------------------------------
 
     def closeEvent(self, event) -> None:
-        if not self.maybe_save():
-            event.ignore()
-            return
+        # Ask about every unsaved document, not just the one in front.
+        for tab in self.tabs.tabs():
+            if not self._maybe_save_tab(tab):
+                event.ignore()
+                return
         self.persist_state()
+        self._save_session()
         self._save_geometry()
-        self.chapter_finder.shutdown()
-        self.renderer.shutdown()
-        if self.doc is not None:
-            self.doc.close()
+        for tab in self.tabs.tabs():
+            tab.shutdown()
         super().closeEvent(event)

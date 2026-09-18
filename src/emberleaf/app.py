@@ -24,6 +24,11 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("file", nargs="?", help="PDF file to open")
     parser.add_argument("--version", action="version", version=f"{APP_NAME} {APP_VERSION}")
     parser.add_argument("--verbose", action="store_true", help="log debug information")
+    parser.add_argument(
+        "--no-restore",
+        action="store_true",
+        help="start with no tabs instead of reopening the last session",
+    )
     return parser.parse_args(argv)
 
 
@@ -51,6 +56,8 @@ def main(argv: list[str] | None = None) -> int:
     window = MainWindow(store)
     window.show()
 
+    if not args.no_restore:
+        window.restore_session()
     target = args.file or os.environ.get("EMBERLEAF_OPEN")
     if target:
         window.open_path(target)

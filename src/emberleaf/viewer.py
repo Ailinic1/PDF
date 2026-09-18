@@ -47,6 +47,8 @@ MIN_BOX_H = 14.0
 DRAG_SLOP_PX = 4.0
 #: Width of a text box dropped with a single click, in PDF points.
 DEFAULT_BOX_WIDTH_PT = 260.0
+#: Below this, a viewport has not been laid out yet and is not worth fitting to.
+MIN_VIEWPORT_PX = 120
 
 
 class Tool(Enum):
@@ -335,14 +337,29 @@ class PdfView(QGraphicsView):
     def zoom_out(self) -> None:
         self.set_zoom(_next_step(self._zoom, -1))
 
+    def _viewport_is_real(self) -> bool:
+        """Whether the viewport has a usable size yet.
+
+        A canvas in a background tab has not been laid out, so its viewport is a stub
+        a few pixels across. Fitting to that would pick an absurd zoom, and the re-fit
+        when the tab is finally shown would anchor on it and land on the wrong page.
+        The fit mode is still recorded, so the resize that comes with being shown
+        re-fits properly.
+        """
+        return self.viewport().width() > MIN_VIEWPORT_PX and (
+            self.viewport().height() > MIN_VIEWPORT_PX
+        )
+
     def fit_width(self) -> None:
-        if not self._items:
+        if not self._items or not self._viewport_is_real():
+            self._fit_mode = "width"
             return
         available = self.viewport().width() - 2
         self.set_zoom(available / self.sceneRect().width(), fit_mode="width")
 
     def fit_page(self) -> None:
-        if not self._items:
+        if not self._items or not self._viewport_is_real():
+            self._fit_mode = "page"
             return
         item = self._items[min(self._current_page, len(self._items) - 1)]
         rect = item.boundingRect()

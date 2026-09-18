@@ -18,6 +18,10 @@ annotations** that any other viewer can read.
 
 ## What it does
 
+- **Tabs.** Open as many documents as you like in one window. Each tab keeps its own
+  page, zoom, undo history and chapter list, so an edit in one can never touch another.
+  Middle-click or the cross on a tab closes it, `Ctrl+Tab` cycles, `Alt+1`...`Alt+9` jump
+  straight to one, and the documents you had open come back the next time you start.
 - **Fast rendering.** Pages are rasterised on a worker thread with a bitmap cache and a
   one-page prefetch, so scrolling and zooming stay smooth. Zoom is a pure view transform,
   so it never rebuilds the page layout.
@@ -68,6 +72,7 @@ cd emberleaf
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 .venv/bin/python -m emberleaf                     # or: .venv/bin/python -m emberleaf file.pdf
+.venv/bin/python -m emberleaf --no-restore        # ...without reopening last time's tabs
 ```
 
 Note: running `python -m emberleaf` from the project root works because the package lives
@@ -131,6 +136,9 @@ To remove everything:
 | `Ctrl+1` / `Ctrl+2` | Fit width / Fit page |
 | `Ctrl+←` / `Ctrl+→` | Previous / next page |
 | `PgUp` / `PgDn` / `Home` / `End` | Page navigation |
+| `Ctrl+W` | Close the current tab |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
+| `Alt+1`...`Alt+8`, `Alt+9` | Jump to tab, or to the last one |
 | `F9` | Show/hide the chapters panel |
 | `Ctrl+Shift+L` | Toggle light/dark theme |
 
@@ -145,7 +153,9 @@ and navigation, page/zoom memory across a rename, the text and highlight tools e
 end, the full text-box lifecycle (drag out, move, resize, re-wrap, re-edit, restyle,
 delete, undo/redo), a **pixel-comparison test** that opens the in-place editor over a
 note and insists the canvas does not change, the chapters panel against both a real
-outline and a document with none, and — importantly — an **interoperability test** that renders the saved annotations
+outline and a document with none, tabs (three documents open at once, with independent
+histories, per-tab page memory and session restore), and — importantly — an
+**interoperability test** that renders the saved annotations
 with poppler's `pdftoppm`, the same engine Xreader and evince use, and asserts the ink
 actually appears.
 
@@ -155,6 +165,7 @@ actually appears.
 src/emberleaf/      application package
   app.py            entry point
   mainwindow.py     toolbars, actions, document lifecycle
+  tabs.py           one open document per tab, and the empty state
   viewer.py         the page canvas and the pointer tools
   render.py         threaded rasteriser + bitmap cache
   document.py       PyMuPDF wrapper: rendering, text geometry, annotations, saving
