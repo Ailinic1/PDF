@@ -30,7 +30,11 @@ mkdir -p "$BIN_DIR" "$APP_DIR"
 # aborts at startup with "Could not load the Qt platform plugin xcb". A binary built
 # by build.sh carries its own copy, so this only matters for the source launcher,
 # which runs against the Qt in your virtualenv.
-if ! ldconfig -p 2>/dev/null | grep -q 'libxcb-cursor\.so\.0'; then
+# One ldconfig call, searched in memory - piping into `grep -q` would let grep exit at
+# the first match, kill ldconfig with SIGPIPE mid-write, and `pipefail` would score that
+# as a failed pipeline, reporting the library missing when it is installed.
+HOST_LIBS="$(ldconfig -p 2>/dev/null || true)"
+if ! grep -q 'libxcb-cursor\.so\.0' <<<"$HOST_LIBS"; then
     if [[ -x "$ROOT/dist/emberleaf" && -f "$ROOT/build/vendor/libxcb-cursor.so.0" ]]; then
         echo "==> libxcb-cursor0 is not installed, but the built binary bundles it"
     else

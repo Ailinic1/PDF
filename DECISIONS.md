@@ -100,9 +100,10 @@ non-interactively.
   simple `M/L/Z` path, linear/radial gradients, group-inherited fill/stroke, per-element
   opacity and a Gaussian blur filter - supersampled 4x. It is not a general SVG engine,
   but it means a machine with no SVG toolchain still gets usable icons.
-- **`libxcb-cursor0` is a hard runtime dependency** of Qt 6.5+ on X11. It was missing on
-  this machine, so `install.sh` now checks for it and the README calls it out; without it
-  the app aborts with "Could not load the Qt platform plugin xcb".
+- **`libxcb-cursor0` is a hard runtime dependency** of Qt 6.5+ on X11; without it the app
+  aborts with "Could not load the Qt platform plugin xcb". The built binary always
+  carries its own copy, so this only constrains running from source, which is what
+  `install.sh` checks for and the README calls out.
 - **PyInstaller output is ~97 MB** because PySide6 and MuPDF are large. Unused Qt modules
   (QtWebEngine, QtQuick, Qt3D, multimedia, ...) are excluded in the spec. Running from
   source is much lighter, so `install.sh` falls back to a launcher script that runs the
@@ -343,11 +344,27 @@ warned about it and told the reader to `sudo apt install libxcb-cursor0` - which
 "download and run" into "download, find the terminal, and have an administrator". A
 single-file binary that cannot start is not much of a binary.
 
-`build.sh` now checks for the library and, if the host does not have it, fetches the
-package with `apt-get download` (which needs no root, because it downloads rather than
-installs) and drops the one shared object into `build/vendor/`. The spec bundles anything
-found there at the root of the bundle, which is on the library search path at startup.
-Everything that library itself needs is part of a standard desktop already, so one file
-is enough. If the download is not possible the build carries on and says what it could
-not do, and `install.sh` only repeats the warning when it is actually installing the
-source launcher, which runs against the Qt in your virtualenv rather than the bundle's.
+`build.sh` fetches the package with `apt-get download` (which needs no root, because it
+downloads rather than installs) and drops the one shared object into `build/vendor/`. The
+spec bundles anything found there at the root of the bundle, which is on the library
+search path at startup. Everything that library itself needs is part of a standard
+desktop already, so one file is enough. If the download is not possible the build carries
+on and says what it could not do, and `install.sh` only warns when it is actually
+installing the source launcher, which runs against the Qt in your virtualenv rather than
+the bundle's.
+
+It vendors the library *unconditionally*, rather than only when the build host lacks it.
+The host is the one machine whose answer does not matter: what decides whether the binary
+starts is the machine it is carried to. Conditioning the bundle on this machine's
+packages would mean the same commit produces a portable binary or a fragile one depending
+on who ran the build, which is not a property a release artifact should have. The cost is
+23 KB in a 97 MB file.
+
+That conditional was also, for a while, wrong in the more embarrassing direction. The
+check was `ldconfig -p | grep -q ...` under `set -o pipefail`: `grep -q` exits at the
+first match, `ldconfig` is killed by `SIGPIPE` still writing its ~1400 lines, and
+`pipefail` adopts that 141 as the pipeline's status - so a *successful* match read as a
+failure, and the script reported the library missing precisely when it was installed. The
+surviving check in `install.sh` reads `ldconfig` into a variable and greps that; no pipe,
+nothing to mis-score. It is worth remembering that `pipefail` and early-exiting readers
+like `grep -q`, `head` and `read` disagree by design.

@@ -22,16 +22,16 @@ if ! "$PY" -c "import PyInstaller" >/dev/null 2>&1; then
 fi
 
 # Qt 6.5+ will not load its X11 platform plugin without libxcb-cursor.so.0, and a
-# binary that cannot start on X11 is not much of a binary. If the system does not have
-# it, fetch the package (no root needed - apt-get download unpacks nothing) and bundle
-# the one library out of it. The build carries on regardless if that is not possible.
+# binary that cannot start on X11 is not much of a binary. Fetch the package (no root
+# needed - apt-get download unpacks nothing) and bundle the one library out of it. This
+# happens whether or not the build host has the library: what matters is the machine the
+# binary is carried to, not this one. The build carries on regardless if it is not
+# possible.
 VENDOR="$ROOT/build/vendor"
-if ldconfig -p 2>/dev/null | grep -q 'libxcb-cursor\.so\.0'; then
-    echo "==> libxcb-cursor is installed system-wide; nothing to vendor"
-elif [[ -f "$VENDOR/libxcb-cursor.so.0" ]]; then
+if [[ -f "$VENDOR/libxcb-cursor.so.0" ]]; then
     echo "==> using the vendored libxcb-cursor.so.0"
 else
-    echo "==> libxcb-cursor is missing; fetching it to bundle"
+    echo "==> fetching libxcb-cursor to bundle"
     mkdir -p "$VENDOR"
     SCRATCH="$(mktemp -d)"
     if (cd "$SCRATCH" && apt-get download libxcb-cursor0 >/dev/null 2>&1) \
@@ -42,8 +42,8 @@ else
             echo "    bundling $(basename "$FOUND") as libxcb-cursor.so.0"
         fi
     else
-        echo "!! could not fetch libxcb-cursor0; the build will need"
-        echo "   'sudo apt install libxcb-cursor0' to run on X11"
+        echo "!! could not fetch libxcb-cursor0; the binary will only start on X11"
+        echo "   where it is already installed: sudo apt install libxcb-cursor0"
     fi
     rm -rf "$SCRATCH"
 fi

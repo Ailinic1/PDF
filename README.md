@@ -96,8 +96,8 @@ in `src/`; if you run it from elsewhere, set `PYTHONPATH=/path/to/emberleaf/src`
 This produces `dist/emberleaf` (~111 MB — PySide6 and MuPDF are large; running from
 source is much lighter). The build script regenerates `resources/icons/*.png` and
 `packaging/emberleaf.ico` from `resources/icon.svg` and prints which rasteriser it used.
-If the host is missing `libxcb-cursor0`, it fetches that library (no root required) and
-bundles it, so the binary starts on X11 wherever it is copied.
+It also fetches `libxcb-cursor0` (no root required) and bundles it — always, not just
+when this machine lacks it — so the binary starts on X11 wherever it is copied.
 
 ## Install and set as the default PDF viewer
 
