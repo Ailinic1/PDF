@@ -192,7 +192,7 @@ def _pitch(lines: list[TextLine], fontsize: float) -> float:
         for a, b in zip(lines, lines[1:])
         if b.baseline - a.baseline > MIN_PITCH
     ]
-    return float(median(steps)) if steps else fontsize * LINE_FACTOR
+    return float(median(steps)) if steps else fontsize * DEFAULT_PITCH_FACTOR
 
 
 def _is_justified(lines: list[TextLine], rect: "pymupdf.Rect") -> bool:
