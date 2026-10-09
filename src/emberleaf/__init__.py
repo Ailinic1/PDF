@@ -2,7 +2,7 @@
 
 APP_NAME = "Emberleaf"
 APP_ID = "emberleaf"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 APP_TAGLINE = "Fast, warm-toned PDF reading and annotation"
 ORG_DOMAIN = "emberleaf.local"
 

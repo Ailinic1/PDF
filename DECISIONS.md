@@ -116,11 +116,8 @@ non-interactively.
 
 ## Scope and polish
 
-- **Single window, single document.** Opening a second file replaces the current one
-  (prompting first if there are unsaved annotations). Tabs and split views are the sort of
-  feature that makes an editor heavy, which is the opposite of the brief.
-- **No single-instance guard.** Launching Emberleaf twice gives two windows. The SQLite
-  store uses WAL, so concurrent instances do not corrupt each other's state.
+- **Single window.** Documents open as tabs (see *Tabs*), and a second launch hands its
+  files to the running window instead of opening another (see *One window per session*).
 - **Existing annotations are rendered but not editable.** Emberleaf creates and undoes its
   own annotations; it does not offer selection, moving or deletion of annotations that
   were already in the file. That is the natural next feature, not a lightweight one.
@@ -368,3 +365,94 @@ failure, and the script reported the library missing precisely when it was insta
 surviving check in `install.sh` reads `ldconfig` into a variable and greps that; no pipe,
 nothing to mis-score. It is worth remembering that `pipefail` and early-exiting readers
 like `grep -q`, `head` and `read` disagree by design.
+
+## One window per session
+
+Launching Emberleaf twice used to give two independent processes, and that showed up in
+two ways. Each was its own entry on the Cinnamon panel, so "open this PDF" from the file
+manager produced a second window rather than a tab. Worse, every new process restored the
+last session before opening its own file, so the second window held the first one's
+documents *plus* the new one - the "old window stays, and another appears with both"
+effect. Both are the same bug: there should only ever be one process.
+
+- **The first launch becomes the primary; later ones hand over and exit.** The primary
+  holds an exclusive `flock` on a file in `$XDG_RUNTIME_DIR/emberleaf/` and listens on a
+  Unix socket beside it. A later launch connects, sends one JSON line of absolute paths
+  (resolved in *its* working directory, which may differ) and leaves once the primary has
+  closed the connection - its receipt that the message was read.
+- **The check happens before Qt is imported.** A launch that only forwards a file never
+  starts a GUI; with the `.deb` build it is in and out in about a sixth of a second.
+- **The socket is bound before Qt exists, too, and Qt adopts the descriptor**
+  (`QLocalServer.listen(fd)`). The window between taking the lock and listening is a few
+  system calls, and anything that connects before the event loop runs simply waits in the
+  backlog. Opening five files at once from Nemo - five launches racing - lands them all in
+  one window; a launch that finds the lock held but nobody answering retries for up to
+  ten seconds while the primary starts up.
+- **`flock`, not a PID file.** The kernel drops the lock when the process dies, however it
+  dies, so a crashed primary can never strand the next launch. The socket file it leaves
+  behind is stale by definition once the lock is free, and the new primary removes it.
+- **If the primary is wedged** - holding the lock but never answering - a launch gives up
+  waiting and runs on its own. Two windows are better than none.
+- **The desktop entry passes `%F`**, all selected files in one launch, rather than `%f`,
+  which has the file manager start one process per file. It also declares
+  `SingleMainWindow=true`, which tells the desktop not to offer "open a new window".
+- **Coming forward needs the launcher's timestamp.** Window managers refuse focus requests
+  that do not follow a user action - that is focus-stealing prevention - so a plain
+  `activateWindow` from the primary usually just flashes the panel entry. The launcher
+  puts the time of the click in `DESKTOP_STARTUP_ID` (`..._TIME<n>`); the forwarding
+  launch passes that along, and the primary quotes it in `_NET_ACTIVE_WINDOW`, which is
+  exactly what that field is for. Without a timestamp (a launch from a terminal) it falls
+  back to Qt's request.
+- **The forwarding launch's busy cursor is ended explicitly.** Startup notification
+  normally ends when the new process maps a window, and this one never does, so the
+  primary sends the `remove` message on its behalf rather than leave the cursor spinning
+  until the desktop gives up. Both X11 messages go through Xlib via `ctypes` - Qt exposes
+  neither - and quietly do nothing without an X display.
+
+## Find
+
+- **Emberleaf builds its own search text instead of using MuPDF's `search_for`.** MuPDF
+  returns one rectangle per line of a hit with nothing to say which belong together, so a
+  phrase that wraps would count as two matches and could not be highlighted or stepped
+  through as one. Each page becomes one string with every character's box kept alongside;
+  a hit maps straight back to its characters, which are merged into one rectangle per
+  line. Line breaks and runs of whitespace collapse to one space on both sides, so
+  "fox jumps" finds "fox" at the end of one line and "jumps" at the start of the next.
+- **Only the strings are cached**, keyed by page and dropped when that page is edited.
+  Character boxes are rebuilt for the pages that actually hit. Re-searching as you type
+  is then a string scan per page; the boxes for a thousand-page document never sit in
+  memory at once.
+- **The scan runs in 25 ms slices on the GUI thread**, not on a worker. The document is
+  already shared with the render thread under a lock, and a third party contending for it
+  would make page rendering stutter during exactly the moment you are looking for
+  something. Slicing keeps typing responsive without that.
+- **It starts on the page being read and wraps**, so the first hit selected is the next
+  one *after* where you are, not the first in the document. The match list itself is
+  kept in document order, so "3 of 17" means what it says; while the scan is still
+  running the total is shown as "17+".
+- **Case-insensitive by default, with a *Match case* toggle.** Case folding is done one
+  character at a time and only where it keeps the length, so offsets in the folded text
+  still point at the right characters.
+- **Hits are drawn as a canvas overlay, never written to the PDF**, with the same
+  multiply blending as the highlighter so the text stays legible: amber for every hit,
+  ember orange for the current one. Closing the bar or switching tabs clears them.
+- **Editing a page re-searches only that page**, and the current hit is kept by value, so
+  adding a highlight to the word you just found does not throw you back to the first
+  match.
+
+## The .deb
+
+- **A Debian package, because that is what Mint installs.** Double-clicking it opens the
+  package installer; `apt` resolves its few dependencies; `apt remove` takes it away.
+  Desktop database, icon cache and MIME registration are refreshed by the triggers those
+  packages already install, so no maintainer scripts are needed.
+- **It ships the one-directory PyInstaller build in `/opt/emberleaf`**, not the single
+  file. A one-file binary unpacks ~250 MB to a temporary directory on every launch; with
+  one window per session, most launches only hand a file over, and paying that unpacking
+  cost just to send one line down a socket made no sense.
+- **Its dependencies are the system pieces the bundle does not carry**: a glibc at least
+  as new as the build machine's, and the X11/GL/font stack any desktop already has. Qt,
+  Python and MuPDF are inside the bundle, and so is `libxcb-cursor`.
+- **The package and `install.sh` use the same desktop-file ID**, so a default-handler
+  choice made for one carries over to the other. The flip side is that a `~/.local` copy
+  shadows the package, which `build_deb.sh` warns about.

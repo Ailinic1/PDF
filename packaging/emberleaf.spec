@@ -2,8 +2,14 @@
 """PyInstaller spec for Emberleaf.
 
 Build with:  pyinstaller packaging/emberleaf.spec --noconfirm --clean
+
+By default this makes one self-extracting file, dist/emberleaf, which is what
+scripts/build.sh and scripts/install.sh use. With EMBERLEAF_BUNDLE=onedir it makes
+dist/emberleaf-bundle/ instead - a directory that starts faster because nothing has
+to be unpacked on each launch - which is what the .deb from scripts/build_deb.sh ships.
 """
 
+import os
 from pathlib import Path
 
 ROOT = Path(SPECPATH).resolve().parent
@@ -55,24 +61,50 @@ a = Analysis(
 
 pyz = PYZ(a.pure)
 
-exe = EXE(
-    pyz,
-    a.scripts,
-    a.binaries,
-    a.datas,
-    [],
-    name="emberleaf",
-    debug=False,
-    bootloader_ignore_signals=False,
-    strip=False,
-    upx=True,
-    upx_exclude=[],
-    runtime_tmpdir=None,
-    console=False,
-    disable_windowed_traceback=False,
-    argv_emulation=False,
-    target_arch=None,
-    codesign_identity=None,
-    entitlements_file=None,
-    icon=str(ROOT / "packaging" / "emberleaf.ico"),
-)
+ONEDIR = os.environ.get("EMBERLEAF_BUNDLE") == "onedir"
+ICON = str(ROOT / "packaging" / "emberleaf.ico")
+
+if ONEDIR:
+    exe = EXE(
+        pyz,
+        a.scripts,
+        [],
+        exclude_binaries=True,
+        name="emberleaf",
+        debug=False,
+        bootloader_ignore_signals=False,
+        strip=False,
+        upx=False,
+        console=False,
+        icon=ICON,
+    )
+    coll = COLLECT(
+        exe,
+        a.binaries,
+        a.datas,
+        strip=False,
+        upx=False,
+        name="emberleaf-bundle",
+    )
+else:
+    exe = EXE(
+        pyz,
+        a.scripts,
+        a.binaries,
+        a.datas,
+        [],
+        name="emberleaf",
+        debug=False,
+        bootloader_ignore_signals=False,
+        strip=False,
+        upx=True,
+        upx_exclude=[],
+        runtime_tmpdir=None,
+        console=False,
+        disable_windowed_traceback=False,
+        argv_emulation=False,
+        target_arch=None,
+        codesign_identity=None,
+        entitlements_file=None,
+        icon=ICON,
+    )

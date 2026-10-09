@@ -4,6 +4,8 @@
 #   ./scripts/build.sh
 #
 # Produces dist/emberleaf. Uses ./.venv if present, otherwise the active python3.
+# With EMBERLEAF_BUNDLE=onedir it produces the dist/emberleaf-bundle/ directory instead,
+# which is what scripts/build_deb.sh packages.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -54,10 +56,18 @@ echo "==> generating icons from resources/icon.svg"
 echo "==> building with PyInstaller"
 "$PY" -m PyInstaller packaging/emberleaf.spec --noconfirm --clean --log-level WARN
 
-BINARY="$ROOT/dist/emberleaf"
+if [[ "${EMBERLEAF_BUNDLE:-}" == "onedir" ]]; then
+    BINARY="$ROOT/dist/emberleaf-bundle/emberleaf"
+    SIZE_OF="$ROOT/dist/emberleaf-bundle"
+else
+    BINARY="$ROOT/dist/emberleaf"
+    SIZE_OF="$BINARY"
+fi
 if [[ ! -x "$BINARY" ]]; then
     echo "build failed: $BINARY not found" >&2
     exit 1
 fi
-echo "==> built $BINARY ($(du -h "$BINARY" | cut -f1))"
-echo "    install it with: ./scripts/install.sh"
+echo "==> built $BINARY ($(du -sh "$SIZE_OF" | cut -f1))"
+if [[ "${EMBERLEAF_BUNDLE:-}" != "onedir" ]]; then
+    echo "    install it with: ./scripts/install.sh"
+fi

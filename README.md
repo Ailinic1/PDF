@@ -18,10 +18,19 @@ annotations** that any other viewer can read.
 
 ## What it does
 
-- **Tabs.** Open as many documents as you like in one window. Each tab keeps its own
+- **One window, many tabs.** Open as many documents as you like; each one is a tab in
+  the same window, so the panel shows one Emberleaf, not one per file. Opening a PDF from
+  the file manager while Emberleaf is running adds a tab to the window you already have
+  and brings it forward, rather than starting a second copy. Each tab keeps its own
   page, zoom, undo history and chapter list, so an edit in one can never touch another.
   Middle-click or the cross on a tab closes it, `Ctrl+Tab` cycles, `Alt+1`...`Alt+9` jump
   straight to one, and the documents you had open come back the next time you start.
+- **Find with `Ctrl+F`.** A slim bar opens over the pages; type and every match is
+  washed in amber while the current one glows orange, with a running "3 of 17" count.
+  `Enter`/`F3` steps forward, `Shift+Enter`/`Shift+F3` back, both wrapping around. The
+  search starts from the page you are reading, ignores case unless you turn on *Match
+  case*, finds phrases that wrap onto the next line, and runs in small slices so typing
+  never stalls on a long document. Switch tabs and it searches the one in front.
 - **Fast rendering.** Pages are rasterised on a worker thread with a bitmap cache and a
   one-page prefetch, so scrolling and zooming stay smooth. Zoom is a pure view transform,
   so it never rebuilds the page layout.
@@ -87,6 +96,23 @@ python3 -m venv .venv
 Note: running `python -m emberleaf` from the project root works because the package lives
 in `src/`; if you run it from elsewhere, set `PYTHONPATH=/path/to/emberleaf/src`.
 
+## Install on Linux Mint (.deb)
+
+```bash
+./scripts/build_deb.sh      # builds dist/emberleaf_<version>_amd64.deb
+sudo apt install ./dist/emberleaf_1.1.0_amd64.deb
+```
+
+Or double-click the `.deb` in the file manager to install it with the package
+installer. The package installs to `/opt/emberleaf` with an `emberleaf` command in
+`/usr/bin`, adds Emberleaf to the menu with its icon, and offers it for PDFs under
+*Open With*. Remove it with `sudo apt remove emberleaf`.
+
+It ships the one-directory build rather than the single file below: nothing is
+unpacked on each launch, so it starts faster. If you installed an earlier version
+with `install.sh`, run `./scripts/uninstall.sh` first: a copy in `~/.local` comes
+first on the `PATH` and in the menu, and would keep running instead of the package.
+
 ## Build a single-file executable
 
 ```bash
@@ -133,6 +159,10 @@ To remove everything:
 | Key | Action |
 | --- | --- |
 | `Ctrl+O` | Open |
+| `Ctrl+F` | Find in the document |
+| `Enter` / `F3` / `Ctrl+G` | Next match |
+| `Shift+Enter` / `Shift+F3` / `Ctrl+Shift+G` | Previous match |
+| `Esc` (in the find bar) | Close the find bar |
 | `Ctrl+S` / `Ctrl+Shift+S` | Save / Save as |
 | `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / Redo |
 | `S` / `T` / `E` / `H` | Select / Text / Edit text / Highlight tool |
@@ -167,7 +197,10 @@ note and insists the canvas does not change, the chapters panel against both a r
 outline and a document with none, tabs (three documents open at once, with independent
 histories, per-tab page memory and session restore), editing the page's own text
 (through the tool, including a justified paragraph in an embedded font, with the
-neighbouring paragraph checked pixel-for-pixel and undo checked byte-for-byte), and —
+neighbouring paragraph checked pixel-for-pixel and undo checked byte-for-byte), find
+(counts checked against MuPDF's own search, a phrase wrapping across lines, match case,
+stepping and wrapping, following tabs), single-instance hand-off (real launches as
+separate processes, several at once, and recovery after the running copy is killed), and —
 importantly — an
 **interoperability test** that renders the saved annotations
 with poppler's `pdftoppm`, the same engine Xreader and evince use, and asserts the ink
@@ -178,8 +211,13 @@ actually appears.
 ```
 src/emberleaf/      application package
   app.py            entry point
+  instance.py       one Emberleaf per session: lock, socket, hand-off of files
+  listener.py       the running window's end of that socket
+  x11.py            bringing the window forward, ending the launch's busy cursor
   mainwindow.py     toolbars, actions, document lifecycle
   tabs.py           one open document per tab, and the empty state
+  search.py         Ctrl+F: per-page text index and the incremental search
+  findbar.py        the find bar
   viewer.py         the page canvas and the pointer tools
   render.py         threaded rasteriser + bitmap cache
   document.py       PyMuPDF wrapper: rendering, text geometry, annotations, saving
@@ -194,7 +232,7 @@ src/emberleaf/      application package
   widgets.py        colour swatch button
 resources/          icon.svg, generated icons, QSS theme, screenshots
 packaging/          .desktop entry, PyInstaller spec, .ico
-scripts/            build, install, uninstall, icon generation, tests
+scripts/            build, .deb, install, uninstall, icon generation, tests
 tests/              offscreen GUI tests and the poppler interop test
 ```
 
