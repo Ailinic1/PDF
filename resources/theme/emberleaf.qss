@@ -452,3 +452,24 @@ QToolTip {
     border: 1px solid @accent;
     padding: 3px 6px;
 }
+
+/* ---- find bar ---------------------------------------------------------- */
+
+QWidget#findBar {
+    background: @surface;
+    border-bottom: 1px solid @border;
+}
+
+QWidget#findBar QLabel {
+    background: transparent;
+}
+
+QLabel#findStatus {
+    color: @text_dim;
+    padding: 0 4px;
+}
+
+QLineEdit#findField[failed="true"] {
+    border-color: #d84315;
+    background: @surface_alt;
+}

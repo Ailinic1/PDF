@@ -179,6 +179,8 @@ class PdfDocument:
         self._words: dict[int, list[tuple]] = {}
         self._text_annots: dict[int, list[TextAnnot]] = {}
         self._blocks: dict[int, list[TextBlock]] = {}
+        #: Per-page search text, owned by :mod:`emberleaf.search`.
+        self.search_cache: dict[int, object] = {}
         self.dirty = False
         try:
             if self.path is None:
@@ -219,6 +221,11 @@ class PdfDocument:
             pix = self.doc[pno].get_pixmap(matrix=matrix, alpha=False, annots=True)
         return pix.samples, pix.width, pix.height, pix.stride
 
+    @property
+    def closed(self) -> bool:
+        with self.lock:
+            return self.doc.is_closed
+
     def close(self) -> None:
         with self.lock:
             try:
@@ -241,6 +248,11 @@ class PdfDocument:
         """Full layout dictionary for a page. Locked per call so long scans interleave."""
         with self.lock:
             return self.doc[pno].get_text("dict")
+
+    def page_raw_text(self, pno: int, flags: int) -> dict:
+        """Character-level layout for a page (``rawdict``), uncached."""
+        with self.lock:
+            return self.doc[pno].get_text("rawdict", flags=flags)
 
     def line_spans(self, pno: int) -> list[LineSpan]:
         """Words merged into per-line rectangles, in reading order.
@@ -473,6 +485,7 @@ class PdfDocument:
         self._words.pop(pno, None)
         self._text_annots.pop(pno, None)
         self._blocks.pop(pno, None)
+        self.search_cache.pop(pno, None)
 
     # -- editing the page's own text ----------------------------------------
 
@@ -665,6 +678,7 @@ class PdfDocument:
         self._words.clear()
         self._text_annots.clear()
         self._blocks.clear()
+        self.search_cache.clear()
         self.content_hash = file_hash(target)
         return False
 

@@ -6,22 +6,18 @@ import argparse
 import logging
 import os
 import sys
-
-from PySide6.QtGui import QIcon
-from PySide6.QtWidgets import QApplication
+from pathlib import Path
+from urllib.parse import unquote, urlparse
 
 from . import APP_ID, APP_NAME, APP_VERSION, ORG_DOMAIN
-from .config import icon_path
-from .db import StateStore
-from .mainwindow import MainWindow
-from .pdffont import register_base14
+from .instance import InstanceLock, claim_or_forward
 
 log = logging.getLogger(__name__)
 
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog=APP_ID, description=f"{APP_NAME} - PDF editor")
-    parser.add_argument("file", nargs="?", help="PDF file to open")
+    parser.add_argument("files", nargs="*", metavar="file", help="PDF files to open")
     parser.add_argument("--version", action="version", version=f"{APP_NAME} {APP_VERSION}")
     parser.add_argument("--verbose", action="store_true", help="log debug information")
     parser.add_argument(
@@ -32,12 +28,46 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _absolute(target: str) -> str:
+    """An argument as an absolute path, so it still means the same in another process."""
+    if target.startswith("file://"):
+        target = unquote(urlparse(target).path)
+    return str(Path(target).expanduser().absolute())
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(list(sys.argv[1:] if argv is None else argv))
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(levelname)s %(name)s: %(message)s",
     )
+
+    targets = list(args.files)
+    if not targets and os.environ.get("EMBERLEAF_OPEN"):
+        targets.append(os.environ["EMBERLEAF_OPEN"])
+    files = [_absolute(target) for target in targets]
+
+    # Before Qt is loaded: if Emberleaf is already running, this launch only has to
+    # pass its files along, and should not pay for starting a GUI it will not show.
+    lock = claim_or_forward(files, os.environ.get("DESKTOP_STARTUP_ID", ""))
+    if lock is None:
+        log.debug("handed %d file(s) to the running %s", len(files), APP_NAME)
+        return 0
+    try:
+        return _run(args, files, lock)
+    finally:
+        lock.release()
+
+
+def _run(args: argparse.Namespace, files: list[str], lock: InstanceLock) -> int:
+    from PySide6.QtGui import QIcon
+    from PySide6.QtWidgets import QApplication
+
+    from .config import icon_path
+    from .db import StateStore
+    from .listener import InstanceListener
+    from .mainwindow import MainWindow
+    from .pdffont import register_base14
 
     QApplication.setApplicationName(APP_NAME)
     QApplication.setApplicationDisplayName(APP_NAME)
@@ -58,13 +88,18 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.no_restore:
         window.restore_session()
-    target = args.file or os.environ.get("EMBERLEAF_OPEN")
-    if target:
-        window.open_path(target)
+    window.open_files(files)
+
+    listener = None
+    if lock.server is not None:
+        listener = InstanceListener(lock.take_socket(), app)
+        listener.filesReceived.connect(window.receive_launch)
 
     try:
         return app.exec()
     finally:
+        if listener is not None:
+            listener.close()
         store.close()
 
 

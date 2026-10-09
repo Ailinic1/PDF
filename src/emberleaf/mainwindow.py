@@ -6,7 +6,7 @@ import logging
 from pathlib import Path
 
 from PySide6.QtCore import QRectF, QSize, Qt, QTimer, Slot
-from PySide6.QtGui import QAction, QActionGroup, QColor, QIcon, QKeySequence
+from PySide6.QtGui import QAction, QActionGroup, QColor, QGuiApplication, QIcon, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -20,10 +20,11 @@ from PySide6.QtWidgets import (
     QSpinBox,
     QToolBar,
     QToolButton,
+    QVBoxLayout,
     QWidget,
 )
 
-from . import APP_NAME, APP_VERSION
+from . import APP_NAME, APP_VERSION, x11
 from .commands import (
     AddFreeText,
     AddHighlight,
@@ -37,7 +38,9 @@ from .chapters import ChaptersPanel
 from .config import icon_path
 from .db import StateStore, ViewState
 from .document import FREETEXT_FONTS, PdfDocument, PdfError, pymupdf
+from .findbar import FindBar
 from .pdffont import register_base14
+from .search import DocumentSearch, Match
 from .tabs import DocumentTab, DocumentTabs, Workspace
 from .theme import (
     DEFAULT_HIGHLIGHT_COLOR,
@@ -67,11 +70,25 @@ class MainWindow(QMainWindow):
         self.tabs = DocumentTabs(self)
         self.workspace = Workspace(self.tabs, self)
         self.chapters = ChaptersPanel(self)
+        self.find_bar = FindBar(self)
+        self.search = DocumentSearch(self)
+        #: The tab the last search ran against, and the hit the find bar is on.
+        self._find_tab: DocumentTab | None = None
+        self._find_current: Match | None = None
+        #: Page the search started from, while it still has to land on a first hit.
+        self._find_origin: int | None = None
         self._suppress_sync = False
         self._theme = "dark"
 
         self.setWindowTitle(APP_NAME)
-        self.setCentralWidget(self.workspace)
+        central = QWidget(self)
+        central.setObjectName("central")
+        column = QVBoxLayout(central)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(0)
+        column.addWidget(self.find_bar)
+        column.addWidget(self.workspace, 1)
+        self.setCentralWidget(central)
         self.resize(1100, 820)
         self._restore_geometry()
         self.setAcceptDrops(True)
@@ -89,6 +106,11 @@ class MainWindow(QMainWindow):
         self.chapters.visibilityChanged.connect(self._on_chapters_visibility)
         self.tabs.currentChanged.connect(self._on_tab_changed)
         self.tabs.closeRequested.connect(self.close_tab)
+        self.find_bar.searchRequested.connect(self._run_search)
+        self.find_bar.nextRequested.connect(self.find_next)
+        self.find_bar.previousRequested.connect(self.find_previous)
+        self.find_bar.closed.connect(self._on_find_closed)
+        self.search.updated.connect(self._on_search_updated)
 
         self._flush_timer = QTimer(self)
         self._flush_timer.setInterval(STATE_FLUSH_MS)
@@ -282,6 +304,23 @@ class MainWindow(QMainWindow):
         self.act_next.setShortcut(QKeySequence("Ctrl+Right"))
         self.act_next.triggered.connect(self._forward("next_page"))
 
+        self.act_find = QAction("Find", self)
+        self.act_find.setShortcut(QKeySequence.StandardKey.Find)
+        self.act_find.setToolTip("Find text in the document (Ctrl+F)")
+        self.act_find.triggered.connect(self.open_find)
+
+        self.act_find_next = QAction("Find next", self)
+        self.act_find_next.setShortcuts([QKeySequence("F3"), QKeySequence("Ctrl+G")])
+        self.act_find_next.triggered.connect(self.find_next)
+        self.addAction(self.act_find_next)
+
+        self.act_find_previous = QAction("Find previous", self)
+        self.act_find_previous.setShortcuts(
+            [QKeySequence("Shift+F3"), QKeySequence("Ctrl+Shift+G")]
+        )
+        self.act_find_previous.triggered.connect(self.find_previous)
+        self.addAction(self.act_find_previous)
+
         self.act_close_tab = QAction("Close tab", self)
         self.act_close_tab.setShortcuts(
             [QKeySequence.StandardKey.Close, QKeySequence("Ctrl+W")]
@@ -385,6 +424,8 @@ class MainWindow(QMainWindow):
         self.page_total.setObjectName("pageTotal")
         bar.addWidget(self.page_total)
         bar.addAction(self.act_next)
+        bar.addSeparator()
+        bar.addAction(self.act_find)
         bar.addSeparator()
         bar.addAction(self.act_undo)
         bar.addAction(self.act_redo)
@@ -518,6 +559,34 @@ class MainWindow(QMainWindow):
             self.status_file.setText(str(path))
         return True
 
+    def open_files(self, paths: list[str | Path]) -> int:
+        """Open several documents, one tab each; the first is the one left in front."""
+        opened = 0
+        for path in paths:
+            if self.open_path(path, focus=opened == 0):
+                opened += 1
+        return opened
+
+    @Slot(list, str)
+    def receive_launch(self, paths: list, startup_id: str = "") -> None:
+        """Another launch handed its files over: open them here and come forward."""
+        self.open_files(paths)
+        self.bring_forward(startup_id)
+
+    def bring_forward(self, startup_id: str = "") -> None:
+        """Un-minimise, raise and focus the window for a launch the user just made."""
+        if self.isMinimized():
+            self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+        self.show()
+        self.raise_()
+        on_x11 = QGuiApplication.platformName() == "xcb"
+        # The launcher's click time is what persuades the window manager this is not
+        # focus stealing; without one, Qt's request is the best there is.
+        if not (on_x11 and x11.activate_window(int(self.winId()), startup_id)):
+            self.activateWindow()
+        if on_x11:
+            x11.complete_startup(startup_id)
+
     def restore_state(self, tab: DocumentTab | None = None) -> None:
         """Put the reader back where they left off in this document."""
         tab = tab or self.tab
@@ -574,6 +643,8 @@ class MainWindow(QMainWindow):
             self.chapters.clear()
             self.status_file.setText("No document")
             self.status_right.setText("")
+            if self.find_bar.isVisible():
+                self.find_bar.close_bar()
             return
 
         if not tab.restored:
@@ -600,6 +671,9 @@ class MainWindow(QMainWindow):
         self.status_file.setText(str(tab.doc.path or tab.doc.display_name))
         self.status_right.setText("")
         tab.view.setFocus(Qt.FocusReason.OtherFocusReason)
+        if self.find_bar.active and tab is not self._find_tab:
+            # The find bar follows the tab in front, the way a browser's does.
+            self._run_search()
 
     @Slot()
     def close_current_tab(self) -> bool:
@@ -615,6 +689,10 @@ class MainWindow(QMainWindow):
             return False
         self.persist_state(tab)
         name = tab.doc.display_name if tab.doc is not None else "document"
+        if tab is self._find_tab:
+            self.search.clear()
+            self._find_tab = None
+            self._find_current = None
         self.tabs.removeTab(index)
         tab.shutdown()
         tab.deleteLater()
@@ -637,6 +715,152 @@ class MainWindow(QMainWindow):
         tab = tab or self.tab
         if tab is not None:
             self.tabs.refresh_title(tab)
+
+    # -- find ---------------------------------------------------------------
+
+    @Slot()
+    def open_find(self) -> None:
+        """Ctrl+F: open the find bar on the tab in front."""
+        if self.tab is None:
+            return
+        self.find_bar.open_bar()
+        if self.find_bar.query.strip() and self._find_tab is not self.tab:
+            self._run_search()
+
+    @Slot()
+    def find_next(self) -> None:
+        self._step_match(1)
+
+    @Slot()
+    def find_previous(self) -> None:
+        self._step_match(-1)
+
+    def _run_search(self, *_args) -> None:
+        """Search the tab in front for whatever the find bar holds."""
+        self._clear_find_hits()
+        tab = self.tab
+        query = self.find_bar.query
+        self._find_tab = tab
+        self._find_current = None
+        if tab is None or tab.doc is None or not query.strip():
+            self._find_origin = None
+            self.search.clear()
+            self.find_bar.set_status("")
+            return
+        self._find_origin = tab.view.current_page
+        self.find_bar.set_status("Searching...")
+        self.search.start(
+            tab.doc, query, self.find_bar.match_case, from_page=tab.view.current_page
+        )
+
+    def _search_is_current(self) -> bool:
+        """Whether the last search still answers the find bar, on the tab in front."""
+        return (
+            self._find_tab is not None
+            and self._find_tab is self.tab
+            and self.search.doc is self._find_tab.doc
+            and self.search.query == self.find_bar.query
+            and self.search.match_case == self.find_bar.match_case
+        )
+
+    def _step_match(self, delta: int) -> None:
+        if self.tab is None:
+            return
+        if not self.find_bar.isVisible() or not self.find_bar.query.strip():
+            self.open_find()
+            return
+        if not self._search_is_current():
+            self._run_search()
+            return
+        matches = self.search.matches
+        if not matches:
+            return
+        index = self._current_match_index()
+        if index < 0:
+            index = self._first_match_from(self.tab.view.current_page)
+            if delta < 0:
+                index -= 1
+        else:
+            index += delta
+        self._select_match(index % len(matches))
+
+    def _current_match_index(self) -> int:
+        if self._find_current is None:
+            return -1
+        try:
+            return self.search.matches.index(self._find_current)
+        except ValueError:
+            return -1
+
+    def _first_match_from(self, pno: int) -> int:
+        """Index of the first hit on or after ``pno``, wrapping to the start."""
+        for index, match in enumerate(self.search.matches):
+            if match.pno >= pno:
+                return index
+        return 0
+
+    def _select_match(self, index: int) -> None:
+        tab = self._find_tab
+        if tab is None:
+            return
+        match = self.search.matches[index]
+        self._find_current = match
+        self._find_origin = None
+        tab.view.set_search_matches(self.search.matches, index)
+        tab.view.show_search_match(match)
+        if tab is self.tab:
+            self._sync_page_widgets(match.pno)
+            self.chapters.set_current_page(match.pno)
+        self._show_find_status()
+
+    @Slot(bool)
+    def _on_search_updated(self, _finished: bool) -> None:
+        tab = self._find_tab
+        if tab is None or tab is not self.tab:
+            return
+        matches = self.search.matches
+        origin = self._find_origin
+        if origin is not None and matches:
+            # The scan starts where the reader is and wraps, so the first hit at or
+            # after that page is final the moment it exists; one before it only
+            # turns up once everything after has been searched, and is then first.
+            later = [index for index, match in enumerate(matches) if match.pno >= origin]
+            self._select_match(later[0] if later else 0)
+            return
+        tab.view.set_search_matches(matches, self._current_match_index())
+        self._show_find_status()
+
+    def _show_find_status(self) -> None:
+        matches = self.search.matches
+        scanning = self.search.running
+        if not self.find_bar.query.strip():
+            self.find_bar.set_status("")
+        elif not matches:
+            if scanning:
+                self.find_bar.set_status("Searching...")
+            else:
+                self.find_bar.set_status("No matches", failed=True)
+        else:
+            index = self._current_match_index()
+            total = f"{len(matches)}{'+' if scanning else ''}"
+            where = f"{index + 1} of {total}" if index >= 0 else f"{total} matches"
+            self.find_bar.set_status(where)
+
+    @Slot()
+    def _on_find_closed(self) -> None:
+        self.search.cancel()
+        self._clear_find_hits()
+        self._find_tab = None
+        self._find_current = None
+        self._find_origin = None
+        view = self.view
+        if view is not None:
+            view.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def _clear_find_hits(self) -> None:
+        tab = self._find_tab
+        if tab is not None and tab.doc is not None:
+            tab.view.set_search_matches([])
 
     # -- session ------------------------------------------------------------
 
@@ -1021,6 +1245,9 @@ class MainWindow(QMainWindow):
             return
         view.invalidate_page(pno)
         view.refresh_selection()
+        if self.find_bar.isVisible() and self._find_tab is self.tab:
+            # Editing the page's text can add or remove hits on it.
+            self.search.refresh_page(pno)
         self._update_title()
         self._refresh_tab_title()
         self._update_enabled()
@@ -1141,6 +1368,8 @@ class MainWindow(QMainWindow):
         has_doc = doc is not None
         self.act_save.setEnabled(has_doc and doc.dirty)
         self.act_close_tab.setEnabled(has_doc)
+        for action in (self.act_find, self.act_find_next, self.act_find_previous):
+            action.setEnabled(has_doc)
         for action in (self.act_next_tab, self.act_prev_tab):
             action.setEnabled(self.tabs.count() > 1)
         self.act_save_as.setEnabled(has_doc)
@@ -1233,15 +1462,10 @@ class MainWindow(QMainWindow):
             event.acceptProposedAction()
 
     def dropEvent(self, event) -> None:
-        opened = 0
-        for url in event.mimeData().urls():
-            local = url.toLocalFile()
-            if local.lower().endswith(".pdf"):
-                # Drop a handful of files at once and each gets its own tab; the
-                # first one dropped is the one you end up looking at.
-                if self.open_path(local, focus=opened == 0):
-                    opened += 1
-        if opened:
+        local = [url.toLocalFile() for url in event.mimeData().urls()]
+        # Drop a handful of files at once and each gets its own tab; the first one
+        # dropped is the one you end up looking at.
+        if self.open_files([path for path in local if path.lower().endswith(".pdf")]):
             event.acceptProposedAction()
 
     # -- shutdown -----------------------------------------------------------

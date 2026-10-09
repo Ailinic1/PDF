@@ -87,7 +87,7 @@ fi
 
 # --- desktop entry --------------------------------------------------------
 echo "==> installing $DESKTOP_ID"
-sed "s|^Exec=.*|Exec=${BIN_DIR}/emberleaf %f|; s|^TryExec=.*|TryExec=${BIN_DIR}/emberleaf|" \
+sed "s|^Exec=.*|Exec=${BIN_DIR}/emberleaf %F|; s|^TryExec=.*|TryExec=${BIN_DIR}/emberleaf|" \
     "$ROOT/packaging/emberleaf.desktop" > "$APP_DIR/$DESKTOP_ID"
 chmod 644 "$APP_DIR/$DESKTOP_ID"
 

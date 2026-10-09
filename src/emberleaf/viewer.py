@@ -54,6 +54,9 @@ MIN_VIEWPORT_PX = 120
 PATCH_PAD_PT = 1.0
 #: Samples taken across a block to work out the paper colour behind its text.
 PATCH_SAMPLES = 2500
+#: Opacity of the wash over every Ctrl+F hit, and over the one the find bar is on.
+SEARCH_ALPHA = 150
+SEARCH_CURRENT_ALPHA = 210
 
 
 class Tool(Enum):
@@ -240,6 +243,10 @@ class PdfView(QGraphicsView):
         self._page_block: TextBlock | None = None
         self._patch: tuple[int, QRectF, QColor] | None = None
         self._hover_block: tuple[int, QRectF] | None = None
+        #: Ctrl+F hits as ``page -> [(index, rects)]``, and the index of the one the
+        #: find bar is on.
+        self._search_hits: dict[int, list[tuple[int, list[QRectF]]]] = {}
+        self._search_current = -1
 
         self.setScene(QGraphicsScene(self))
         self.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.TextAntialiasing)
@@ -471,6 +478,7 @@ class PdfView(QGraphicsView):
     def paint_overlays(self, painter: QPainter, pno: int, rect: QRectF) -> None:
         """Draw tool previews and the text-box selection frame over the page."""
         self._paint_patch(painter, pno)
+        self._paint_search(painter, pno)
         self._paint_hover_block(painter, pno)
         self._paint_selection(painter, pno)
         self._paint_new_box(painter, pno)
@@ -484,6 +492,53 @@ class PdfView(QGraphicsView):
         painter.setBrush(QColor(self.highlight_color))
         for preview in self._hl_rects:
             painter.drawRect(preview.intersected(rect))
+        painter.restore()
+
+    # -- find -----------------------------------------------------------------
+
+    def set_search_matches(self, matches: list, current: int = -1) -> None:
+        """Show Ctrl+F hits; ``current`` (an index into ``matches``) stands out."""
+        touched = set(self._search_hits)
+        self._search_hits = {}
+        for index, match in enumerate(matches):
+            rects = [QRectF(x0, y0, x1 - x0, y1 - y0) for x0, y0, x1, y1 in match.rects]
+            self._search_hits.setdefault(match.pno, []).append((index, rects))
+        self._search_current = current
+        for pno in touched | set(self._search_hits):
+            if 0 <= pno < len(self._items):
+                self._items[pno].update()
+
+    def show_search_match(self, match) -> None:
+        """Scroll a hit into view, centring it unless it is already on screen."""
+        if not (0 <= match.pno < len(self._items)) or not match.rects:
+            return
+        item = self._items[match.pno]
+        area = QRectF()
+        for x0, y0, x1, y1 in match.rects:
+            area = area.united(QRectF(x0, y0, x1 - x0, y1 - y0))
+        target = item.mapRectToScene(area)
+        visible = self.mapToScene(self.viewport().rect()).boundingRect()
+        if not visible.contains(target):
+            self.centerOn(target.center())
+        self._set_current_page(match.pno)
+        self._settle.start()
+
+    def _paint_search(self, painter: QPainter, pno: int) -> None:
+        hits = self._search_hits.get(pno)
+        if not hits:
+            return
+        painter.save()
+        # Multiply, like the highlighter: the text under a hit stays readable.
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Multiply)
+        painter.setPen(Qt.PenStyle.NoPen)
+        wash = QColor(self.colors["accent2"])
+        wash.setAlpha(SEARCH_ALPHA)
+        current = QColor(self.colors["accent"])
+        current.setAlpha(SEARCH_CURRENT_ALPHA)
+        for index, rects in hits:
+            painter.setBrush(current if index == self._search_current else wash)
+            for rect in rects:
+                painter.drawRect(rect)
         painter.restore()
 
     # -- tools --------------------------------------------------------------
