@@ -42,6 +42,7 @@ from .findbar import FindBar
 from .pdffont import register_base14
 from .search import DocumentSearch, Match
 from .tabs import DocumentTab, DocumentTabs, Workspace
+from .textedit import EditFont
 from .theme import (
     DEFAULT_HIGHLIGHT_COLOR,
     DEFAULT_TEXT_COLOR,
@@ -1142,8 +1143,8 @@ class MainWindow(QMainWindow):
             "Text box selected - drag to move, handles to resize, double-click to edit"
         )
 
-    def _on_page_text_changed(self, pno: int, block, text: str) -> None:
-        """Commit an edit to the page's own text."""
+    def _on_page_text_changed(self, pno: int, block, text) -> None:
+        """Commit an edit to the page's own text (plain, or styled runs)."""
         doc = self.doc
         if doc is None:
             return
@@ -1152,9 +1153,7 @@ class MainWindow(QMainWindow):
         if command.after is None:
             self.status_right.setText("Nothing changed")
             return
-        font = doc.edit_font(block, text)
-        how = "in the document's own font" if font.embedded else f"in {font.short}"
-        message = f"Rewrote a paragraph on page {pno + 1} {how}"
+        message = f"Rewrote a paragraph on page {pno + 1} {_font_story(doc.edit_fonts(block, text))}"
         if command.lines_added:
             # Nothing below the paragraph moves, so say so rather than let the reader
             # discover it.
@@ -1482,3 +1481,21 @@ class MainWindow(QMainWindow):
         for tab in self.tabs.tabs():
             tab.shutdown()
         super().closeEvent(event)
+
+
+#: Base-14 face families, by the first two letters of their short names.
+_BASE14_FAMILIES = {"he": "Helvetica", "ti": "Times", "co": "Courier"}
+
+
+def _font_story(fonts: dict) -> str:
+    """How the status bar says which faces an edit to page text was set in."""
+    sources = {font.source for font in fonts.values()}
+    if sources == {EditFont.DOCUMENT}:
+        return "in the document's own font"
+    stand_ins = sorted(
+        {_BASE14_FAMILIES.get(font.short[:2], font.short)
+         for font in fonts.values() if font.source == EditFont.BASE14}
+    )
+    if not stand_ins:
+        return "in the document's own typeface"
+    return f"partly in {' and '.join(stand_ins)}, as the document's font is not installed"

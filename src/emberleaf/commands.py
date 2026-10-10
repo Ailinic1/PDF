@@ -19,10 +19,12 @@ from typing import TYPE_CHECKING
 from PySide6.QtCore import QObject, Signal
 
 if TYPE_CHECKING:  # pragma: no cover
+    from collections.abc import Sequence
+
     import pymupdf
 
     from .document import PdfDocument, TextAnnot
-    from .textedit import TextBlock
+    from .textedit import PageState, Run, TextBlock
 
 log = logging.getLogger(__name__)
 
@@ -175,28 +177,29 @@ class AddHighlight:
 class ReplacePageText:
     """Rewrite a paragraph of the page's own text.
 
-    Undo restores the page's content stream verbatim rather than typesetting the old
-    words again, so undoing an edit leaves the page byte-for-byte as it was - which
-    re-typesetting could only approximate.
+    Undo restores the page's content stream and resources verbatim rather than
+    typesetting the old words again, so undoing an edit leaves the page byte-for-byte
+    as it was - which re-typesetting could only approximate. ``text`` is plain text or
+    styled runs, as :meth:`PdfDocument.replace_block_text` takes it.
     """
 
     doc: "PdfDocument"
     pno: int
     block: "TextBlock"
-    text: str
-    before: bytes | None = None
-    after: bytes | None = None
+    text: "str | Sequence[Run]"
+    before: "PageState | None" = None
+    after: "PageState | None" = None
     #: How many lines the paragraph gained, for the window to mention.
     lines_added: int = 0
     label: str = "Edit page text"
     #: Whether the edit has been performed once. The block description is only valid
     #: against the page as it was, so it is never re-typeset: a redo replays the
-    #: content stream the first attempt produced.
+    #: page state the first attempt produced.
     applied: bool = False
 
     def do(self) -> None:
         if self.after is not None:
-            self.doc.set_page_content(self.pno, self.after)
+            self.doc.set_page_state(self.pno, self.after)
             return
         if self.applied:
             return
@@ -208,7 +211,7 @@ class ReplacePageText:
 
     def undo(self) -> None:
         if self.before is not None:
-            self.doc.set_page_content(self.pno, self.before)
+            self.doc.set_page_state(self.pno, self.before)
 
 
 class UndoStack(QObject):

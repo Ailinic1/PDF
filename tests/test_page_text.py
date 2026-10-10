@@ -243,12 +243,11 @@ def main() -> int:
     spin(400)
     rewritten = fancy_doc.text_blocks(0)[0]
     assert "carefully edits" in rewritten.text, rewritten.text[:80]
-    # Justification is preserved: every line but the last still reaches the margin.
-    filled = [
-        line.rect.x1 >= block.rect.x1 - 2.0 for line in rewritten.lines[:-1]
-    ]
-    print("lines reaching the right margin after the edit:", filled)
-    assert all(filled), "a justified paragraph came back ragged"
+    # Justification is preserved: every line but the last still ends at one margin.
+    edges = [line.right for line in rewritten.lines[:-1]]
+    print("right edges of the justified lines after the edit:", [round(e, 1) for e in edges])
+    assert max(edges) - min(edges) < 1.0, "a justified paragraph came back ragged"
+    assert rewritten.alignment == "justify"
     if font.embedded:
         assert rewritten.fontname.split("+")[-1] == block.fontname.split("+")[-1], (
             "the replacement should be set in the document's own font"

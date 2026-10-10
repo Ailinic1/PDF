@@ -8,11 +8,13 @@ saved page share one set of outlines, so nothing moves.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 
-from PySide6.QtGui import QFont, QFontDatabase
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QFontMetricsF, QTextCharFormat
 
 from .document import FREETEXT_FONTS, pymupdf
+from .textedit import EditFont, TextStyle
 
 log = logging.getLogger(__name__)
 
@@ -23,7 +25,13 @@ log = logging.getLogger(__name__)
 LAYOUT_PX = 256.0
 
 #: Last-resort families, used only if MuPDF's font data cannot be registered with Qt.
-_FALLBACK_FAMILIES = {"helv": "Helvetica", "tiro": "Times", "cour": "Courier"}
+#: Every Base-14 face is here, bold and italic ones included, since page text that
+#: cannot keep its own font is set in whichever of them matches its style.
+_FALLBACK_FAMILIES = {
+    **{short: "Helvetica" for short in ("helv", "hebo", "heit", "hebi")},
+    **{short: "Times" for short in ("tiro", "tibo", "tiit", "tibi")},
+    **{short: "Courier" for short in ("cour", "cobo", "coit", "cobi")},
+}
 
 _families: dict[str, str] = {}
 
@@ -64,7 +72,7 @@ def register_base14() -> None:
     the page with. Whichever Qt resolves first is the one it keeps, so Emberleaf makes
     sure that is MuPDF's, before any text has been laid out.
     """
-    for short in _FALLBACK_FAMILIES:
+    for short in ("helv", "tiro", "cour"):
         qt_family(short)
 
 
@@ -104,3 +112,42 @@ def layout_font(fontname: str, family: str | None = None) -> QFont:
 def label_font(label: str) -> QFont:
     """Same, addressed by the UI's font label (``Helvetica``, ``Times``, ...)."""
     return layout_font(FREETEXT_FONTS.get(label, "helv"))
+
+
+def edit_font_family(font: EditFont) -> str:
+    """Qt family for the face page text is being re-typeset in."""
+    if font.buffer:
+        key = "program-" + hashlib.sha1(font.buffer).hexdigest()
+        return qt_family_from_buffer(key, font.buffer, font.short)
+    return qt_family(font.short)
+
+
+def page_text_format(
+    font: EditFont, style: TextStyle, index: int, base_size: float, property_id: int
+) -> QTextCharFormat:
+    """A character format that draws one style of page text as the page does.
+
+    Sizes are relative to ``base_size``, the size the editor is scaled for, so a
+    paragraph's small print and raised marks keep their proportions. Kerning is off
+    because MuPDF does not kern what it writes: the editor has to measure the way the
+    re-typeset page will.
+    """
+    pixels = LAYOUT_PX * style.fontsize / max(base_size, 0.5)
+    qfont = QFont(edit_font_family(font))
+    qfont.setPixelSize(max(int(round(pixels)), 1))
+    qfont.setBold(font.bold or (font.source == EditFont.BASE14 and style.bold))
+    qfont.setItalic(font.italic or (font.source == EditFont.BASE14 and style.italic))
+    qfont.setKerning(False)
+    qfont.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
+
+    fmt = QTextCharFormat()
+    fmt.setFont(qfont)
+    fmt.setForeground(QColor.fromRgbF(*style.color))
+    fmt.setProperty(property_id, index)
+    if style.rise:
+        # Qt raises text by a percentage of the font's height.
+        height = QFontMetricsF(qfont).height()
+        rise_px = style.rise * LAYOUT_PX / max(base_size, 0.5)
+        if height > 0:
+            fmt.setBaselineOffset(rise_px / height * 100.0)
+    return fmt

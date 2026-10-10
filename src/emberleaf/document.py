@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
+import re
 import threading
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -13,17 +16,22 @@ try:  # PyMuPDF >= 1.24 prefers the `pymupdf` name; `fitz` is the legacy alias.
 except ImportError:  # pragma: no cover - older PyMuPDF
     import fitz as pymupdf
 
+from . import sysfonts
 from .config import file_hash
 from .textedit import (
     EditFont,
     EditResult,
+    PageState,
+    Run,
     TextBlock,
     TextLine,
     blocks_from_dict,
+    changed_lines,
     choose_font,
-    first_change,
+    measurer,
     plan,
-    word_positions,
+    restyle,
+    segments,
 )
 
 log = logging.getLogger(__name__)
@@ -50,7 +58,10 @@ TEXT_INSET = 0.0
 #: in place, so its baked-in appearance does not show through the live text.
 HIDDEN_FLAG = 1 << 1
 
-#: Resource name Emberleaf gives a font it re-embeds to rewrite text with.
+#: Prefix of the resource names Emberleaf gives fonts it embeds to rewrite text
+#: with. The rest of the name is a digest of the font program, so one page can carry
+#: several - a paragraph with a bold phrase needs two - and the same font embedded
+#: again by a later edit is found under the name it already has.
 EMBED_ALIAS = "EmberleafEdit"
 
 #: Words closer than this (in points) to the drag point are treated as "hit".
@@ -181,6 +192,9 @@ class PdfDocument:
         self._blocks: dict[int, list[TextBlock]] = {}
         #: Per-page search text, owned by :mod:`emberleaf.search`.
         self.search_cache: dict[int, object] = {}
+        #: Whether an edit has embedded a whole font program, which is worth cutting
+        #: down to the glyphs used before the file is written.
+        self.embedded_fonts = False
         self.dirty = False
         try:
             if self.path is None:
@@ -493,7 +507,8 @@ class PdfDocument:
         """The editable paragraphs on a page, cached until the page changes."""
         cached = self._blocks.get(pno)
         if cached is None:
-            cached = blocks_from_dict(pno, self.page_text_dict(pno))
+            # Character by character, to know where each line's ink really ends.
+            cached = blocks_from_dict(pno, self.page_raw_text(pno, pymupdf.TEXTFLAGS_DICT))
             self._blocks[pno] = cached
         return cached
 
@@ -516,7 +531,9 @@ class PdfDocument:
         span - so names are compared with the punctuation and subset prefix stripped,
         preferring an exact match before a prefix one. That preference matters where a
         family ships several weights: ``Helvetica`` must not be handed out for a span
-        set in ``Helvetica-Bold``.
+        set in ``Helvetica-Bold``. Nor may a prefix match add a weight or a slant the
+        span's name does not have - ``Charis SIL Bold`` is not the program for a span
+        in plain ``CharisSIL``, however close the names.
         """
         wanted = _normalise_font_name(fontname)
         with self.lock:
@@ -533,6 +550,9 @@ class PdfDocument:
                     best = xref
                     break
                 if name.startswith(wanted) or wanted.startswith(name):
+                    longer, shorter = (name, wanted) if len(name) > len(wanted) else (wanted, name)
+                    if _STYLE_WORDS.search(longer[len(shorter):]):
+                        continue  # a different weight or slant of the family
                     distance = abs(len(name) - len(wanted))
                     if best_distance is None or distance < best_distance:
                         best, best_distance = xref, distance
@@ -545,34 +565,81 @@ class PdfDocument:
                 return None
             return bytes(buffer) if buffer else None
 
-    def edit_font(self, block: TextBlock, text: str) -> EditFont:
-        """The face a replacement for ``block`` would be written in."""
-        return choose_font(block, self.font_program(block.pno, block.fontname), text)
+    def edit_fonts(
+        self, block: TextBlock, runs: str | Sequence[Run] | None = None
+    ) -> dict[int, EditFont]:
+        """The face each of a paragraph's styles would be written in.
 
-    def replace_block_text(self, block: TextBlock, new_text: str) -> EditResult | None:
+        Each is chosen for the text it would have to set: the document's own program
+        if it has the glyphs, else the installed copy of the same face, else Base-14.
+        Styles the text no longer uses still get a face, for the editor to show them in.
+        """
+        styled = block.runs if runs is None else (
+            restyle(block, runs) if isinstance(runs, str) else tuple(runs)
+        )
+        texts: dict[int, str] = {index: "" for index in range(len(block.styles))}
+        for run in styled:
+            texts[run.style] = texts.get(run.style, "") + run.text
+        fonts: dict[int, EditFont] = {}
+        for index, style in enumerate(block.styles):
+            program = self.font_program(block.pno, style.fontname)
+            # The installed copy stands in for a font the PDF carries only a subset of.
+            # A font it does not embed at all is drawn by every viewer with a Base-14
+            # substitute, so that is what new words should be set in too.
+            path = sysfonts.find(style.fontname, style.bold, style.italic) if program else None
+            fonts[index] = choose_font(
+                style,
+                program,
+                texts.get(index, ""),
+                installed=sysfonts.load(path) if path else None,
+                installed_label=Path(path).stem if path else "",
+            )
+        return fonts
+
+    def edit_font(self, block: TextBlock, text: str | Sequence[Run] | None = None) -> EditFont:
+        """The face the bulk of a paragraph would be written in."""
+        return self.edit_fonts(block, text)[block.main]
+
+    def replace_block_text(
+        self, block: TextBlock, new_text: str | Sequence[Run]
+    ) -> EditResult | None:
         """Re-typeset one paragraph in place.
 
-        Returns the page's content stream before and after the edit, which is how the
-        undo stack puts it back: restoring the bytes is exact, where reversing the edit
-        by re-typesetting it again would only be close.
+        ``new_text`` is plain text, in which case each character keeps the style of
+        the character it replaced (see :func:`~emberleaf.textedit.restyle`), or styled
+        runs. Returns the page's content stream before and after the edit, which is how
+        the undo stack puts it back: restoring the bytes is exact, where reversing the
+        edit by re-typesetting it again would only be close.
 
         ``None`` means the text is unchanged and nothing was touched.
         """
-        font = self.edit_font(block, new_text)
-        placed = plan(block, new_text, font)
-        start = first_change(block, placed)
-        doomed = list(block.lines[start:])
-        fresh = placed[start:]
+        runs = restyle(block, new_text) if isinstance(new_text, str) else tuple(new_text)
+        fonts = self.edit_fonts(block, runs)
+        placed = plan(block, runs, fonts)
+        doomed_lines, fresh_lines = changed_lines(block, placed)
+        doomed = [block.lines[index] for index in doomed_lines]
+        fresh = [placed[index] for index in fresh_lines]
         if not doomed and not fresh:
             return None
+        measure = measurer(block, fonts)
 
         with self.lock:
+            before = self._page_state(block.pno)
             page = self.doc[block.pno]
-            page.clean_contents()  # one content stream, so a snapshot is one blob
-            before = self.doc.xref_stream(page.get_contents()[0])
 
+            kept = [
+                line for index, line in enumerate(block.lines) if index not in doomed_lines
+            ]
+            neighbours = kept + [
+                line
+                for other in self.text_blocks(block.pno)
+                if other.key != block.key
+                for line in other.lines
+            ]
             for line in doomed:
-                page.add_redact_annot(_redaction_rect(line, block.fontsize), fill=None)
+                page.add_redact_annot(
+                    _redaction_rect(line, block.fontsize, neighbours), fill=None
+                )
             if doomed:
                 # Take out the old glyphs and nothing else: no white box painted over
                 # the page, and images and vector art underneath left alone.
@@ -584,41 +651,58 @@ class PdfDocument:
                 # Redaction rewrites the page; the old object is stale from here on.
                 page = self.doc.reload_page(page)
 
-            alias = None
-            if font.embedded:
-                alias = EMBED_ALIAS
-                page.insert_font(fontname=alias, fontbuffer=font.buffer)
+            names: dict[int, str] = {}
             for line in fresh:
-                for x, word in word_positions(line, font, block.fontsize):
+                for x, text, index in segments(line, measure):
+                    style = block.styles[index]
+                    font = fonts[index]
+                    name = names.get(index)
+                    if name is None:
+                        name = font.short
+                        if font.embedded:
+                            name = f"{EMBED_ALIAS}{hashlib.sha1(font.buffer).hexdigest()[:10]}"
+                            page.insert_font(fontname=name, fontbuffer=font.buffer)
+                            self.embedded_fonts = True
+                        names[index] = name
                     page.insert_text(
-                        pymupdf.Point(x, line.baseline),
-                        word,
-                        fontsize=block.fontsize,
-                        fontname=alias or font.short,
-                        color=block.color,
+                        pymupdf.Point(x, line.baseline - style.rise),
+                        text,
+                        fontsize=style.fontsize,
+                        fontname=name,
+                        color=style.color,
                     )
-            page.clean_contents()
-            after = self.doc.xref_stream(page.get_contents()[0])
+            after = self._page_state(block.pno)
             self._touch(block.pno)
         return EditResult(
             before=before, after=after, lines_added=max(len(placed) - len(block.lines), 0)
         )
 
-    def page_content(self, pno: int) -> bytes:
-        """The page's content stream, as one blob."""
-        with self.lock:
-            page = self.doc[pno]
-            page.clean_contents()
-            return self.doc.xref_stream(page.get_contents()[0])
+    def _page_state(self, pno: int) -> PageState:
+        """Snapshot a page's content stream and resources. Caller holds the lock."""
+        page = self.doc[pno]
+        # One content stream, so a snapshot is one blob. Not sanitised: that would
+        # drop resources the undo history may still need.
+        page.clean_contents(sanitize=False)
+        kind, value = self.doc.xref_get_key(page.xref, "Resources")
+        return PageState(
+            content=self.doc.xref_stream(page.get_contents()[0]),
+            resources=value if kind != "null" else "null",
+        )
 
-    def set_page_content(self, pno: int, blob: bytes) -> None:
-        """Put a whole content stream back, undoing a text edit exactly."""
+    def page_state(self, pno: int) -> PageState:
+        """The page's content stream and resources, as one snapshot."""
+        with self.lock:
+            return self._page_state(pno)
+
+    def set_page_state(self, pno: int, state: PageState) -> None:
+        """Put a page back exactly as a snapshot had it, undoing a text edit."""
         with self.lock:
             page = self.doc[pno]
-            page.clean_contents()
+            page.clean_contents(sanitize=False)
+            self.doc.xref_set_key(page.xref, "Resources", state.resources)
             contents = page.get_contents()
             if contents:
-                self.doc.update_stream(contents[0], blob)
+                self.doc.update_stream(contents[0], state.content)
             self._touch(pno)
 
     # -- saving -------------------------------------------------------------
@@ -643,7 +727,7 @@ class PdfDocument:
         in_place = self.path is not None and target == self.path
         try:
             with self.lock:
-                if in_place and self.can_save_incrementally():
+                if in_place and not self.embedded_fonts and self.can_save_incrementally():
                     self.doc.save(
                         str(target), incremental=True, encryption=pymupdf.PDF_ENCRYPT_KEEP
                     )
@@ -651,6 +735,8 @@ class PdfDocument:
                     self.content_hash = file_hash(target)
                     return True
 
+                if self.embedded_fonts:
+                    self._subset_fonts()
                 if in_place:
                     # MuPDF will not rewrite the file it has open, and editing the
                     # page's own text rules out an incremental save. Write beside it
@@ -675,6 +761,7 @@ class PdfDocument:
 
         self.path = target
         self.dirty = False
+        self.embedded_fonts = False
         self._words.clear()
         self._text_annots.clear()
         self._blocks.clear()
@@ -683,22 +770,56 @@ class PdfDocument:
         return False
 
 
+    def _subset_fonts(self) -> None:
+        """Cut fonts down to the glyphs the pages use. Caller holds the lock.
+
+        A word rewritten in an installed face embeds the whole font program - a few
+        hundred kilobytes per face - and only a handful of its glyphs are used. Only
+        done on a full rewrite, after which the undo history (which might need glyphs
+        that are about to go) is discarded anyway.
+        """
+        try:
+            self.doc.subset_fonts()
+        except Exception as exc:  # pragma: no cover - MuPDF's subsetter is new
+            log.warning("could not subset fonts; saving them whole: %s", exc)
+
+
+#: Words in a font name that make it a different face of its family.
+_STYLE_WORDS = re.compile(r"bold|black|heavy|semi|demi|light|thin|italic|oblique|condensed")
+
+
 def _normalise_font_name(name: str) -> str:
     """Font name with its subset prefix, spaces and punctuation taken out."""
     return name.split("+")[-1].replace(" ", "").replace("-", "").replace("_", "").lower()
 
 
-def _redaction_rect(line: TextLine, fontsize: float) -> "pymupdf.Rect":
+def _redaction_rect(
+    line: TextLine, fontsize: float, neighbours: Sequence[TextLine] = ()
+) -> "pymupdf.Rect":
     """The rectangle to clear for one line of replaced text.
 
-    Line boxes come from font ascent and descent, so in tightly set documents they can
-    touch the line above and below. Pulling the top and bottom in slightly keeps the
-    removal to the line that is actually being rewritten, and still covers its ink,
-    which never reaches the edges of its own box.
+    MuPDF removes every character whose box so much as touches the rectangle, and
+    line boxes come from the font's ascent and descent - in a face with tall ones
+    they overlap the lines above and below. So the rectangle keeps to the band only
+    this line occupies: below the bottom of whatever line sits above it, above the
+    top of whatever sits below. That still crosses every one of its own characters.
     """
     pad = fontsize * 0.08
     rect = pymupdf.Rect(line.rect)
-    return pymupdf.Rect(rect.x0 - pad, rect.y0 + pad, rect.x1 + pad, rect.y1 - pad)
+    top, bottom = rect.y0 + pad, rect.y1 - pad
+    for other in neighbours:
+        if other.rect.x1 <= rect.x0 or other.rect.x0 >= rect.x1:
+            continue  # beside it, not above or below
+        if other.baseline < line.baseline - 0.01:
+            top = max(top, other.rect.y1 + 0.01)
+        elif other.baseline > line.baseline + 0.01:
+            bottom = min(bottom, other.rect.y0 - 0.01)
+    if bottom - top < 0.5:
+        # Lines packed tighter than their boxes: a sliver across the middle of the
+        # glyphs still meets every one of them.
+        middle = line.baseline - 0.3 * fontsize
+        top, bottom = middle - 0.25, middle + 0.25
+    return pymupdf.Rect(rect.x0 - pad, top, rect.x1 + pad, bottom)
 
 
 def _nearest_word(words: list[tuple], point: "pymupdf.Point") -> int | None:

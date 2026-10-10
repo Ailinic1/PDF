@@ -22,9 +22,9 @@ from .document import (
     TextAnnot,
     pymupdf,
 )
-from .inline_edit import InlineTextItem
-from .pdffont import qt_family, qt_family_from_buffer
-from .textedit import TextBlock
+from .inline_edit import STYLE_PROPERTY, InlineTextItem, PageParagraph
+from .pdffont import page_text_format, qt_family
+from .textedit import CENTER, RIGHT, TextBlock, Typesetter
 from .render import PageRenderer
 from .theme import DARK, DEFAULT_HIGHLIGHT_COLOR, DEFAULT_TEXT_COLOR
 
@@ -52,6 +52,12 @@ DEFAULT_BOX_WIDTH_PT = 260.0
 MIN_VIEWPORT_PX = 120
 #: Points of margin around the patch that hides page text while it is being edited.
 PATCH_PAD_PT = 1.0
+#: How the editor aligns centred and flush-right page text. Justified text is set
+#: flush left, its gaps stretched by the typesetter rather than by Qt.
+_QT_ALIGNMENT = {
+    CENTER: Qt.AlignmentFlag.AlignHCenter,
+    RIGHT: Qt.AlignmentFlag.AlignRight,
+}
 #: Samples taken across a block to work out the paper colour behind its text.
 PATCH_SAMPLES = 2500
 #: Opacity of the wash over every Ctrl+F hit, and over the one the find bar is on.
@@ -203,8 +209,8 @@ class PdfView(QGraphicsView):
     annotTextChanged = Signal(int, int, str)
     #: An in-place editor opened (``True``) or closed (``False``).
     editingChanged = Signal(bool)
-    #: ``(page, block, new text)`` after editing the page's own text.
-    pageTextChanged = Signal(int, object, str)
+    #: ``(page, block, new runs)`` after editing the page's own text.
+    pageTextChanged = Signal(int, object, object)
     annotDeleteRequested = Signal(int, int)
 
     def __init__(self, parent=None):
@@ -676,6 +682,12 @@ class PdfView(QGraphicsView):
             baseline=baseline,
             justify=justify,
         )
+        self._attach_editor(pno, editor, caret_at)
+
+    def _attach_editor(
+        self, pno: int, editor: InlineTextItem, caret_at: QPointF | None = None
+    ) -> None:
+        """Make a configured editor the live one, with the caret where it belongs."""
         if self._page_block is not None:
             editor.committed.connect(self._finish_page_text)
         else:
@@ -767,10 +779,11 @@ class PdfView(QGraphicsView):
     def begin_page_text(self, item: PageItem, page_point: QPointF) -> bool:
         """Edit the paragraph under the pointer, in place.
 
-        The page is rasterised with that paragraph still on it, so the original has to
-        be covered while the live text stands in for it. The cover is painted in the
-        paper's own colour, sampled from the page as rendered, and nothing is written
-        to the document until the edit is kept.
+        Nothing on the page changes when it opens: the editor lays the paragraph out
+        line for line as the page has it, and draws only the lines an edit has
+        changed - the rest stay the page's own rendering. A line being replaced is
+        covered in the paper's colour, sampled from the page as rendered, and nothing
+        is written to the document until the edit is kept.
         """
         block = self.block_at(item, page_point)
         if block is None or self._doc is None:
@@ -781,31 +794,42 @@ class PdfView(QGraphicsView):
             block.rect.x0, block.rect.y0, block.rect.width, block.rect.height
         )
         self._page_block = block
-        self._patch = (
-            item.pno,
-            rect.adjusted(-PATCH_PAD_PT, -PATCH_PAD_PT, PATCH_PAD_PT, PATCH_PAD_PT),
-            self._sample_paper(item, rect),
-        )
-        font = self._doc.edit_font(block, block.text)
-        family = (
-            qt_family_from_buffer(font.label, font.buffer, font.short)
-            if font.embedded
-            else qt_family(font.short)
-        )
+        # The cover goes over only the lines the edit replaces, and starts out over
+        # none: opened, the paragraph is the page itself, untouched.
+        self._patch = (item.pno, QRectF(), self._sample_paper(item, rect))
+        # Every style the paragraph is set in gets a face the page will be
+        # re-typeset in too, and the editor shares the re-typesetter's measure, so
+        # nothing moves or changes style on being clicked.
+        fonts = self._doc.edit_fonts(block)
+        typesetter = Typesetter(block, fonts)
+        box = typesetter.frame
+        formats = [
+            page_text_format(fonts[index], style, index, block.fontsize, STYLE_PROPERTY)
+            for index, style in enumerate(block.styles)
+        ]
+        if box.alignment in (CENTER, RIGHT):
+            paragraphs = [PageParagraph(box.left, box.left)]
+        else:
+            paragraphs = [
+                PageParagraph(*block.starts(group)) for group in range(len(block.breaks))
+            ]
         item.update()
-        self._open_editor(
-            item.pno,
-            rect,
-            block.text,
-            font.short,
+        editor = InlineTextItem(self._items[item.pno])
+        editor.configure_page_text(
+            QRectF(box.left, block.rect.y0, box.right - box.left, block.rect.height),
+            block.runs,
+            formats,
+            block.main,
+            paragraphs,
             block.fontsize,
             QColor.fromRgbF(*block.color),
-            caret_at=page_point,
-            family=family,
             line_height=block.pitch,
             baseline=block.lines[0].baseline,
-            justify=block.justified,
+            alignment=_QT_ALIGNMENT.get(box.alignment, Qt.AlignmentFlag.AlignLeft),
+            typesetter=typesetter,
         )
+        editor.replacedChanged.connect(item.update)
+        self._attach_editor(item.pno, editor, caret_at=page_point)
         return True
 
     def _sample_paper(self, item: PageItem, rect: QRectF) -> QColor:
@@ -844,7 +868,13 @@ class PdfView(QGraphicsView):
     def _paint_patch(self, painter: QPainter, pno: int) -> None:
         if self._patch is None or self._patch[0] != pno:
             return
-        painter.fillRect(self._patch[1], self._patch[2])
+        block, editor = self._page_block, self._editor
+        if block is None or editor is None:
+            painter.fillRect(self._patch[1], self._patch[2])
+            return
+        for index in editor.replaced_lines():
+            if 0 <= index < len(block.lines):
+                painter.fillRect(_cover(block, index), self._patch[2])
 
     def _paint_hover_block(self, painter: QPainter, pno: int) -> None:
         """Outline the paragraph the page-text tool would open."""
@@ -884,11 +914,13 @@ class PdfView(QGraphicsView):
 
     def _finish_page_text(self, text: str) -> None:
         block = self._page_block
-        if block is None:
+        editor = self._editor
+        if block is None or editor is None:
             return
+        runs = editor.runs()
         self._close_editor()
         if text.strip() and text.strip() != block.text.strip():
-            self.pageTextChanged.emit(block.pno, block, text.strip())
+            self.pageTextChanged.emit(block.pno, block, runs)
 
     # -- selection overlay --------------------------------------------------
 
@@ -1332,6 +1364,27 @@ class PdfView(QGraphicsView):
             event.accept()
             return
         super().keyPressEvent(event)
+
+
+def _cover(block: TextBlock, index: int) -> QRectF:
+    """Where a line of page text is hidden while an edit replaces it.
+
+    Its box, padded - but where boxes overlap, as tall fonts make them, only as far
+    as halfway into the overlap, so the cover does not bite into the lines around it.
+    """
+    line = block.lines[index]
+    top, bottom = line.rect.y0 - PATCH_PAD_PT, line.rect.y1 + PATCH_PAD_PT
+    if index > 0:
+        above = block.lines[index - 1].rect.y1
+        if above > top:
+            top = max(top, (above + line.rect.y0) / 2)
+    if index + 1 < len(block.lines):
+        below = block.lines[index + 1].rect.y0
+        if below < bottom:
+            bottom = min(bottom, (below + line.rect.y1) / 2)
+    return QRectF(
+        line.rect.x0 - PATCH_PAD_PT, top, line.rect.width + 2 * PATCH_PAD_PT, bottom - top
+    )
 
 
 def _to_point(point: QPointF) -> "pymupdf.Point":

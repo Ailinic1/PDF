@@ -283,38 +283,83 @@ to stop owning "the" document.
 A PDF has no paragraphs. It has instructions to draw glyphs at coordinates, so changing a
 word means taking a paragraph apart, setting it again and putting it back where it was.
 This is the part of PDF-XChange that is genuinely hard, and the decisions here are about
-how much fidelity is worth insisting on.
+how much fidelity is worth insisting on. The answer, after a first version that set a
+whole paragraph in one style and let Qt re-wrap it, is: all of it. Text that changed
+style or jumped sideways the moment it was clicked was the most visible flaw the editor
+had.
 
-- **The unit of editing is a text block - a paragraph.** A word is too small (a longer
-  word has to push the rest of the line along), a page is too large. `get_text("dict")`
-  already groups lines into blocks, and that grouping is what the tool offers.
-- **Lines above the first change are never touched.** The new text is wrapped onto the
-  paragraph's own line grid and compared line by line with the old; only from the first
-  difference onwards is anything removed or redrawn. Edit the last sentence of a
-  paragraph and the lines above it keep their original glyphs exactly.
-- **The document's own font is used whenever it can be.** The embedded program is pulled
-  out with `extract_font`, checked for every glyph the new text needs - subset fonts
-  frequently lack them, and a missing glyph renders as a blank box - and only then used.
-  Otherwise the nearest Base-14 face stands in, chosen from the span's serif, monospace,
-  bold and italic flags. Page and font table often spell the same face differently
-  (`DejaVu Serif Book` against `DejaVuSerif`), so names are matched with punctuation and
-  subset prefix stripped, preferring an exact match so `Helvetica` is not handed out for
-  a span set in `Helvetica-Bold`.
-- **Justified paragraphs stay justified.** Whether a paragraph is justified is decided by
-  how *even* its right edge is rather than how full its lines are - ragged lines end a
-  whole word apart, justified ones end within a point or two - and replacement lines are
-  then set word by word with the gaps stretched to match.
+- **The unit of editing is a paragraph, and a paragraph is a sequence of runs.** Each run
+  keeps its own font, size, colour and baseline shift, so a bold phrase, an italic title,
+  a word in red and a footnote mark all come through an edit as they were. An edit is
+  mapped back onto the runs character by character: what survived keeps its style, what
+  was typed takes the style of the text it was typed after, what replaced something takes
+  the style of what it replaced. In the editor itself each character carries its style
+  index as a format property, which Qt hands on to typed text, so the two agree. Paste is
+  plain text, in the style of where it lands.
+- **Extraction is taken apart and put back together.** MuPDF groups lines into blocks in
+  the order the page draws them, so a paragraph whose middle has been rewritten (the new
+  lines are drawn last) comes back in pieces; pieces that continue each other's line grid
+  in the same column at the same size are joined again. Lines are read character by
+  character (`rawdict`), because some writers count a trailing space as part of a line
+  and others do not, and comparing line ends needs to know where the ink stops.
+- **How a paragraph is set is read off the page.** Ragged, centred, flush right or
+  justified; which lines open a paragraph and so carry its indent; where the hard line
+  breaks are - a line that stops with room to spare for the next word was broken on
+  purpose, as in an address, a title or the end of a paragraph that shares a block with
+  the next; and how wide its column is, from the paragraphs that share its left edge and
+  anything set beside it. A centred title stays centred when it gets longer, a date stays
+  flush right, an address keeps its lines.
+- **Line breaks are kept, not recomputed.** Re-wrapping a paragraph with Emberleaf's
+  measurements does not reproduce its writer's breaks: TeX and MuPDF squeeze spaces to fit
+  a word onto a justified line, Word and LibreOffice kern, and every one of those
+  differences moves a word. So the layout keeps every original line that comes through an
+  edit word for word in the same place in the text, wraps afresh only from the first
+  changed line, and falls back in with the original breaks as soon as the wrap meets them
+  again. A justified paragraph's spaces may be squeezed when re-wrapping, but never
+  further than its own lines already squeeze them.
+- **Only lines that change are touched.** Before the edit and after the point where the
+  wrap rejoins the original, lines keep their original glyphs exactly; correcting a word
+  in the middle of a long paragraph rewrites a line or two.
+- **The editor shows the layout that will be written, and nothing else.** Qt does not
+  wrap the text: the typesetter decides every line break - a line separator in the
+  editor - and, in justified text, every gap, set as word spacing on the spaces. Breaks
+  are changed by swapping a space for a separator, so no position in the text moves and
+  the caret stays put; the swaps join the keystroke that caused them in the undo history.
+  Lines that still match the page are not drawn by the editor at all: the page's own
+  rendering shows through, in the document's own font with its own kerning, and only the
+  lines being replaced are covered in the paper's colour and drawn. Opening a paragraph
+  therefore changes nothing on screen but the caret, and what is on screen while typing is
+  what is saved - both checked pixel by pixel.
+- **Fonts: the document's own, then the installed copy, then Base-14.** The embedded
+  program is used when it has every glyph needed. PDF writers subset fonts, and
+  LibreOffice, Word and MuPDF itself strip the Unicode table from the subset, so for most
+  documents it cannot write a single new word; the same face is then usually installed
+  (the document was made on a machine like this one), and fontconfig finds it by its
+  PostScript name, by family and style, or as a metric-compatible twin (Liberation for
+  Arial and Times New Roman, Carlito for Calibri, Caladea for Cambria) - never a mere
+  lookalike, whose different widths would re-wrap the paragraph. Only then does a Base-14
+  face stand in. A font the PDF does not embed at all is drawn by every viewer with a
+  Base-14 substitute, so that is what new words in it are set in too. Font names are
+  matched with punctuation and subset prefix stripped, and a near match may not add a
+  weight or slant the span does not have - `Charis SIL Bold` is not the program for a span
+  in plain `CharisSIL`.
+- **A whole installed font is cut back down on save.** Writing with an installed face
+  embeds all of it, a few hundred kilobytes; on the next save MuPDF's subsetter reduces
+  it to the glyphs used. That only happens on a full rewrite, which discards the undo
+  history anyway, so no later redo can need a glyph that is gone.
 - **Old glyphs are removed, not painted over.** The redaction carries no fill, so nothing
   is covered with a white box, and images and vector art under the text are explicitly
-  preserved. The rectangle cleared for each line is pulled in slightly top and bottom,
-  because line boxes come from font ascent and descent and can touch their neighbours in
-  tightly set documents.
-- **Undo restores the page's content stream verbatim.** Reversing a text edit by
-  typesetting the old words again would only be approximately right; keeping the bytes
-  from before the edit is exactly right. The page is normalised to a single content
-  stream first (which `clean_contents` does without changing how it renders), so the
-  snapshot is one blob, and redo replays the stream the first attempt produced rather
-  than re-typesetting against a description of a page that no longer exists.
+  preserved. MuPDF removes every character whose box so much as touches the redaction
+  rectangle, and in faces with tall ascenders line boxes overlap, so each line is
+  cleared only in the band no other line occupies.
+- **Undo restores the page's content stream and resources verbatim.** Reversing a text
+  edit by typesetting the old words again would only be approximately right; keeping the
+  bytes from before the edit is exactly right. The snapshot includes the page's
+  `/Resources`, because content and resources only make sense together: rewriting text
+  can embed a font, and both redaction and content cleaning drop fonts a page no longer
+  uses, so an older stream put back on its own could name fonts that are not there. Redo
+  replays the page state the first attempt produced rather than re-typesetting against a
+  description of a page that no longer exists.
 - **Editing text means the file is rewritten on save, not appended to.** Redaction rules
   out an incremental save. The rewrite goes to a temporary file beside the original which
   is then moved into place, so an interrupted save leaves the original intact - and
@@ -323,15 +368,11 @@ how much fidelity is worth insisting on.
 - **A paragraph that grows says so.** Extra lines continue below on the same pitch, and
   nothing underneath moves out of the way - a PDF has no document flow to reflow - so the
   status bar reports the growth rather than letting the reader discover the overlap.
-- **The same in-place editor is used as for notes**, given the paragraph's own font
-  program, line pitch, first baseline and justification. While it is open the page's own
-  text is covered by a patch in the paper's colour, taken as the commonest pixel across
-  the block, which is right for tinted paper as well as white. Nothing is written to the
-  document until the edit is kept, so Escape really does cost nothing.
 - **What is left out, deliberately:** rotated and vertical text is not offered for
-  editing; a paragraph set in several faces is re-typeset in its dominant one; and text
-  inside form fields is not touched. Each would be a plausible next step, and each is
-  better missing than half-right.
+  editing; there is no way to change a run's style from the editor (it is for correcting
+  text, not restyling it); and text inside form fields is not touched. Lines above the
+  first change are never pulled up to fill space an edit freed, which a word processor
+  would do, because keeping them glyph for glyph is worth more here.
 
 ## Packaging the Qt dependency it cannot assume
 

@@ -45,11 +45,15 @@ annotations** that any other viewer can read.
   PDF will use, because the editor draws with MuPDF's own font programs on MuPDF's own
   baseline grid. A note looks identical whether or not you are typing in it — checked by
   a test that compares the two renderings pixel by pixel.
-- **Edit the PDF's own text.** Not just annotations on top of it: pick the Edit text
-  tool, click a paragraph, and type. Emberleaf re-typesets it in the document's own
-  embedded font, on its original baselines, keeping it justified if it was justified, and
-  leaves every line above your first change untouched glyph for glyph. Undo restores the
-  page exactly, byte for byte.
+- **Edit the PDF's own text, in place.** Not just annotations on top of it: pick the Edit
+  text tool, click a paragraph, and type. Nothing moves when you click — not a pixel —
+  and as you type, only the lines you have changed re-flow, exactly as they will be
+  saved. Bold, italic, coloured and raised words keep their own face, size and colour,
+  and what you type takes the style of the text around it. Indents, centred titles,
+  flush-right dates, the lines of an address and justified paragraphs all stay as they
+  were set, and every line your edit does not reach is left untouched glyph for glyph.
+  New words are set in the document's own font, or in the installed copy of it when the
+  PDF only carries a subset. Undo restores the page exactly, byte for byte.
 - **A real highlighter.** Drag across text and the highlight snaps to the words
   underneath, merged into one rectangle per line, so a multi-line sweep looks like a
   marker pen rather than a loose translucent box. Pages with no extractable text fall
@@ -100,13 +104,17 @@ in `src/`; if you run it from elsewhere, set `PYTHONPATH=/path/to/emberleaf/src`
 
 ```bash
 ./scripts/build_deb.sh      # builds dist/emberleaf_<version>_amd64.deb
-sudo apt install ./dist/emberleaf_1.1.0_amd64.deb
+sudo apt install ./dist/emberleaf_1.2.0_amd64.deb
 ```
 
 Or double-click the `.deb` in the file manager to install it with the package
 installer. The package installs to `/opt/emberleaf` with an `emberleaf` command in
 `/usr/bin`, adds Emberleaf to the menu with its icon, and offers it for PDFs under
 *Open With*. Remove it with `sudo apt remove emberleaf`.
+
+`apt` also brings in the fonts the package recommends - Liberation, Carlito and
+Caladea, drawn to the same widths as Arial, Times New Roman, Calibri and Cambria - so
+words typed into a document made in Word or LibreOffice are set in a face that matches.
 
 It ships the one-directory build rather than the single file below: nothing is
 unpacked on each launch, so it starts faster. If you installed an earlier version
@@ -197,7 +205,10 @@ note and insists the canvas does not change, the chapters panel against both a r
 outline and a document with none, tabs (three documents open at once, with independent
 histories, per-tab page memory and session restore), editing the page's own text
 (through the tool, including a justified paragraph in an embedded font, with the
-neighbouring paragraph checked pixel-for-pixel and undo checked byte-for-byte), find
+neighbouring paragraph checked pixel-for-pixel and undo checked byte-for-byte), keeping
+its formatting (bold, italic, colour and a superscript through an edit, a centred title,
+a flush-right date and an address, opening every paragraph without a pixel changing, and
+a subset font topped up from the installed copy and cut back down on save), find
 (counts checked against MuPDF's own search, a phrase wrapping across lines, match case,
 stepping and wrapping, following tabs), single-instance hand-off (real launches as
 separate processes, several at once, and recovery after the running copy is killed), and —
@@ -222,13 +233,14 @@ src/emberleaf/      application package
   render.py         threaded rasteriser + bitmap cache
   document.py       PyMuPDF wrapper: rendering, text geometry, annotations, saving
   textedit.py       taking a paragraph apart and setting it again
+  sysfonts.py       finding the installed copy of a font a PDF only has a subset of
   commands.py       undo/redo
   db.py             SQLite state store
   outline.py        chapter extraction and heading detection
   chapters.py       the chapters dock
   theme.py          palettes and QSS substitution
   inline_edit.py    the in-place, chrome-free text editor
-  pdffont.py        MuPDF's Base-14 font programs, handed to Qt
+  pdffont.py        the fonts the page is drawn in, handed to Qt
   widgets.py        colour swatch button
 resources/          icon.svg, generated icons, QSS theme, screenshots
 packaging/          .desktop entry, PyInstaller spec, .ico
