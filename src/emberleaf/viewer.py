@@ -555,7 +555,7 @@ class PdfView(QGraphicsView):
 
     def set_tool(self, tool: Tool) -> None:
         # Picking up any tool puts down whatever was being typed.
-        self.cancel_text()
+        self.put_down_text()
         if tool is not Tool.HIGHLIGHT:
             self._end_highlight(commit=False)
         if tool is not Tool.SELECT:
@@ -690,9 +690,12 @@ class PdfView(QGraphicsView):
         """Make a configured editor the live one, with the caret where it belongs."""
         if self._page_block is not None:
             editor.committed.connect(self._finish_page_text)
+            editor.cancelled.connect(self.cancel_text)
         else:
             editor.committed.connect(self._finish_text)
-        editor.cancelled.connect(self.cancel_text)
+            # Escape leaves a text box as it is. Only deleting it once selected, or
+            # undoing it, takes it away.
+            editor.cancelled.connect(editor.commit)
         self._editor = editor
         self.setFocus(Qt.FocusReason.OtherFocusReason)
         editor.activate()
@@ -711,6 +714,22 @@ class PdfView(QGraphicsView):
 
     def cancel_text(self) -> None:
         self._close_editor()
+
+    def put_down_text(self) -> None:
+        """Close the editor the way Escape does: a text box keeps what it holds, an
+        edit to the page's own text is dropped."""
+        editor = self._editor
+        if editor is None:
+            return
+        if self._page_block is None:
+            editor.commit()
+        else:
+            self.cancel_text()
+
+    @property
+    def editing_page_text(self) -> bool:
+        """Whether the open editor is rewriting the page's text rather than a box."""
+        return self._editor is not None and self._page_block is not None
 
     def _close_editor(self) -> None:
         """Tear the editor down and put the annotation it was standing in for back."""

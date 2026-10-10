@@ -1096,8 +1096,10 @@ class MainWindow(QMainWindow):
             )
         )
         # Drop back to the select tool with the new box selected, so it can be
-        # positioned straight away.
-        self.clear_tool()
+        # positioned straight away - unless the box was put down by picking up
+        # another tool, which stays picked up.
+        if self.tool_group.checkedAction() is self.act_text:
+            self.clear_tool()
         if ref.xref is not None:
             self.view.select_xref(pno, ref.xref)
         self.status_right.setText(f"Text added on page {pno + 1}")
@@ -1165,9 +1167,11 @@ class MainWindow(QMainWindow):
     def _on_editing_changed(self, editing: bool) -> None:
         """The editor has no chrome of its own, so the hint lives in the status bar."""
         if editing:
-            self.status_right.setText(
-                "Editing in place - click away or Ctrl+Enter to keep, Esc to discard"
-            )
+            if self.view is not None and self.view.editing_page_text:
+                hint = "click away or Ctrl+Enter to keep, Esc to discard"
+            else:
+                hint = "click away, Esc or Ctrl+Enter to keep"
+            self.status_right.setText(f"Editing in place - {hint}")
         elif self.status_right.text().startswith("Editing in place"):
             self.status_right.setText("")
 

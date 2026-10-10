@@ -181,7 +181,7 @@ To remove everything:
 | `Enter` / `F2` | Edit the selected text box |
 | `Del` | Delete the selected text box |
 | Arrow keys | Nudge the selected box (`Shift` for 10× steps) |
-| `Esc` | Cancel the text box, or disarm the active tool |
+| `Esc` | Put down the text box, keeping it; or let go of the selection, or disarm the active tool |
 | `Ctrl+Enter` | Keep the text you are typing (clicking away does the same) |
 | `Ctrl` + mouse wheel | Zoom at the pointer |
 | `Ctrl++` / `Ctrl+-` | Zoom in / out |

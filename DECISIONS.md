@@ -261,9 +261,15 @@ and neither does Emberleaf any more.
 - **The caret is drawn by hand with a cosmetic pen.** Qt's own caret is one *document*
   unit wide, which after the 256 px scale-down is a fraction of a screen pixel - invisible.
   A cosmetic pen keeps it 1.6 px at every zoom.
-- **Clicking away keeps what you typed**, as PDF-XChange does; Escape discards it and
-  Ctrl+Enter is still there. Committing on focus loss was rejected because reaching for the
-  font size in the toolbar would have counted as leaving.
+- **Clicking away keeps what you typed**, as PDF-XChange does, and so do Escape and
+  Ctrl+Enter. Committing on focus loss was rejected because reaching for the font size in
+  the toolbar would have counted as leaving.
+- **Nothing but Delete or undo removes a text box.** Escape used to discard the box being
+  typed, which lost work to a key pressed only to get out of the editor. Now Escape puts a
+  box down as it is, a box being re-edited keeps the edit, and picking up another tool
+  halfway through typing keeps the box too (the new tool stays picked up). A box is taken
+  away only by selecting it and pressing Delete, or by Ctrl+Z. An edit to the page's own
+  text is different: nothing is written until it is kept, and Escape still drops it.
 - **The proof is a pixel comparison, not an eyeball.** `tests/test_inline_editing.py` grabs
   the canvas with a note rendered into the page, opens the editor over it, grabs again, and
   requires the ink to sit in the same place to within half a point with the coverage within

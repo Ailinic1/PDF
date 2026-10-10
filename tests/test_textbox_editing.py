@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT / "src"))
 import pymupdf  # noqa: E402
 from PySide6.QtCore import QEventLoop, QPoint, QPointF, Qt, QTimer  # noqa: E402
 from PySide6.QtGui import QMouseEvent  # noqa: E402
+from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from emberleaf.db import StateStore  # noqa: E402
@@ -182,7 +183,65 @@ def main() -> int:
     assert len(win.doc.text_annots(0)) == 1, "undo did not restore the deleted box"
     print("delete + undo verified")
 
-    # --- 8. it survives a save/reload round trip ----------------------------
+    # --- 8. Escape leaves a box as it is ------------------------------------
+    # Only deleting a selected box, or undoing it, takes it away - not Escape, and
+    # not picking up another tool halfway through typing.
+    win.act_text.setChecked(True)
+    spin(60)
+    drag(win.view, page_to_view(win, 0, 70, 120), page_to_view(win, 0, 250, 150))
+    spin(150)
+    assert win.view.text_editor_active
+    QTest.keyClicks(win.view, "Kept by Escape")
+    QTest.keyClick(win.view, Qt.Key.Key_Escape)
+    spin(200)
+    assert not win.view.text_editor_active, "Escape should close the editor"
+    kept = [b for b in win.doc.text_annots(0) if b.text == "Kept by Escape"]
+    assert len(kept) == 1, [b.text for b in win.doc.text_annots(0)]
+    assert win.view.tool is Tool.SELECT, "should return to the select tool after placing"
+    assert win.view.selected_annot is not None, "the kept box should be selected"
+    QTest.keyClick(win.view, Qt.Key.Key_Escape)
+    spin(100)
+    assert win.view.selected_annot is None, "a second Escape lets go of the box"
+    assert len(win.doc.text_annots(0)) == 2, "and the box stays"
+    print("Escape while adding a box keeps it")
+
+    box = kept[0].rect
+    centre = page_to_view(win, 0, (box.x0 + box.x1) / 2, (box.y0 + box.y1) / 2)
+    send(win.view, QMouseEvent.Type.MouseButtonPress, centre, Qt.MouseButton.LeftButton)
+    send(win.view, QMouseEvent.Type.MouseButtonRelease, centre, Qt.MouseButton.NoButton)
+    send(win.view, QMouseEvent.Type.MouseButtonDblClick, centre, Qt.MouseButton.LeftButton)
+    spin(150)
+    assert win.view.text_editor_active, "double-click did not open the editor"
+    win.view.editor.set_text("Kept by Escape, edited")
+    QTest.keyClick(win.view, Qt.Key.Key_Escape)
+    spin(200)
+    assert not win.view.text_editor_active
+    texts = sorted(b.text for b in win.doc.text_annots(0))
+    assert "Kept by Escape, edited" in texts and len(texts) == 2, texts
+    print("Escape while editing a box keeps the edit")
+
+    win.act_text.setChecked(True)
+    spin(60)
+    drag(win.view, page_to_view(win, 0, 300, 120), page_to_view(win, 0, 480, 150))
+    spin(150)
+    QTest.keyClicks(win.view, "Kept by switching")
+    win.act_highlight.setChecked(True)
+    spin(200)
+    assert not win.view.text_editor_active
+    assert win.view.tool is Tool.HIGHLIGHT, "the tool picked up should stay picked up"
+    texts = sorted(b.text for b in win.doc.text_annots(0))
+    assert "Kept by switching" in texts and len(texts) == 3, texts
+    print("picking up another tool while typing keeps the box")
+
+    for _ in range(3):
+        win.undo_stack.undo()
+    spin(150)
+    assert only_box(win).text == "Edited after the fact.", "undo should take the boxes away"
+    win.act_select.setChecked(True)
+    spin(60)
+    print("undo removes them again")
+
+    # --- 9. it survives a save/reload round trip ----------------------------
     assert win._write(doc_path)
     spin(150)
     win.doc.dirty = False
