@@ -67,7 +67,40 @@ non-interactively.
   spaces between words get covered, and the top and bottom hug the text lines rather than
   the arbitrary y positions where the mouse happened to be.
 - **Vertical distance is weighted 4x** when finding the nearest word, so a drag slightly
-  above a line snaps to the line being pointed at rather than the one above it.
+  above a line snaps to the line being pointed at rather than the one above it, and a
+  word on the pointed-at line beats one on any other line however far short of the
+  pointer it stops: dragging past the end of a paragraph's short last line means that
+  line, not the next one down.
+- **Reading order comes from the page's layout, not from sorting.** MuPDF's sorted words
+  run top to bottom and left to right, which on a two-column article reads straight
+  across the gutter, so a paragraph in the left column dragged in half the right one.
+  `reading.py` cuts the page into horizontal bands - title and abstract across the page,
+  then columns, then a full-width caption, then columns again - and reads each column of
+  a band to its end before starting the next. Only lines of running text (four words or
+  more) decide where bands and gutters are; author lists, figure labels and equations
+  leave gaps that line up by chance, and are filed into the column they sit in
+  afterwards.
+- **A gutter has to earn its place.** Tables leave gutters too, and reading a table by
+  column makes a row impossible to highlight. A gutter only splits a band when one side
+  is set as running text (most lines filling it) and wide enough to be a column, and when
+  the items either side do not start level row after row the way table cells do. Centred
+  lines - titles, author rows, displayed equations - are left out of the running-text
+  test rather than counting against it.
+- **Strips beside a column are read on their own only when they look like a sidebar**:
+  several lines, beside the column's, with their items not starting level with its
+  paragraphs. A definition list or a table's first column fails that and stays
+  interleaved with what it describes.
+- **Snapping stays inside the column the pointer is in.** The column boxes found while
+  ordering are kept with the words; a point inside one only snaps to its words, so
+  overshooting the end of a paragraph cannot land in the column beside it. Sideways text,
+  such as arXiv's identifier down the margin, is ordered last and is only taken when the
+  drag is actually on it.
+- **Checked against real articles.** Paragraph-by-paragraph drags over fourteen papers
+  from arXiv, PLOS, Frontiers and Science highlight 332 of 349 paragraphs exactly, where
+  the sorted order managed 6; what is left is inline maths broken into
+  fragments and tables. Single-column documents keep exactly the order they had. The
+  papers themselves are not in the repository; `tests/test_columns.py` builds an article
+  with the same features instead.
 - **Pages with no text fall back to the swept rectangle.** Scanned documents have nothing
   to snap to, and a translucent box is more useful than refusing to highlight.
 - **A drag is confined to the page it started on.** Cross-page selection would need a

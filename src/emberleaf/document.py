@@ -18,6 +18,7 @@ except ImportError:  # pragma: no cover - older PyMuPDF
 
 from . import sysfonts
 from .config import file_hash
+from .reading import Reading, read
 from .textedit import (
     EditFont,
     EditResult,
@@ -66,6 +67,9 @@ EMBED_ALIAS = "EmberleafEdit"
 
 #: Words closer than this (in points) to the drag point are treated as "hit".
 _SNAP_SLOP = 36.0
+#: A text line whose direction leans further than this (the sine of its angle) from
+#: the horizontal runs sideways.
+_LEVEL = 0.1
 
 
 @dataclass(frozen=True)
@@ -187,7 +191,7 @@ class PdfDocument:
     def __init__(self, path: str | Path | None = None) -> None:
         self.lock = threading.RLock()
         self.path: Path | None = Path(path).resolve() if path else None
-        self._words: dict[int, list[tuple]] = {}
+        self._readings: dict[int, Reading] = {}
         self._text_annots: dict[int, list[TextAnnot]] = {}
         self._blocks: dict[int, list[TextBlock]] = {}
         #: Per-page search text, owned by :mod:`emberleaf.search`.
@@ -250,12 +254,30 @@ class PdfDocument:
     # -- text geometry ------------------------------------------------------
 
     def words(self, pno: int) -> list[tuple]:
-        """Cached ``get_text("words")`` output in reading order for one page."""
-        cached = self._words.get(pno)
+        """Cached ``get_text("words")`` output in reading order for one page.
+
+        The order goes down one column before starting the next (see
+        :mod:`emberleaf.reading`), so a drag inside one column stays in it.
+        """
+        return self.reading(pno).words
+
+    def reading(self, pno: int) -> Reading:
+        """A page's words in reading order and the boxes of its columns, cached."""
+        cached = self._readings.get(pno)
         if cached is None:
             with self.lock:
-                cached = self.doc[pno].get_text("words", sort=True)
-            self._words[pno] = cached
+                page = self.doc[pno]
+                textpage = page.get_textpage(flags=pymupdf.TEXTFLAGS_WORDS)
+                found = page.get_text("words", textpage=textpage)
+                layout = page.get_text("dict", textpage=textpage)
+            sideways = {
+                (block["number"], index)
+                for block in layout["blocks"]
+                for index, line in enumerate(block.get("lines", ()))
+                if abs(line["dir"][1]) > _LEVEL
+            }
+            cached = read(found, sideways)
+            self._readings[pno] = cached
         return cached
 
     def page_text_dict(self, pno: int) -> dict:
@@ -296,11 +318,12 @@ class PdfDocument:
         order, then merges them per line. Returns ``[]`` when the page has no text
         near the drag (scanned pages); callers fall back to a plain rectangle.
         """
-        words = self.words(pno)
+        reading = self.reading(pno)
+        words = reading.words
         if not words:
             return []
-        first = _nearest_word(words, start)
-        last = _nearest_word(words, end)
+        first = _nearest_word(words, start, reading.columns, reading.upright)
+        last = _nearest_word(words, end, reading.columns, reading.upright)
         if first is None or last is None:
             return []
         low, high = sorted((first, last))
@@ -496,7 +519,7 @@ class PdfDocument:
 
     def _touch(self, pno: int) -> None:
         self.dirty = True
-        self._words.pop(pno, None)
+        self._readings.pop(pno, None)
         self._text_annots.pop(pno, None)
         self._blocks.pop(pno, None)
         self.search_cache.pop(pno, None)
@@ -762,7 +785,7 @@ class PdfDocument:
         self.path = target
         self.dirty = False
         self.embedded_fonts = False
-        self._words.clear()
+        self._readings.clear()
         self._text_annots.clear()
         self._blocks.clear()
         self.search_cache.clear()
@@ -822,30 +845,52 @@ def _redaction_rect(
     return pymupdf.Rect(rect.x0 - pad, top, rect.x1 + pad, bottom)
 
 
-def _nearest_word(words: list[tuple], point: "pymupdf.Point") -> int | None:
+def _nearest_word(
+    words: list[tuple],
+    point: "pymupdf.Point",
+    columns: Sequence[tuple[float, float, float, float]] = (),
+    upright: int | None = None,
+) -> int | None:
     """Index of the word whose rectangle is closest to ``point``, or ``None``.
 
     A point inside a word wins outright; otherwise the closest word within
-    :data:`_SNAP_SLOP` points is used, preferring words on the same text line.
+    :data:`_SNAP_SLOP` points is used, preferring words on the same text line. A
+    point inside one of ``columns`` only snaps to that column's words: dragging past
+    the short last line of a paragraph must not land in the column beside it. Words
+    from ``upright`` on run sideways and are only taken when the point is on one -
+    a drag starting in the margin is not after arXiv's stamp.
     """
+    upright = len(words) if upright is None else upright
+    for index in range(upright, len(words)):
+        x0, y0, x1, y1, *_rest = words[index]
+        if x0 <= point.x <= x1 and y0 <= point.y <= y1:
+            return index
+    candidates: Sequence[int] = range(upright)
+    inside = [box for box in columns if box[0] <= point.x <= box[2] and box[1] <= point.y <= box[3]]
+    if inside:
+        x0, y0, x1, y1 = min(inside, key=lambda box: (box[2] - box[0]) * (box[3] - box[1]))
+        own = [
+            index
+            for index, word in enumerate(words[:upright])
+            if x0 <= (word[0] + word[2]) / 2 <= x1 and y0 <= (word[1] + word[3]) / 2 <= y1
+        ]
+        candidates = own or candidates
     best_index: int | None = None
-    best_score = float("inf")
-    for index, (x0, y0, x1, y1, *_rest) in enumerate(words):
+    best_score = (True, float("inf"))
+    for index in candidates:
+        x0, y0, x1, y1, *_rest = words[index]
         dx = max(x0 - point.x, 0.0, point.x - x1)
         dy = max(y0 - point.y, 0.0, point.y - y1)
         if dx == 0.0 and dy == 0.0:
             return index
-        # Vertical distance dominates: staying on the pointed-at line matters more
-        # than being horizontally close to a word on the line above.
-        score = (dy * 4.0) ** 2 + dx**2
+        if dy > _SNAP_SLOP or (dx > _SNAP_SLOP * 4 and dy > 0.0 and not inside):
+            continue
+        # The pointed-at line wins outright: past the end of a short line means that
+        # line, however far short of the column's edge it stops, not the one below
+        # that happens to reach further. Between lines,
+        # vertical distance dominates, so the pointer stays on the nearer line.
+        score = (dy > 0.0, dx if dy == 0.0 else (dy * 4.0) ** 2 + dx**2)
         if score < best_score:
             best_score = score
             best_index = index
-    if best_index is None:
-        return None
-    x0, y0, x1, y1, *_ = words[best_index]
-    dx = max(x0 - point.x, 0.0, point.x - x1)
-    dy = max(y0 - point.y, 0.0, point.y - y1)
-    if dy > _SNAP_SLOP or dx > _SNAP_SLOP * 4:
-        return None
     return best_index

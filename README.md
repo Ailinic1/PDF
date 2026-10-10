@@ -56,8 +56,11 @@ annotations** that any other viewer can read.
   PDF only carries a subset. Undo restores the page exactly, byte for byte.
 - **A real highlighter.** Drag across text and the highlight snaps to the words
   underneath, merged into one rectangle per line, so a multi-line sweep looks like a
-  marker pen rather than a loose translucent box. Pages with no extractable text fall
-  back to the swept rectangle.
+  marker pen rather than a loose translucent box. It reads a page the way you do: on a
+  two-column research article a drag stays in the column it started in, a figure
+  caption or sidebar is not swept up with the paragraph beside it, a table is taken
+  row by row, and the arXiv stamp down the margin is left alone. Pages with no
+  extractable text fall back to the swept rectangle.
 - **A chapters panel.** The left dock lists the document's outline; when a PDF has no
   outline, Emberleaf infers one from heading font size and weight instead. Click to jump,
   filter by name, and the chapter you are reading stays highlighted as you scroll.
@@ -210,7 +213,9 @@ its formatting (bold, italic, colour and a superscript through an edit, a centre
 a flush-right date and an address, opening every paragraph without a pixel changing, and
 a subset font topped up from the installed copy and cut back down on save), find
 (counts checked against MuPDF's own search, a phrase wrapping across lines, match case,
-stepping and wrapping, following tabs), single-instance hand-off (real launches as
+stepping and wrapping, following tabs), highlighting a generated two-column article
+(every paragraph in either column exactly, a drag across the gutter, a margin stamp, a
+sidebar and a table), single-instance hand-off (real launches as
 separate processes, several at once, and recovery after the running copy is killed), and —
 importantly — an
 **interoperability test** that renders the saved annotations
@@ -232,6 +237,7 @@ src/emberleaf/      application package
   viewer.py         the page canvas and the pointer tools
   render.py         threaded rasteriser + bitmap cache
   document.py       PyMuPDF wrapper: rendering, text geometry, annotations, saving
+  reading.py        reading order: columns, bands, sidebars and tables
   textedit.py       taking a paragraph apart and setting it again
   sysfonts.py       finding the installed copy of a font a PDF only has a subset of
   commands.py       undo/redo
