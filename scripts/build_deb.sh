@@ -64,7 +64,9 @@ find "$STAGE" -type f -perm -u+x -exec chmod 755 {} +
 
 # The bundle carries its own Qt, Python and MuPDF; what it takes from the system is
 # glibc (no older than the one it was built against) and the graphics/font stack
-# every desktop install already has.
+# every desktop install already has. The recommended fonts are the metric-compatible
+# twins of Arial, Times New Roman, Calibri and Cambria: with them installed, a word
+# typed into a paragraph of an Office document is set in a face of the same widths.
 GLIBC="$(ldd --version | head -1 | grep -oE '[0-9]+\.[0-9]+$')"
 INSTALLED_KB="$(du -sk --exclude=DEBIAN "$STAGE" | cut -f1)"
 
@@ -76,6 +78,7 @@ Priority: optional
 Architecture: $ARCH
 Installed-Size: $INSTALLED_KB
 Depends: libc6 (>= $GLIBC), libx11-6, libgl1, libegl1, libfontconfig1, libxkbcommon0, libxkbcommon-x11-0, libdbus-1-3
+Recommends: fontconfig, fonts-liberation, fonts-crosextra-carlito, fonts-crosextra-caladea
 Maintainer: Emberleaf contributors <emberleaf@users.noreply.github.com>
 Homepage: https://github.com/Ailinic1/PDF
 Description: fast, warm-toned PDF reader and annotation editor
