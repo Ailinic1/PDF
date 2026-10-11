@@ -25,6 +25,15 @@ annotations** that any other viewer can read.
   page, zoom, undo history and chapter list, so an edit in one can never touch another.
   Middle-click or the cross on a tab closes it, `Ctrl+Tab` cycles, `Alt+1`...`Alt+9` jump
   straight to one, and the documents you had open come back the next time you start.
+- **Tab groups, as in Chrome.** Right-click a tab and *Add tab to new group*: the tab
+  gets a coloured chip and a line of its colour underneath, and a small editor opens to
+  name the group and pick from nine colours. *Add tab to group* moves another tab in
+  beside it; dragging a tab between two of a group's tabs adds it, dragging it clear takes
+  it out. Click the chip to fold the group down to just the chip (showing how many tabs
+  it holds) and again to open it; drag the chip to move the whole group; right-click it to
+  rename, recolour, open a PDF straight into the group, ungroup or close every tab in it.
+  `Ctrl+Tab` and `Alt+1`...`Alt+9` skip folded tabs, and groups, names, colours and folds
+  come back with the session.
 - **Find with `Ctrl+F`.** A slim bar opens over the pages; type and every match is
   washed in amber while the current one glows orange, with a running "3 of 17" count.
   `Enter`/`F3` steps forward, `Shift+Enter`/`Shift+F3` back, both wrapping around. The
@@ -190,7 +199,9 @@ To remove everything:
 | `PgUp` / `PgDn` / `Home` / `End` | Page navigation |
 | `Ctrl+W` | Close the current tab |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
-| `Alt+1`...`Alt+8`, `Alt+9` | Jump to tab, or to the last one |
+| `Alt+1`...`Alt+8`, `Alt+9` | Jump to tab, or to the last one (folded groups are skipped) |
+| Right-click a tab | Add it to a new or existing group, or take it out of one |
+| Click / drag / right-click a group's chip | Fold or unfold it / move the whole group / name, colour, ungroup, close |
 | `F9` | Show/hide the chapters panel |
 | `Ctrl+Shift+L` | Toggle light/dark theme |
 
@@ -206,7 +217,9 @@ end, the full text-box lifecycle (drag out, move, resize, re-wrap, re-edit, rest
 delete, undo/redo), a **pixel-comparison test** that opens the in-place editor over a
 note and insists the canvas does not change, the chapters panel against both a real
 outline and a document with none, tabs (three documents open at once, with independent
-histories, per-tab page memory and session restore), editing the page's own text
+histories, per-tab page memory and session restore), tab groups (made from the tab menu,
+named and recoloured in the chip's editor, folded by clicking the chip, tabs dragged in
+and out, the whole group dragged by its chip, and brought back by the session), editing the page's own text
 (through the tool, including a justified paragraph in an embedded font, with the
 neighbouring paragraph checked pixel-for-pixel and undo checked byte-for-byte), keeping
 its formatting (bold, italic, colour and a superscript through an edit, a centred title,
@@ -232,6 +245,7 @@ src/emberleaf/      application package
   x11.py            bringing the window forward, ending the launch's busy cursor
   mainwindow.py     toolbars, actions, document lifecycle
   tabs.py           one open document per tab, and the empty state
+  groups.py         tab groups: the chip and its editor
   search.py         Ctrl+F: per-page text index and the incremental search
   findbar.py        the find bar
   viewer.py         the page canvas and the pointer tools

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from pathlib import Path
 
@@ -41,6 +42,7 @@ from .document import FREETEXT_FONTS, PdfDocument, PdfError, pymupdf
 from .findbar import FindBar
 from .pdffont import register_base14
 from .search import DocumentSearch, Match
+from .groups import TabGroup
 from .tabs import DocumentTab, DocumentTabs, Workspace
 from .textedit import EditFont
 from .theme import (
@@ -107,6 +109,10 @@ class MainWindow(QMainWindow):
         self.chapters.visibilityChanged.connect(self._on_chapters_visibility)
         self.tabs.currentChanged.connect(self._on_tab_changed)
         self.tabs.closeRequested.connect(self.close_tab)
+        self.tabs.closeGroupRequested.connect(self.close_group)
+        self.tabs.openInGroupRequested.connect(self.open_in_group)
+        self.tabs.groupsChanged.connect(self._on_groups_changed)
+        self.tabs.message.connect(self.status_right.setText)
         self.find_bar.searchRequested.connect(self._run_search)
         self.find_bar.nextRequested.connect(self.find_next)
         self.find_bar.previousRequested.connect(self.find_previous)
@@ -704,13 +710,50 @@ class MainWindow(QMainWindow):
         self.status_right.setText(f"Closed {name}")
         return True
 
+    @Slot(object)
+    def close_group(self, group: TabGroup) -> bool:
+        """Close every tab in a group, asking about each unsaved one; stop if refused."""
+        for tab in self.tabs.members(group):
+            if not self.close_tab(self.tabs.indexOf(tab)):
+                return False
+        return True
+
+    @Slot(object)
+    def open_in_group(self, group: TabGroup) -> None:
+        """Pick a PDF and open it as the last tab of ``group``."""
+        start = self.store.get_setting("last_dir") or str(Path.home())
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Open PDF in group", start, "PDF documents (*.pdf);;All files (*)"
+        )
+        if path:
+            self.open_path_in_group(path, group)
+
+    def open_path_in_group(self, path: str | Path, group: TabGroup) -> bool:
+        """Open ``path`` (or take its tab, if it is already open) into ``group``."""
+        if not self.open_path(path):
+            return False
+        tab = self.tabs.tab_at(self.tabs.find_path(Path(path)))
+        if tab is not None and group in self.tabs.groups:
+            self.tabs.add_to_group(tab, group)
+            self.tabs.setCurrentWidget(tab)
+        return True
+
+    def _on_groups_changed(self) -> None:
+        self._save_session()
+        self._update_enabled()
+
     def _select_tab(self, number: int) -> None:
-        """Alt+1..8 pick a tab by position; Alt+9 is always the last one."""
-        if not self.tabs.count():
+        """Alt+1..8 pick a tab by position; Alt+9 is always the last one.
+
+        Tabs folded away in a group are not counted, the way they are skipped by
+        Ctrl+Tab.
+        """
+        reachable = self.tabs.reachable()
+        if not reachable:
             return
-        index = self.tabs.count() - 1 if number == 9 else number - 1
-        if 0 <= index < self.tabs.count():
-            self.tabs.setCurrentIndex(index)
+        position = len(reachable) - 1 if number == 9 else number - 1
+        if 0 <= position < len(reachable):
+            self.tabs.setCurrentIndex(reachable[position])
 
     def _refresh_tab_title(self, tab: DocumentTab | None = None) -> None:
         tab = tab or self.tab
@@ -870,21 +913,51 @@ class MainWindow(QMainWindow):
         paths = [str(tab.path) for tab in self.tabs.tabs() if tab.path is not None]
         self.store.set_setting("session", "\n".join(paths))
         self.store.set_setting("session_active", str(max(self.tabs.currentIndex(), 0)))
+        groups = [
+            {
+                "name": group.name,
+                "color": group.color,
+                "collapsed": group.collapsed,
+                "paths": [str(tab.path) for tab in self.tabs.members(group) if tab.path],
+            }
+            for group in self.tabs.groups
+        ]
+        self.store.set_setting("session_groups", json.dumps(groups))
 
     def restore_session(self) -> int:
         """Reopen the documents that were open when the window was last closed."""
         raw = self.store.get_setting("session", "") or ""
-        # Read both settings up front: opening each tab writes the session back out,
+        # Read every setting up front: opening each tab writes the session back out,
         # which would otherwise move the remembered index out from under us.
         try:
             active = int(self.store.get_setting("session_active", "0") or 0)
         except ValueError:
             active = 0
+        try:
+            groups = json.loads(self.store.get_setting("session_groups", "[]") or "[]")
+        except ValueError:
+            groups = []
         wanted = [line for line in raw.splitlines() if line and Path(line).is_file()]
         for path in wanted:
             self.open_path(path, focus=False)
         if 0 <= active < self.tabs.count():
             self.tabs.setCurrentIndex(active)
+        folded = []
+        for saved in groups if isinstance(groups, list) else []:
+            if not isinstance(saved, dict):
+                continue
+            found = [self.tabs.tab_at(self.tabs.find_path(Path(p))) for p in saved.get("paths", [])]
+            members = [tab for tab in found if tab is not None and tab.group is None]
+            if not members:
+                continue
+            group = self.tabs.new_group(
+                members, name=str(saved.get("name", "")), color=saved.get("color")
+            )
+            if saved.get("collapsed"):
+                folded.append(group)
+        # Fold last, once every group is in place and the right tab is in front.
+        for group in folded:
+            self.tabs.set_collapsed(group, True)
         return self.tabs.count()
 
     @Slot()
@@ -1374,7 +1447,7 @@ class MainWindow(QMainWindow):
         for action in (self.act_find, self.act_find_next, self.act_find_previous):
             action.setEnabled(has_doc)
         for action in (self.act_next_tab, self.act_prev_tab):
-            action.setEnabled(self.tabs.count() > 1)
+            action.setEnabled(len(self.tabs.reachable()) > 1)
         self.act_save_as.setEnabled(has_doc)
         self.act_text.setEnabled(has_doc)
         self.act_edit_text.setEnabled(has_doc)

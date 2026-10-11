@@ -317,6 +317,41 @@ to stop owning "the" document.
   cross Emberleaf paints in the theme's own colour. Its handler looks the tab up by widget
   rather than by index, because closing and dragging renumber them.
 
+## Tab groups
+
+Chrome's tab groups, as closely as a `QTabBar` allows.
+
+- **A group is always one unbroken run of tabs.** Membership is recorded on each tab, and
+  every operation keeps a group's tabs side by side: adding a tab moves it to the end of
+  the group, taking one out sets it down just to the group's right, and a new group
+  gathers its tabs where the leftmost of them was. Everything else - the chip on the first
+  tab, the underline, folding, moving the group - can then assume a run.
+- **The chip is a widget riding on the first tab, not a tab of its own.** As a left-side
+  tab button it takes its own space, travels with its tab when Qt animates a drag, and
+  takes its own clicks, so clicking it folds the group instead of selecting the tab under
+  it. A pseudo-tab for each chip would have put a non-document into every index the
+  window counts, from `Alt+n` to the session's remembered tab. When the first tab
+  closes, or is dragged elsewhere, the chip moves to the new first tab; Qt deletes a
+  removed tab's buttons, so the chip is unhooked before a tab is removed.
+- **A folded group keeps its first tab, emptied down to the chip.** Its other tabs are
+  hidden. The document in front cannot be folded away, so folding its group first moves
+  to the nearest tab outside it, to the right if there is one; a group holding every open
+  document stays open. Anything that brings a folded tab forward - opening that file
+  again, the save prompt on quit - unfolds its group. `Ctrl+Tab` and `Alt+n` skip folded
+  tabs, as Chrome's do.
+- **Where a dragged tab lands decides its group.** Qt drags single tabs; once the drop
+  settles, a tab between two tabs of one group joins it, a tab beside its own group stays
+  in it, and anything else leaves. A folded group cannot be dropped into, where the tab
+  would vanish. Dragging the chip moves the whole group: a marker shows the gap it will
+  land in, and a gap inside another group is nudged to that group's nearer end.
+- **The editor is a popup like Chrome's bubble.** It opens with the name field focused,
+  so a new group can be named by just typing; the name and colour apply as they change,
+  and Enter or a click outside puts it away.
+- **Colours are stored by name.** Nine mid-tones, readable under the chip's dark lettering
+  and visible as a line on both themes, handed out in order to groups that do not have
+  one yet. The session stores each group's name, colour, fold and member paths, so a file
+  missing at the next start just drops out of its group.
+
 ## Editing the PDF's own text
 
 A PDF has no paragraphs. It has instructions to draw glyphs at coordinates, so changing a

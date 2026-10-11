@@ -283,6 +283,43 @@ QToolButton#tabClose:hover {
     background: @accent;
 }
 
+/* The bubble a tab group's chip opens: its name, its colour, what to do with it. */
+QFrame#groupEditor {
+    background: @base;
+    border: 1px solid @border;
+    border-radius: 6px;
+}
+
+QToolButton#groupSwatch {
+    background: transparent;
+    border: 2px solid transparent;
+    border-radius: 5px;
+    padding: 1px;
+}
+
+QToolButton#groupSwatch:hover {
+    border-color: @border;
+}
+
+QToolButton#groupSwatch:checked {
+    background: transparent;
+    border-color: @text;
+}
+
+QPushButton#groupEditorItem {
+    background: transparent;
+    color: @text;
+    border: none;
+    border-radius: 4px;
+    padding: 5px 10px;
+    text-align: left;
+}
+
+QPushButton#groupEditorItem:hover {
+    background: @accent;
+    color: #2b1a10;
+}
+
 /* ---- empty state ------------------------------------------------------- */
 
 QWidget#emptyState {
