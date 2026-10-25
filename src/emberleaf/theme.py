@@ -51,9 +51,11 @@ PALETTES = {"dark": DARK, "light": LIGHT}
 #: Default ink colours offered by the annotation tools, matching the icon.
 TEXT_COLORS = ["#fff3d6", "#ff6f00", "#ffd54f", "#2b1a10", "#d32f2f", "#1565c0"]
 HIGHLIGHT_COLORS = ["#ffd54f", "#ff8f00", "#aed581", "#4fc3f7", "#f48fb1", "#ffffff"]
+STRIKETHROUGH_COLORS = ["#d32f2f", "#ff6f00", "#ffd54f", "#2b1a10", "#1565c0", "#388e3c"]
 
 DEFAULT_TEXT_COLOR = "#ff6f00"
 DEFAULT_HIGHLIGHT_COLOR = "#ffd54f"
+DEFAULT_STRIKETHROUGH_COLOR = "#d32f2f"
 
 
 def palette(name: str) -> dict[str, str]:

@@ -387,6 +387,31 @@ class PdfDocument:
             self._touch(pno)
             return annot.xref
 
+    def add_strikethrough(
+        self,
+        pno: int,
+        rects: list["pymupdf.Rect"],
+        color: tuple[float, float, float],
+    ) -> int:
+        """Insert a real StrikeOut annotation covering ``rects``; return its xref."""
+        quads = [pymupdf.Rect(r).quad for r in rects]
+        with self.lock:
+            page = self.doc[pno]
+            annot = page.add_strikeout_annot(quads=quads)
+            annot.set_colors(stroke=color)
+            annot.set_info(title="Emberleaf")
+            annot.update()
+            self._touch(pno)
+            return annot.xref
+
+    def add_strikeout(
+        self,
+        pno: int,
+        rects: list["pymupdf.Rect"],
+        color: tuple[float, float, float],
+    ) -> int:
+        return self.add_strikethrough(pno, rects, color)
+
     def delete_annot(self, pno: int, xref: int) -> bool:
         """Remove the annotation with ``xref`` from ``pno``; report whether it was there."""
         with self.lock:

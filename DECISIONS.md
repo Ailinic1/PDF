@@ -109,6 +109,21 @@ non-interactively.
 - **The live preview uses `CompositionMode_Multiply`**, matching how the saved PDF
   highlight composites, so the preview looks like the result.
 
+## Strikethrough
+
+- **Built on the highlight selection engine.** Strikethrough uses the same reading-order
+  column-aware word snapping (`snap_selection` in `reading.py`) as the highlight tool,
+  guaranteeing that dragging across columns or multi-line paragraphs hugs the text lines
+  accurately rather than cutting across arbitrary boxes.
+- **Differs visually from highlight.** Whereas highlight paints a translucent rectangular
+  quad wash using `CompositionMode_Multiply`, strikethrough renders as a crisp horizontal
+  strikeout line running through the vertical center of each text line rectangle. In the
+  PDF itself, it generates standard `StrikeOut` annotations (`add_strikeout_annot`).
+- **Toolbar menu button and shortcuts.** The strikethrough tool sits on the annotate
+  toolbar next to highlight, with its own dedicated color swatch button (defaulting to
+  proofreader red `#d32f2f`). It is armed via single-key accelerator `K` (as well as
+  `Shift+S`, `X`, and `Alt+S`) and disarms with `Escape` or picking another tool.
+
 ## Theming
 
 - **One QSS template, two palettes.** `resources/theme/emberleaf.qss` uses `@key`

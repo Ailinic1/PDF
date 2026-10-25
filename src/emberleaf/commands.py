@@ -174,6 +174,32 @@ class AddHighlight:
 
 
 @dataclass
+class AddStrikethrough:
+    """Insert a StrikeOut annotation over pre-computed text rectangles."""
+
+    doc: "PdfDocument"
+    ref: AnnotRef
+    rects: list["pymupdf.Rect"]
+    color: tuple[float, float, float]
+    label: str = "Add strikethrough"
+
+    @property
+    def pno(self) -> int:
+        return self.ref.pno
+
+    def do(self) -> None:
+        self.ref.xref = self.doc.add_strikethrough(self.ref.pno, self.rects, self.color)
+
+    def undo(self) -> None:
+        if self.ref.xref is not None:
+            self.doc.delete_annot(self.ref.pno, self.ref.xref)
+            self.ref.xref = None
+
+
+AddStrikeout = AddStrikethrough
+
+
+@dataclass
 class ReplacePageText:
     """Rewrite a paragraph of the page's own text.
 

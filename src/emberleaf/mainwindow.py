@@ -29,6 +29,8 @@ from . import APP_NAME, APP_VERSION, x11
 from .commands import (
     AddFreeText,
     AddHighlight,
+    AddStrikethrough,
+    AddStrikeout,
     AnnotRef,
     DeleteFreeText,
     ReplacePageText,
@@ -47,8 +49,10 @@ from .tabs import DocumentTab, DocumentTabs, Workspace
 from .textedit import EditFont
 from .theme import (
     DEFAULT_HIGHLIGHT_COLOR,
+    DEFAULT_STRIKETHROUGH_COLOR,
     DEFAULT_TEXT_COLOR,
     HIGHLIGHT_COLORS,
+    STRIKETHROUGH_COLORS,
     TEXT_COLORS,
     apply_theme,
     palette,
@@ -167,6 +171,7 @@ class MainWindow(QMainWindow):
         view.zoomChanged.connect(active(tab, self._on_zoom_changed))
         view.textCommitted.connect(active(tab, self._on_text_committed))
         view.highlightRequested.connect(active(tab, self._on_highlight_requested))
+        view.strikethroughRequested.connect(active(tab, self._on_strikethrough_requested))
         view.toolCleared.connect(active(tab, self.clear_tool))
         view.selectionChanged.connect(active(tab, self._on_selection_changed))
         view.annotGeometryChanged.connect(active(tab, self._on_annot_geometry_changed))
@@ -275,6 +280,24 @@ class MainWindow(QMainWindow):
         self.act_highlight.setToolTip("Highlight tool: drag across text to highlight it (H)")
         self.act_highlight.toggled.connect(self._on_tool_toggled)
 
+        self.act_strikethrough = QAction("Strikethrough", self)
+        self.act_strikethrough.setCheckable(True)
+        self.act_strikethrough.setShortcuts(
+            [
+                QKeySequence("K"),
+                QKeySequence("Shift+S"),
+                QKeySequence("X"),
+                QKeySequence("Alt+S"),
+                QKeySequence("D"),
+                QKeySequence("Ctrl+Shift+X"),
+            ]
+        )
+        self.act_strikethrough.setToolTip(
+            "Strikethrough tool: drag across text to strike it out (K)"
+        )
+        self.act_strikethrough.toggled.connect(self._on_tool_toggled)
+        self.act_strikeout = self.act_strikethrough
+
         self.tool_group = QActionGroup(self)
         self.tool_group.setExclusionPolicy(
             QActionGroup.ExclusionPolicy.ExclusiveOptional
@@ -283,6 +306,8 @@ class MainWindow(QMainWindow):
         self.tool_group.addAction(self.act_text)
         self.tool_group.addAction(self.act_edit_text)
         self.tool_group.addAction(self.act_highlight)
+        self.tool_group.addAction(self.act_strikethrough)
+        self.addAction(self.act_strikethrough)
 
         self.act_zoom_in = QAction("Zoom in", self)
         self.act_zoom_in.setShortcuts([QKeySequence.StandardKey.ZoomIn, QKeySequence("Ctrl+=")])
@@ -493,6 +518,19 @@ class MainWindow(QMainWindow):
         self.highlight_color_button.colorChanged.connect(self._push_highlight_style)
         bar.addWidget(self.highlight_color_button)
 
+        bar.addAction(self.act_strikethrough)
+
+        self.strikethrough_color_button = ColorSwatchButton(
+            self.store.get_setting("strikethrough_color", DEFAULT_STRIKETHROUGH_COLOR)
+            or DEFAULT_STRIKETHROUGH_COLOR,
+            STRIKETHROUGH_COLORS,
+            "Strikethrough colour",
+            self,
+        )
+        self.strikethrough_color_button.colorChanged.connect(self._push_strikethrough_style)
+        bar.addWidget(self.strikethrough_color_button)
+        self.strikeout_color_button = self.strikethrough_color_button
+
         bar.addSeparator()
         bar.addAction(self.act_edit_box)
         bar.addAction(self.act_delete)
@@ -508,6 +546,7 @@ class MainWindow(QMainWindow):
         self.size_spin.setValue(float(self.store.get_setting("text_size", "14") or 14))
         self._push_text_style()
         self._push_highlight_style()
+        self._push_strikethrough_style()
 
     def _build_statusbar(self) -> None:
         self.status_file = QLabel("No document", self)
@@ -673,6 +712,7 @@ class MainWindow(QMainWindow):
         # A canvas that has just come forward has none of the toolbar's state yet.
         self._push_text_style()
         self._push_highlight_style()
+        self._push_strikethrough_style()
         self._on_tool_toggled(True)
         self._on_zoom_changed(tab.view.zoom)
         self.status_file.setText(str(tab.doc.path or tab.doc.display_name))
@@ -1121,6 +1161,14 @@ class MainWindow(QMainWindow):
         self.store.set_setting("highlight_color", color)
 
     @Slot()
+    def _push_strikethrough_style(self) -> None:
+        color = self.strikethrough_color_button.color()
+        view = self.view
+        if view is not None:
+            view.set_strikethrough_color(color)
+        self.store.set_setting("strikethrough_color", color)
+
+    @Slot()
     def clear_tool(self) -> None:
         """Fall back to the select tool (Escape, or after placing a text box)."""
         self.act_select.setChecked(True)
@@ -1142,6 +1190,9 @@ class MainWindow(QMainWindow):
         elif checked is self.act_highlight:
             view.set_tool(Tool.HIGHLIGHT)
             self.status_right.setText("Highlight tool: drag across text to highlight")
+        elif checked in (self.act_strikethrough, getattr(self, "act_strikeout", None)):
+            view.set_tool(Tool.STRIKETHROUGH)
+            self.status_right.setText("Strikethrough tool: drag across text to strike it out")
         else:
             view.set_tool(Tool.SELECT)
             self.status_right.setText("")
@@ -1198,6 +1249,28 @@ class MainWindow(QMainWindow):
         )
         lines = "line" if len(boxes) == 1 else "lines"
         self.status_right.setText(f"Highlighted {len(boxes)} {lines} on page {pno + 1}")
+
+    @Slot(int, list)
+    def _on_strikethrough_requested(self, pno: int, rects: list) -> None:
+        if self.doc is None or not rects:
+            return
+        boxes = [
+            pymupdf.Rect(r.left(), r.top(), r.right(), r.bottom())
+            for r in rects
+            if r.width() > 0.5 and r.height() > 0.5
+        ]
+        if not boxes:
+            return
+        self.undo_stack.push(
+            AddStrikethrough(
+                doc=self.doc,
+                ref=AnnotRef(pno),
+                rects=boxes,
+                color=to_pdf_rgb(self.strikethrough_color_button.color()),
+            )
+        )
+        lines = "line" if len(boxes) == 1 else "lines"
+        self.status_right.setText(f"Struck through {len(boxes)} {lines} on page {pno + 1}")
 
     @Slot(int, int)
     def _on_selection_changed(self, pno: int, xref: int) -> None:
@@ -1453,6 +1526,8 @@ class MainWindow(QMainWindow):
         self.act_edit_text.setEnabled(has_doc)
         self.act_highlight.setEnabled(has_doc)
         self.highlight_color_button.setEnabled(has_doc)
+        self.act_strikethrough.setEnabled(has_doc)
+        self.strikethrough_color_button.setEnabled(has_doc)
         self.font_box.setEnabled(has_doc)
         self.size_spin.setEnabled(has_doc)
         self.text_color_button.setEnabled(has_doc)

@@ -24,7 +24,8 @@ for test in tests/smoke_viewer.py tests/test_state_memory.py tests/test_text_too
             tests/test_textbox_editing.py tests/test_inline_editing.py \
             tests/test_tabs.py tests/test_tab_groups.py tests/test_page_text.py \
             tests/test_page_text_styles.py \
-            tests/test_highlight_tool.py tests/test_chapters.py tests/test_find.py \
+            tests/test_highlight_tool.py tests/test_strikethrough_tool.py \
+            tests/test_chapters.py tests/test_find.py \
             tests/test_single_instance.py tests/test_interop.py tests/test_columns.py; do
     echo
     echo "==> $test"

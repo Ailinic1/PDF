@@ -70,6 +70,9 @@ annotations** that any other viewer can read.
   caption or sidebar is not swept up with the paragraph beside it, a table is taken
   row by row, and the arXiv stamp down the margin is left alone. Pages with no
   extractable text fall back to the swept rectangle.
+- **Strikethrough.** Drag across text to strike it out (`K`). Like the highlighter, it snaps
+  to words underneath in layout-aware reading order, but renders as a clean strikeout line
+  through the text and saves as a real PDF `StrikeOut` annotation.
 - **A chapters panel.** The left dock lists the document's outline; when a PDF has no
   outline, Emberleaf infers one from heading font size and weight instead. Click to jump,
   filter by name, and the chapter you are reading stays highlighted as you scroll.

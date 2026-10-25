@@ -26,7 +26,7 @@ from .inline_edit import STYLE_PROPERTY, InlineTextItem, PageParagraph
 from .pdffont import page_text_format, qt_family
 from .textedit import CENTER, RIGHT, TextBlock, Typesetter
 from .render import PageRenderer
-from .theme import DARK, DEFAULT_HIGHLIGHT_COLOR, DEFAULT_TEXT_COLOR
+from .theme import DARK, DEFAULT_HIGHLIGHT_COLOR, DEFAULT_STRIKETHROUGH_COLOR, DEFAULT_TEXT_COLOR
 
 log = logging.getLogger(__name__)
 
@@ -71,8 +71,12 @@ class Tool(Enum):
     SELECT = "select"
     TEXT = "text"
     HIGHLIGHT = "highlight"
+    STRIKETHROUGH = "strikethrough"
     #: Edit the words already in the PDF, as opposed to annotating over them.
     PAGE_TEXT = "page_text"
+
+
+Tool.STRIKEOUT = Tool.STRIKETHROUGH
 
 
 class Handle(Enum):
@@ -199,6 +203,7 @@ class PdfView(QGraphicsView):
     #: ``(page, rect, text, fontsize, colour hex, PDF base font)``
     textCommitted = Signal(int, QRectF, str, float, str, str)
     highlightRequested = Signal(int, list)
+    strikethroughRequested = Signal(int, list)
     #: Escape pressed with no text box open: the window should disarm the active tool.
     toolCleared = Signal()
     #: ``(page, xref)``; ``(-1, -1)`` when the selection is cleared.
@@ -228,6 +233,8 @@ class PdfView(QGraphicsView):
         self.text_family = "Helvetica"
         self._text_page: int | None = None
         self.highlight_color = DEFAULT_HIGHLIGHT_COLOR
+        self.strikethrough_color = DEFAULT_STRIKETHROUGH_COLOR
+        self.strikeoutRequested = self.strikethroughRequested
         self._hl_page: int | None = None
         self._hl_start = QPointF()
         self._hl_rects: list[QRectF] = []
@@ -491,13 +498,22 @@ class PdfView(QGraphicsView):
         if pno != self._hl_page or not self._hl_rects:
             return
         painter.save()
-        # Multiply is what makes the preview read like a marker pen: the paper takes
-        # the colour while the text underneath stays legible.
-        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Multiply)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(self.highlight_color))
-        for preview in self._hl_rects:
-            painter.drawRect(preview.intersected(rect))
+        if self._tool is Tool.STRIKETHROUGH:
+            pen = QPen(QColor(self.strikethrough_color))
+            pen.setWidthF(1.5)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            for preview in self._hl_rects:
+                y = (preview.top() + preview.bottom()) / 2.0
+                painter.drawLine(QPointF(preview.left(), y), QPointF(preview.right(), y))
+        else:
+            # Multiply is what makes the preview read like a marker pen: the paper takes
+            # the colour while the text underneath stays legible.
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Multiply)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(self.highlight_color))
+            for preview in self._hl_rects:
+                painter.drawRect(preview.intersected(rect))
         painter.restore()
 
     # -- find -----------------------------------------------------------------
@@ -556,7 +572,7 @@ class PdfView(QGraphicsView):
     def set_tool(self, tool: Tool) -> None:
         # Picking up any tool puts down whatever was being typed.
         self.put_down_text()
-        if tool is not Tool.HIGHLIGHT:
+        if tool not in (Tool.HIGHLIGHT, Tool.STRIKETHROUGH):
             self._end_highlight(commit=False)
         if tool is not Tool.SELECT:
             self.clear_selection()
@@ -1082,10 +1098,24 @@ class PdfView(QGraphicsView):
         if self._selected is not None:
             self.edit_annot(self._selected)
 
-    # -- highlight tool -----------------------------------------------------
+    # -- highlight & strikethrough tools ------------------------------------
 
     def set_highlight_color(self, color: str) -> None:
         self.highlight_color = color
+
+    def set_strikethrough_color(self, color: str) -> None:
+        self.strikethrough_color = color
+
+    def set_strikeout_color(self, color: str) -> None:
+        self.strikethrough_color = color
+
+    @property
+    def strikeout_color(self) -> str:
+        return self.strikethrough_color
+
+    @strikeout_color.setter
+    def strikeout_color(self, color: str) -> None:
+        self.strikethrough_color = color
 
     def _clamp_to_page(self, item: PageItem, point: QPointF) -> QPointF:
         page = item.boundingRect()
@@ -1119,7 +1149,10 @@ class PdfView(QGraphicsView):
         if pno is not None and 0 <= pno < len(self._items):
             self._items[pno].update()
         if commit and pno is not None and rects:
-            self.highlightRequested.emit(pno, rects)
+            if self._tool is Tool.STRIKETHROUGH:
+                self.strikethroughRequested.emit(pno, rects)
+            else:
+                self.highlightRequested.emit(pno, rects)
 
     # -- events -------------------------------------------------------------
 
@@ -1156,7 +1189,7 @@ class PdfView(QGraphicsView):
                 if self.begin_page_text(item, page_point):
                     event.accept()
                     return
-        elif self._tool is Tool.HIGHLIGHT:
+        elif self._tool in (Tool.HIGHLIGHT, Tool.STRIKETHROUGH):
             if item is not None:
                 self._hl_page = item.pno
                 self._hl_start = self._clamp_to_page(
