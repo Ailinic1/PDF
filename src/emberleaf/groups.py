@@ -39,8 +39,8 @@ GROUP_COLORS = {
     "orange": "#ffb74d",
     "grey": "#b0a69a",
 }
-#: Lettering on a chip, the same dark brown the accent buttons use.
-CHIP_TEXT = "#2b1a10"
+#: Dark lettering on the colored group chips.
+CHIP_TEXT = "#202020"
 #: Height of a chip, and the diameter of the dot an unnamed, open group shows.
 CHIP_HEIGHT = 18
 DOT = 12

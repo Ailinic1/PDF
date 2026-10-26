@@ -20,7 +20,7 @@ echo "==> generating the sample document"
 "$PY" scripts/make_sample_pdf.py tests/out/sample.pdf >/dev/null
 
 FAILED=0
-for test in tests/smoke_viewer.py tests/test_state_memory.py tests/test_text_tool.py \
+for test in tests/test_theme.py tests/smoke_viewer.py tests/test_state_memory.py tests/test_text_tool.py \
             tests/test_textbox_editing.py tests/test_inline_editing.py \
             tests/test_tabs.py tests/test_tab_groups.py tests/test_page_text.py \
             tests/test_page_text_styles.py \

@@ -969,7 +969,7 @@ class PdfView(QGraphicsView):
             return
         live = self._drag_rect or self._rect_of(selected)
         accent = QColor(self.colors["accent"])
-        amber = QColor(self.colors["accent2"])
+        accent2 = QColor(self.colors["accent2"])
         scale = 1.0 / max(self._zoom, 0.01)
 
         painter.save()
@@ -991,7 +991,7 @@ class PdfView(QGraphicsView):
         edge = QPen(QColor(self.colors["base"]))
         edge.setCosmetic(True)
         painter.setPen(edge)
-        painter.setBrush(amber)
+        painter.setBrush(accent2)
         for point in handle_points(live).values():
             painter.drawRect(
                 QRectF(point.x() - size / 2, point.y() - size / 2, size, size)

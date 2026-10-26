@@ -500,7 +500,9 @@ class InlineTextItem(QGraphicsTextItem):
         if cursor.hasSelection():
             selection = QAbstractTextDocumentLayout.Selection()
             selection.cursor = cursor
-            selection.format.setBackground(QColor(255, 111, 0, 90))
+            background = QGuiApplication.palette().color(QPalette.ColorRole.Highlight)
+            background.setAlpha(90)
+            selection.format.setBackground(background)
             if not self._styles:
                 selection.format.setForeground(self._color)
             context.selections = [selection]
@@ -547,7 +549,8 @@ class InlineTextItem(QGraphicsTextItem):
         if not cursor.hasSelection():
             return
         start, end = cursor.selectionStart(), cursor.selectionEnd()
-        colour = QColor(255, 111, 0, 90)
+        colour = QGuiApplication.palette().color(QPalette.ColorRole.Highlight)
+        colour.setAlpha(90)
         for index, (block, line, origin) in enumerate(self._lines()):
             if index not in self._kept:
                 continue

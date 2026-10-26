@@ -50,15 +50,15 @@ QToolButton:hover {
 
 QToolButton:pressed {
     background: @accent;
-    color: #2b1a10;
+    color: #202020;
 }
 
-/* The armed annotation tool glows in the icon's ember orange. */
+/* The armed annotation tool stands out in the neutral gray accent. */
 QToolButton:checked {
     background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
                                 stop:0 @accent_hi, stop:1 @accent);
     border-color: @accent2;
-    color: #2b1a10;
+    color: #202020;
     font-weight: bold;
 }
 
@@ -90,7 +90,7 @@ QComboBox, QSpinBox, QDoubleSpinBox, QLineEdit, QPlainTextEdit, QTextEdit {
     border-radius: 5px;
     padding: 3px 6px;
     selection-background-color: @accent;
-    selection-color: #2b1a10;
+    selection-color: #202020;
 }
 
 QComboBox:hover, QSpinBox:hover, QDoubleSpinBox:hover, QLineEdit:hover {
@@ -123,7 +123,7 @@ QComboBox QAbstractItemView {
     color: @text;
     border: 1px solid @border;
     selection-background-color: @accent;
-    selection-color: #2b1a10;
+    selection-color: #202020;
     outline: none;
 }
 
@@ -165,19 +165,19 @@ QPushButton {
 
 QPushButton:hover {
     background: @accent_hi;
-    color: #2b1a10;
+    color: #202020;
     border-color: @accent2;
 }
 
 QPushButton:pressed {
     background: @accent;
-    color: #2b1a10;
+    color: #202020;
 }
 
 QPushButton:default {
     background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
                                 stop:0 @accent_hi, stop:1 @accent);
-    color: #2b1a10;
+    color: #202020;
     border-color: @accent2;
     font-weight: bold;
 }
@@ -198,7 +198,7 @@ QMenu::item {
 
 QMenu::item:selected {
     background: @accent;
-    color: #2b1a10;
+    color: #202020;
 }
 
 QMenu::item:disabled {
@@ -317,7 +317,7 @@ QPushButton#groupEditorItem {
 
 QPushButton#groupEditorItem:hover {
     background: @accent;
-    color: #2b1a10;
+    color: #202020;
 }
 
 /* ---- empty state ------------------------------------------------------- */
@@ -451,7 +451,7 @@ QTreeWidget#chapterTree::item:hover {
 /* The chapter you are currently reading, tracked as you scroll. */
 QTreeWidget#chapterTree::item:selected {
     background: @accent;
-    color: #2b1a10;
+    color: #202020;
     font-weight: bold;
 }
 

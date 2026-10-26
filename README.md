@@ -1,7 +1,7 @@
 # Emberleaf
 
 > **Emberleaf** — *ember* for the glowing amber shards in its icon, *leaf* for a page of
-> paper: a fast, warm-toned PDF reader and annotation editor that stays out of your way.
+> paper: a fast, gray-toned PDF reader and annotation editor that stays out of your way.
 
 A lightweight desktop PDF editor for Linux (built and tested on Linux Mint / Cinnamon),
 inspired by PDF-XChange Editor. It prioritises speed and a small footprint over
@@ -84,8 +84,8 @@ annotations** that any other viewer can read.
   original in flight.
 - **Undo/redo** for every annotation action, and for text edits — which restore the
   page's content stream verbatim rather than typesetting the old words again.
-- **Warm themes.** Dark and light palettes both taken from the application icon, applied
-  through a Qt stylesheet so the whole app feels like one piece.
+- **Gray themes.** Dark and light neutral-gray palettes, applied through a Qt stylesheet
+  so the whole app feels like one piece.
 
 ## Requirements
 

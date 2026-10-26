@@ -183,8 +183,8 @@ class DocumentTabs(QTabWidget):
         # Qt's own close button is drawn by the style and disappears under a
         # stylesheet, so each tab gets one Emberleaf draws itself.
         self.setTabsClosable(False)
-        self._close_color = "#c9a980"
-        self.accent = "#ff6f00"
+        self._close_color = "#b0b0b0"
+        self.accent = "#858585"
         self.groups: list[TabGroup] = []
         #: The tab under the pointer when a drag on the strip began, and the order then.
         self._pressed: DocumentTab | None = None

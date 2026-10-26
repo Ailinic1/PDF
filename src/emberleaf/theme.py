@@ -1,4 +1,4 @@
-"""Emberleaf's warm palette, derived from the ember-shard application icon."""
+"""Emberleaf's neutral gray palettes."""
 
 from __future__ import annotations
 
@@ -13,37 +13,37 @@ log = logging.getLogger(__name__)
 
 #: Palette keys shared by both themes so widgets can be styled uniformly.
 DARK = {
-    "window": "#1d120a",
-    "base": "#2b1a10",
-    "surface": "#33200f",
-    "surface_alt": "#4a2c17",
-    "border": "#5d3a1e",
-    "text": "#fff3d6",
-    "text_dim": "#c9a980",
-    "accent": "#ff6f00",
-    "accent_hi": "#ff8f00",
-    "accent2": "#ffd54f",
-    "accent2_hi": "#ffca28",
-    "canvas": "#150c06",
-    "page": "#fffdf7",
-    "page_edge": "#6b421f",
+    "window": "#202020",
+    "base": "#292929",
+    "surface": "#303030",
+    "surface_alt": "#3a3a3a",
+    "border": "#4b4b4b",
+    "text": "#f2f2f2",
+    "text_dim": "#b0b0b0",
+    "accent": "#858585",
+    "accent_hi": "#a0a0a0",
+    "accent2": "#c5c5c5",
+    "accent2_hi": "#dedede",
+    "canvas": "#171717",
+    "page": "#fdfdfd",
+    "page_edge": "#666666",
 }
 
 LIGHT = {
-    "window": "#fdf6e8",
-    "base": "#fffdf7",
-    "surface": "#f7ead2",
-    "surface_alt": "#efdcbc",
-    "border": "#d9bf96",
-    "text": "#3a2412",
-    "text_dim": "#7d5c3a",
-    "accent": "#ff6f00",
-    "accent_hi": "#ff8f00",
-    "accent2": "#ffca28",
-    "accent2_hi": "#ffb300",
-    "canvas": "#e8d7ba",
+    "window": "#f1f1f1",
+    "base": "#fafafa",
+    "surface": "#ededed",
+    "surface_alt": "#dedede",
+    "border": "#c5c5c5",
+    "text": "#242424",
+    "text_dim": "#666666",
+    "accent": "#a9a9a9",
+    "accent_hi": "#969696",
+    "accent2": "#707070",
+    "accent2_hi": "#555555",
+    "canvas": "#dedede",
     "page": "#ffffff",
-    "page_edge": "#b9976c",
+    "page_edge": "#888888",
 }
 
 PALETTES = {"dark": DARK, "light": LIGHT}
@@ -77,7 +77,7 @@ QSS_FILE = "emberleaf.qss"
 
 _FALLBACK_QSS = """
 QWidget { background: @window; color: @text; }
-QToolButton:checked { background: @accent; color: #2b1a10; }
+QToolButton:checked { background: @accent; color: #202020; }
 QGraphicsView { background: @canvas; border: none; }
 """
 
@@ -112,7 +112,7 @@ def apply_theme(app, name: str) -> dict[str, str]:
     """Apply a theme to the whole application; returns the palette used.
 
     A ``QPalette`` is set alongside the stylesheet so widgets Qt draws natively (file
-    dialogs, colour dialogs) follow the warm palette too instead of falling back to a
+    dialogs, colour dialogs) follow the gray palette too instead of falling back to a
     cold Fusion grey.
     """
     colors = palette(name)
@@ -133,7 +133,7 @@ def _qpalette(colors: dict[str, str]) -> QPalette:
     result.setColor(role.Button, QColor(colors["surface_alt"]))
     result.setColor(role.ButtonText, QColor(colors["text"]))
     result.setColor(role.Highlight, QColor(colors["accent"]))
-    result.setColor(role.HighlightedText, QColor("#2b1a10"))
+    result.setColor(role.HighlightedText, QColor("#202020"))
     result.setColor(role.Link, QColor(colors["accent2"]))
     result.setColor(role.ToolTipBase, QColor(colors["surface_alt"]))
     result.setColor(role.ToolTipText, QColor(colors["text"]))

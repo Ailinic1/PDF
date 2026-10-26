@@ -81,7 +81,7 @@ Depends: libc6 (>= $GLIBC), libx11-6, libgl1, libegl1, libfontconfig1, libxkbcom
 Recommends: fontconfig, fonts-liberation, fonts-crosextra-carlito, fonts-crosextra-caladea
 Maintainer: Emberleaf contributors <emberleaf@users.noreply.github.com>
 Homepage: https://github.com/Ailinic1/PDF
-Description: fast, warm-toned PDF reader and annotation editor
+Description: fast, gray-toned PDF reader and annotation editor
  Emberleaf is a lightweight PDF viewer and editor for the Linux desktop. Open
  several documents as tabs in one window, find text with Ctrl+F, highlight,
  add text boxes and edit the PDF's own text. Annotations are saved as real

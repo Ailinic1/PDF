@@ -2,7 +2,7 @@
 
 The counts are checked against MuPDF's own search, a phrase that wraps onto the next
 line has to come back as one match covering both lines, and the current hit has to be
-visibly on screen, in the ember orange, where the reader can see it.
+visibly on screen in the current gray theme.
 """
 from __future__ import annotations
 
@@ -46,14 +46,17 @@ def search(win, text: str) -> None:
     settle(win)
 
 
-def orange_pixels(win) -> int:
-    image = win.view.viewport().grab().toImage()
+def changed_gray_pixels(before, after) -> int:
     count = 0
-    for y in range(0, image.height(), 2):
-        for x in range(0, image.width(), 2):
-            color = image.pixelColor(x, y)
-            # Ember orange, and not the paler amber of the real highlight added below.
-            if color.red() > 220 and 90 < color.green() < 170 and color.blue() < 90:
+    for y in range(0, before.height(), 2):
+        for x in range(0, before.width(), 2):
+            previous = before.pixelColor(x, y)
+            color = after.pixelColor(x, y)
+            if (
+                previous != color
+                and color.red() == color.green() == color.blue()
+                and 50 < color.red() < 245
+            ):
                 count += 1
     return count
 
@@ -112,6 +115,9 @@ def main() -> int:
     win.act_select.setChecked(True)
 
     # --- 3. counts agree with MuPDF, and the first hit is selected -----------
+    win.find_bar.field.clear()
+    settle(win)
+    before_search = view.viewport().grab().toImage()
     search(win, "Emberleaf")
     expected = mupdf_count(sample, "Emberleaf")
     assert expected > 5, expected
@@ -119,7 +125,10 @@ def main() -> int:
     assert win.find_bar.status.text() == f"1 of {expected}", win.find_bar.status.text()
     assert win._find_current == win.search.matches[0]
     assert view._search_hits, "the canvas should be showing the hits"
-    assert orange_pixels(win) > 20, "the current hit should be drawn in ember orange"
+    after_search = view.viewport().grab().toImage()
+    assert changed_gray_pixels(before_search, after_search) > 20, (
+        "the current hit should be visible in the gray theme"
+    )
 
     # Case folding is on by default, and Match case turns it off.
     search(win, "emberleaf")
@@ -213,7 +222,7 @@ def main() -> int:
     spin(50)
     assert not win.find_bar.isVisible()
     assert not sample_tab.view._search_hits, "closing the bar should clear the hits"
-    assert orange_pixels(win) == 0, "no find colour should be left on the page"
+    assert not win.view._search_hits, "no find highlight should remain on the page"
 
     # F3 with the bar closed brings it back, query intact.
     win.find_next()

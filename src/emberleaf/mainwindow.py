@@ -393,7 +393,7 @@ class MainWindow(QMainWindow):
         self.act_theme = QAction("Light theme", self)
         self.act_theme.setCheckable(True)
         self.act_theme.setShortcut(QKeySequence("Ctrl+Shift+L"))
-        self.act_theme.setToolTip("Switch between the warm dark and light themes")
+        self.act_theme.setToolTip("Switch between the dark and light gray themes")
         self.act_theme.toggled.connect(self._on_theme_toggled)
 
         self.act_about = QAction("About Emberleaf", self)
