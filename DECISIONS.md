@@ -124,6 +124,36 @@ non-interactively.
   proofreader red `#d32f2f`). It is armed via single-key accelerator `K` (as well as
   `Shift+S`, `X`, and `Alt+S`) and disarms with `Escape` or picking another tool.
 
+## Printing
+
+- **One dialog, not Qt's two.** `QPrintPreviewDialog` and `QPrintDialog` split preview
+  and settings across two windows and know nothing of n-up, scaling or annotations.
+  Emberleaf's own dialog puts every setting beside the preview, and *Page setup...* still
+  reaches the platform dialog for anything printer-specific.
+- **Pages are rasterised by MuPDF**, at the chosen quality (150/300/600 dpi, never finer
+  than the device), the same way the canvas draws them. Qt cannot paint PDF vectors, so
+  this is the only route that prints exactly what the reader sees, annotations and
+  unsaved edits included. A raster is capped at 48 megapixels so a huge custom scale
+  cannot exhaust memory.
+- **The preview and the printer share one painting function** (`PrintJob.paint_sheet`)
+  and the preview reads its paper and margins back from the configured `QPrinter`, so
+  what is shown is what comes out, hardware margins included.
+- **The preview renders only the sheet on screen**, unlike `QPrintPreviewWidget`, which
+  paints every page up front; a 500-page document opens the dialog as fast as a short one.
+- **Automatic orientation** follows the first page printed and the pages-per-sheet grid,
+  choosing the paper orientation that prints that page largest *without* turning it.
+  Auto-rotate then turns any individual page that fits better the other way.
+- **Copies are written out by hand** when the device cannot make them (a PDF file), in
+  collated or uncollated order; a CUPS printer is simply told the count.
+- **Layout settings are remembered, job settings are not.** Printer, paper, scaling,
+  pages per sheet, quality and so on persist in the state store; the page range, copies,
+  odd/even and reverse order reset each time, because a remembered "odd pages only"
+  would silently waste paper.
+- **An open text box is put down before printing** (as Escape would), so it prints with
+  what it holds. An unfinished edit to the page's own text is left alone - it has not
+  been applied - so the page prints as it was.
+- **Printing over the document itself is refused** when the PDF-file printer points at it.
+
 ## Theming
 
 - **One QSS template, two palettes.** `resources/theme/emberleaf.qss` uses `@key`

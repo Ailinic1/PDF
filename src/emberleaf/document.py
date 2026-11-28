@@ -380,6 +380,21 @@ class PdfDocument:
             pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False, annots=True)
         return pix.samples, pix.width, pix.height, pix.stride
 
+    def render_for_print(
+        self, pno: int, zoom: float, annots: bool = True, gray: bool = False
+    ) -> tuple[bytes, int, int, int, bool]:
+        """Rasterise a page for printing: ``(samples, width, height, stride, gray)``.
+
+        ``annots=False`` leaves annotations out; ``gray`` renders one 8-bit channel.
+        """
+        matrix = pymupdf.Matrix(zoom, zoom)
+        colorspace = pymupdf.csGRAY if gray else pymupdf.csRGB
+        with self.lock:
+            pix = self.doc[pno].get_pixmap(
+                matrix=matrix, colorspace=colorspace, alpha=False, annots=annots
+            )
+        return pix.samples, pix.width, pix.height, pix.stride, gray
+
     @property
     def closed(self) -> bool:
         with self.lock:

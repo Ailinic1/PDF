@@ -43,6 +43,8 @@ from .db import StateStore, ViewState
 from .document import FREETEXT_FONTS, PasswordRequired, PdfDocument, PdfError, pymupdf
 from .findbar import FindBar
 from .pdffont import register_base14
+from .printing import PDF_PRINTER, PrintDialog, PrintSettings
+from .printing import SETTINGS_KEY as PRINT_SETTINGS_KEY
 from .search import DocumentSearch, Match
 from .suite import EditingSuite
 from .groups import TabGroup
@@ -228,6 +230,22 @@ class MainWindow(QMainWindow):
         self.act_save_as = QAction("Save as...", self)
         self.act_save_as.setShortcut(QKeySequence.StandardKey.SaveAs)
         self.act_save_as.triggered.connect(self.save_as)
+
+        self.act_print = QAction("Print", self)
+        self.act_print.setShortcut(QKeySequence.StandardKey.Print)
+        self.act_print.setToolTip("Print with a preview and every print setting (Ctrl+P)")
+        self.act_print.triggered.connect(lambda _checked=False: self.print_document())
+        self.addAction(self.act_print)
+
+        self.act_print_current = QAction("Print current page...", self)
+        self.act_print_current.triggered.connect(
+            lambda _checked=False: self.print_document(pages="current")
+        )
+
+        self.act_print_pdf = QAction("Print to PDF file...", self)
+        self.act_print_pdf.triggered.connect(
+            lambda _checked=False: self.print_document(to_pdf=True)
+        )
 
         self.act_undo = QAction("Undo", self)
         self.act_undo.setShortcut(QKeySequence.StandardKey.Undo)
@@ -428,6 +446,18 @@ class MainWindow(QMainWindow):
         bar.addWidget(recent_button)
 
         bar.addAction(self.act_save)
+
+        self.print_menu = QMenu("Print", self)
+        self.print_menu.addAction(self.act_print)
+        self.print_menu.addAction(self.act_print_current)
+        self.print_menu.addAction(self.act_print_pdf)
+        self.print_button = QToolButton(self)
+        self.print_button.setDefaultAction(self.act_print)
+        self.print_button.setMenu(self.print_menu)
+        self.print_button.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        self.print_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        bar.addWidget(self.print_button)
+
         bar.addSeparator()
         bar.addAction(self.act_zoom_out)
 
@@ -1475,6 +1505,50 @@ class MainWindow(QMainWindow):
         self.act_undo.setText(stack.undo_label if stack is not None else "Undo")
         self.act_redo.setText(stack.redo_label if stack is not None else "Redo")
 
+    # -- printing -----------------------------------------------------------
+
+    def print_document(
+        self, pages: str | None = None, to_pdf: bool = False, exec_dialog: bool = True
+    ) -> PrintDialog | None:
+        """Open the print dialog for the document in front.
+
+        ``pages="current"`` starts on just the page being read, and ``to_pdf`` picks
+        the PDF-file printer. The settings last used are restored, and remembered
+        again when the job is sent. With ``exec_dialog=False`` the dialog is built
+        and returned without being shown, which is what the tests drive.
+        """
+        tab = self.tab
+        if tab is None or tab.doc is None:
+            return None
+        view = tab.view
+        # A text box still being typed into prints with what it holds, as Escape
+        # would leave it. An edit to the page's own text is left open: it has not
+        # been applied yet, so the page prints as it was.
+        if view.text_editor_active and not view.editing_page_text:
+            view.put_down_text()
+        settings = PrintSettings.from_json(self.store.get_setting(PRINT_SETTINGS_KEY))
+        if pages is not None:
+            settings.pages = pages
+        if to_pdf:
+            settings.printer = PDF_PRINTER
+        dialog = PrintDialog(tab.doc, view.current_page, settings, self)
+        dialog.accepted.connect(lambda: self._on_printed(dialog))
+        if exec_dialog:
+            dialog.exec()
+            dialog.deleteLater()
+        return dialog
+
+    def _on_printed(self, dialog: PrintDialog) -> None:
+        settings = dialog.settings
+        self.store.set_setting(PRINT_SETTINGS_KEY, settings.to_json())
+        job = dialog.job
+        sheets = job.sheet_count if job is not None else 0
+        if settings.printer == PDF_PRINTER:
+            where = dialog.file_edit.text().strip()
+            self.status_right.setText(f"Printed {sheets} sheet(s) to {where}")
+        else:
+            self.status_right.setText(f"Sent {sheets} sheet(s) to the printer")
+
     # -- saving -------------------------------------------------------------
 
     @Slot()
@@ -1576,6 +1650,9 @@ class MainWindow(QMainWindow):
         for action in (self.act_next_tab, self.act_prev_tab):
             action.setEnabled(len(self.tabs.reachable()) > 1)
         self.act_save_as.setEnabled(has_doc)
+        for action in (self.act_print, self.act_print_current, self.act_print_pdf):
+            action.setEnabled(has_doc)
+        self.print_button.setEnabled(has_doc)
         self.act_text.setEnabled(has_doc)
         self.act_edit_text.setEnabled(has_doc)
         self.act_highlight.setEnabled(has_doc)

@@ -83,6 +83,18 @@ fast and small: one Python package on top of MuPDF and Qt.
   so they stay readable everywhere. Editing the page's own text rules that out, so the
   file is rewritten — via a temporary file that is moved into place, never over the
   original in flight.
+- **Print with `Ctrl+P`** (or *Print* on the toolbar; its arrow also offers *Print
+  current page* and *Print to PDF file*). One dialog holds every setting beside a live
+  preview of each sheet of paper exactly as it will come out: printer (any CUPS printer,
+  or a PDF file), copies and collation; all pages, the current page or a range such as
+  `1-3, 5, 8-`, odd or even pages only, reverse order; paper size, automatic, portrait or
+  landscape orientation, one- or two-sided, margins; fit to the printable area, shrink
+  oversized pages, actual size or a custom scale; 1, 2, 4, 6, 9 or 16 pages per sheet in
+  either order, with optional page borders; auto-rotate and centring; colour or
+  greyscale, draft/normal/high quality; and whether annotations print. *Page setup...*
+  opens the system dialog for anything printer-specific. The preview renders only the
+  sheet on screen, so a long document opens the dialog at once, and the layout settings
+  you last used come back the next time.
 - **Undo/redo** for every annotation action, and for text edits — which restore the
   page's content stream verbatim rather than typesetting the old words again.
 - **Gray themes.** Dark and light neutral-gray palettes, applied through a Qt stylesheet
@@ -249,6 +261,8 @@ To remove everything:
 | `Shift+Enter` / `Shift+F3` / `Ctrl+Shift+G` | Previous match |
 | `Esc` (in the find bar) | Close the find bar |
 | `Ctrl+S` / `Ctrl+Shift+S` | Save / Save as |
+| `Ctrl+P` | Print, with preview and settings |
+| `PgUp` / `PgDn` (in the print dialog) | Previous / next sheet in the preview |
 | `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / Redo |
 | `S` / `T` / `E` / `H` | Select / Text / Edit text / Highlight tool |
 | `U` / `R` / `O` / `L` / `A` / `P` / `N` / `F` | Underline / Rectangle / Ellipse / Line / Arrow / Pen / Note / Fill form tool |
@@ -299,7 +313,10 @@ a subset font topped up from the installed copy and cut back down on save), find
 stepping and wrapping, following tabs), highlighting a generated two-column article
 (every paragraph in either column exactly, a drag across the gutter, a margin stamp, a
 sidebar and a table), single-instance hand-off (real launches as
-separate processes, several at once, and recovery after the running copy is killed), and —
+separate processes, several at once, and recovery after the running copy is killed),
+printing (every layout option sent to a PDF file and read back: page count, paper size
+and orientation, which pages landed on which sheet, copies, greyscale and annotations
+on or off), and —
 importantly — an
 **interoperability test** that renders the saved annotations
 with poppler's `pdftoppm`, the same engine Xreader and evince use, and asserts the ink
@@ -326,6 +343,7 @@ src/emberleaf/      application package
   groups.py         tab groups: the chip and its editor
   search.py         Ctrl+F: per-page text index and the incremental search
   findbar.py        the find bar
+  printing.py       Ctrl+P: print settings, sheet layout, live preview, the print job
   viewer.py         the page canvas and the pointer tools
   render.py         threaded rasteriser + bitmap cache
   document.py       PyMuPDF wrapper: rendering, text geometry, annotations, saving

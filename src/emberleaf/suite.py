@@ -185,7 +185,7 @@ class EditingSuite(QObject):
         self.act_export_images = a("Export pages as pictures...", self.export_page_images)
         self.act_export_text = a("Export text...", self.export_text)
         self.act_extract_images = a("Save embedded pictures...", self.extract_embedded_images)
-        self.act_print = a("Print...", self.print_document, "Ctrl+P", "Print the document (Ctrl+P)")
+        self.act_print = a("Print...", self.print_document, "", "Print the document (Ctrl+P)")
         self.act_properties = a("Document properties...", self.edit_metadata)
         # Pages
         self.act_rotate_right = a("Rotate right", lambda: self.rotate(90), "Ctrl+R", "Turn the page clockwise (Ctrl+R)")
@@ -1372,18 +1372,12 @@ class EditingSuite(QObject):
     # -- printing ----------------------------------------------------------------------
 
     def print_document(self, printer=None) -> bool:
-        from PySide6.QtPrintSupport import QPrintDialog, QPrinter
-
         doc = self.doc
         if doc is None:
             return False
         if printer is None:
-            printer = QPrinter(QPrinter.PrinterMode.HighResolution)
-            printer.setDocName(doc.display_name)
-            dialog = QPrintDialog(printer, self.w)
-            dialog.setMinMax(1, doc.page_count)
-            if dialog.exec() != dialog.DialogCode.Accepted:
-                return False
+            dialog = self.w.print_document()
+            return dialog is not None and bool(dialog.result())
         return print_pages(doc, printer)
 
     # -- small helpers -------------------------------------------------------------------
