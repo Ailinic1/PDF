@@ -36,7 +36,15 @@ def _absolute(target: str) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = _parse_args(list(sys.argv[1:] if argv is None else argv))
+    argv = list(sys.argv[1:] if argv is None else argv)
+    from .cli import is_command
+
+    if is_command(argv):
+        # "emberleaf merge ...": the document tools, with no window.
+        from .cli import run
+
+        return run(argv)
+    args = _parse_args(argv)
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(levelname)s %(name)s: %(message)s",

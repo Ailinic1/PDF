@@ -40,10 +40,11 @@ from .commands import (
 from .chapters import ChaptersPanel
 from .config import icon_path
 from .db import StateStore, ViewState
-from .document import FREETEXT_FONTS, PdfDocument, PdfError, pymupdf
+from .document import FREETEXT_FONTS, PasswordRequired, PdfDocument, PdfError, pymupdf
 from .findbar import FindBar
 from .pdffont import register_base14
 from .search import DocumentSearch, Match
+from .suite import EditingSuite
 from .groups import TabGroup
 from .tabs import DocumentTab, DocumentTabs, Workspace
 from .textedit import EditFont
@@ -107,6 +108,8 @@ class MainWindow(QMainWindow):
         self._build_toolbar()
         self._build_statusbar()
         self._build_chapters()
+        #: Menus, drawing tools, the pages dock and every whole-document command.
+        self.suite = EditingSuite(self)
         self.apply_theme(self.store.get_setting("theme", "dark") or "dark")
 
         self.chapters.navigate.connect(self._on_chapter_activated)
@@ -181,6 +184,7 @@ class MainWindow(QMainWindow):
         view.annotDeleteRequested.connect(active(tab, self._on_annot_delete_requested))
         tab.undo_stack.pageDirty.connect(active(tab, self._on_page_dirty))
         tab.undo_stack.changed.connect(active(tab, self._update_undo_actions))
+        self.suite.connect_tab(tab)
         # The chapter scan has to land even when its tab is in the background, so the
         # panel is right the moment that tab comes forward.
         tab.chapter_finder.ready.connect(
@@ -581,7 +585,9 @@ class MainWindow(QMainWindow):
             return True
 
         try:
-            doc = PdfDocument(path)
+            doc = self._open_document(path)
+            if doc is None:
+                return False
         except PdfError as exc:
             QMessageBox.critical(self, APP_NAME, f"Could not open {path.name}:\n{exc}")
             return False
@@ -604,6 +610,24 @@ class MainWindow(QMainWindow):
         if tab is self.tab:
             self.status_file.setText(str(path))
         return True
+
+    def _open_document(self, path: Path) -> PdfDocument | None:
+        """Open ``path``, asking for its password if it has one. None if the user gives up."""
+        try:
+            return PdfDocument(path)
+        except PasswordRequired:
+            pass
+        wrong = False
+        for _attempt in range(3):
+            password = self.suite.ask_password(path.name, wrong)
+            if password is None:
+                return None
+            try:
+                return PdfDocument(path, password=password)
+            except PasswordRequired:
+                wrong = True
+        QMessageBox.warning(self, APP_NAME, f"Could not unlock {path.name}.")
+        return None
 
     def open_files(self, paths: list[str | Path]) -> int:
         """Open several documents, one tab each; the first is the one left in front."""
@@ -685,6 +709,7 @@ class MainWindow(QMainWindow):
         self.workspace.refresh()
         self._update_title()
         self._update_enabled()
+        self.suite.on_tab_changed(tab)
         if tab is None or tab.doc is None:
             self.chapters.clear()
             self.status_file.setText("No document")
@@ -1193,6 +1218,9 @@ class MainWindow(QMainWindow):
         elif checked in (self.act_strikethrough, getattr(self, "act_strikeout", None)):
             view.set_tool(Tool.STRIKETHROUGH)
             self.status_right.setText("Strikethrough tool: drag across text to strike it out")
+        elif self.suite.tool_for(checked) is not None:
+            view.set_tool(self.suite.tool_for(checked))
+            self.status_right.setText(self.suite.tool_hint(checked))
         else:
             view.set_tool(Tool.SELECT)
             self.status_right.setText("")
@@ -1392,14 +1420,40 @@ class MainWindow(QMainWindow):
         view = self.view
         if view is None:
             return
-        view.invalidate_page(pno)
-        view.refresh_selection()
-        if self.find_bar.isVisible() and self._find_tab is self.tab:
-            # Editing the page's text can add or remove hits on it.
-            self.search.refresh_page(pno)
+        if pno < 0:
+            self._on_document_restructured()
+        else:
+            view.invalidate_page(pno)
+            view.refresh_selection()
+            if self.find_bar.isVisible() and self._find_tab is self.tab:
+                # Editing the page's text can add or remove hits on it.
+                self.search.refresh_page(pno)
+        self.suite.on_document_changed(pno)
         self._update_title()
         self._refresh_tab_title()
         self._update_enabled()
+
+    def _on_document_restructured(self) -> None:
+        """Pages were added, removed, reordered or turned: rebuild the canvas around them."""
+        tab = self.tab
+        if tab is None or tab.doc is None:
+            return
+        current = tab.view.current_page
+        tab.view.clear_selection()
+        tab.renderer.invalidate()
+        tab.view.rebuild_scene()
+        count = tab.doc.page_count
+        tab.view.goto_page(max(0, min(current, count - 1)))
+        self._suppress_sync = True
+        self.page_spin.setMaximum(max(1, count))
+        self.page_total.setText(f" / {count}")
+        self.page_spin.setValue(tab.view.current_page + 1)
+        self._suppress_sync = False
+        # Chapter page numbers and search hits may both have moved.
+        self.chapters.set_loading()
+        tab.chapter_finder.start(tab.doc)
+        if self.find_bar.isVisible() and self._find_tab is tab:
+            self._run_search()
 
     @Slot()
     def undo(self) -> None:
@@ -1543,6 +1597,7 @@ class MainWindow(QMainWindow):
             action.setEnabled(has_doc)
         self.zoom_box.setEnabled(has_doc)
         self.page_spin.setEnabled(has_doc)
+        self.suite.update_enabled(has_doc)
 
     def _sync_page_widgets(self, pno: int) -> None:
         self._suppress_sync = True

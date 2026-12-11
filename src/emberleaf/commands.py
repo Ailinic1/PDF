@@ -13,8 +13,9 @@ uses; a full rewrite may renumber objects, so the window clears the stack in tha
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
 
 from PySide6.QtCore import QObject, Signal
 
@@ -29,6 +30,11 @@ if TYPE_CHECKING:  # pragma: no cover
 log = logging.getLogger(__name__)
 
 UNDO_LIMIT = 120
+#: Whole-document snapshots are kept until they add up to this many bytes; older
+#: steps are then forgotten, so a long session on a big file cannot exhaust memory.
+SNAPSHOT_BUDGET = 400 * 1024 * 1024
+#: The ``pno`` of a command that changed the page list rather than one page.
+WHOLE_DOCUMENT = -1
 
 
 class AnnotRef:
@@ -240,6 +246,105 @@ class ReplacePageText:
             self.doc.set_page_state(self.pno, self.before)
 
 
+@dataclass
+class AddAnnot:
+    """Insert any annotation; undone by deleting it again.
+
+    ``create`` makes the annotation and returns its xref. It is called again on redo,
+    which gives the annotation a new object number - hence the shared :class:`AnnotRef`.
+    """
+
+    doc: "PdfDocument"
+    ref: AnnotRef
+    create: Callable[[], int]
+    label: str = "Add annotation"
+
+    @property
+    def pno(self) -> int:
+        return self.ref.pno
+
+    def do(self) -> None:
+        self.ref.xref = self.create()
+
+    def undo(self) -> None:
+        if self.ref.xref is not None:
+            self.doc.delete_annot(self.ref.pno, self.ref.xref)
+            self.ref.xref = None
+
+
+@dataclass
+class UpdateAnnotRect:
+    """Move or resize a shape, stamp, picture or note."""
+
+    doc: "PdfDocument"
+    ref: AnnotRef
+    before: "pymupdf.Rect"
+    after: "pymupdf.Rect"
+    label: str = "Move annotation"
+
+    @property
+    def pno(self) -> int:
+        return self.ref.pno
+
+    def do(self) -> None:
+        if self.ref.xref is not None:
+            self.doc.set_annot_rect(self.ref.pno, self.ref.xref, self.after)
+
+    def undo(self) -> None:
+        if self.ref.xref is not None:
+            self.doc.set_annot_rect(self.ref.pno, self.ref.xref, self.before)
+
+
+@dataclass
+class DocumentEdit:
+    """Any change at all, undone by putting the whole document back as it was.
+
+    Used for what cannot be reversed piece by piece: deleting, reordering or turning
+    pages, filling a form field, deleting someone else's annotation, stamping page
+    numbers. The snapshot keeps object numbers, so the commands below this one on the
+    stack still find their annotations once it is undone.
+
+    ``operation`` receives the live :class:`pymupdf.Document`. ``pno`` is the page to
+    redraw, or :data:`WHOLE_DOCUMENT` when the page list itself may have changed.
+    """
+
+    doc: "PdfDocument"
+    operation: Callable[[Any], Any]
+    label: str = "Edit document"
+    pno: int = WHOLE_DOCUMENT
+    before: bytes | None = None
+    after: bytes | None = None
+    #: What ``operation`` returned the first time, for the window to report.
+    result: Any = None
+    applied: bool = field(default=False, repr=False)
+
+    @property
+    def weight(self) -> int:
+        return len(self.before or b"") + len(self.after or b"")
+
+    def do(self) -> None:
+        if self.applied:
+            if self.after is not None:
+                self.doc.restore(self.after)
+            return
+        self.before = self.doc.snapshot()
+        try:
+            self.result = self.doc.apply(self.operation)
+        except Exception:
+            # Leave nothing half-done behind a failed edit.
+            self.doc.restore(self.before)
+            raise
+        self.applied = True
+
+    def undo(self) -> None:
+        if self.before is None:
+            return
+        if self.after is None:
+            # Taken lazily: most edits are never undone, and this halves their cost.
+            self.after = self.doc.snapshot()
+        self.doc.restore(self.before)
+
+
 class UndoStack(QObject):
     """A plain two-list undo stack; emits which page needs re-rendering."""
 
@@ -262,6 +367,7 @@ class UndoStack(QObject):
         del self._redo[:]
         if len(self._undo) > self._limit:
             del self._undo[0 : len(self._undo) - self._limit]
+        self._trim_snapshots()
         self.pageDirty.emit(command.pno)
         self.changed.emit()
 
@@ -282,6 +388,12 @@ class UndoStack(QObject):
         self._undo.append(command)
         self.pageDirty.emit(command.pno)
         self.changed.emit()
+
+    def _trim_snapshots(self) -> None:
+        """Forget the oldest steps once their document snapshots grow too large."""
+        total = sum(getattr(command, "weight", 0) for command in self._undo)
+        while self._undo and total > SNAPSHOT_BUDGET:
+            total -= getattr(self._undo.pop(0), "weight", 0)
 
     def clear(self) -> None:
         del self._undo[:]
