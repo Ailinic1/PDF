@@ -586,3 +586,41 @@ effect. Both are the same bug: there should only ever be one process.
 - **The package and `install.sh` use the same desktop-file ID**, so a default-handler
   choice made for one carries over to the other. The flip side is that a `~/.local` copy
   shadows the package, which `build_deb.sh` warns about.
+
+## The editing suite (1.3)
+
+- **One Qt-free module, `ops.py`, does every page and document operation**, and both the
+  window and the command line call it. That keeps the operations testable on their own
+  and means the CLI and the menus can never disagree about what "split by bookmarks" or
+  "page numbers" produce.
+- **Page edits are undone by whole-document snapshots.** Rotating, deleting, inserting
+  or reordering pages changes page numbers under every annotation command on the stack,
+  so these edits save the document's bytes (`tobytes(garbage=0)`, which keeps object
+  numbers) and undo puts them back. Snapshots are capped at 400 MB in total; the oldest
+  page edits fall off the undo stack first. Undo stays strictly last-in-first-out, so an
+  annotation command never runs against a page list it did not see.
+- **Pages are drawn unrotated and turned by the canvas.** The renderer applies the page's
+  derotation matrix and the page item carries the rotation, so a scene point maps to the
+  same unrotated PDF point whatever the page's `/Rotate`. Every tool works on a turned
+  page without its own maths, and a drawing lands where the pointer was.
+- **Rectangles and ellipses are deflated by half their border** when created and when
+  moved, because MuPDF grows the box by that much on every appearance update; without it
+  a shape crept outward each time it was nudged.
+- **Redaction is two steps**: marks first, then *Apply*, with a confirmation, because
+  applying removes the text for good. The Find-and-redact command marks every match so
+  the result can be checked before it is applied.
+- **Password-protected files keep their protection.** The password asked for on opening
+  is kept with the tab and used again on save; a copy without the password is a separate,
+  explicit command.
+- **A drawn signature is never stored on disk.** It lives in memory for the session, so a
+  shared machine never offers someone else's signature.
+- **Form filling follows other readers**: a click with the plain select tool fills a
+  field, as well as with the Fill form tool. PyMuPDF ignores an empty value, so clearing a
+  field writes an empty `/V` on the field that owns it.
+- **The command line is the same program.** `emberleaf merge ...` runs the CLI when the
+  first argument is a known command and not an existing file, so `emberleaf report.pdf`
+  still opens the window, and a file actually called `merge` still opens too.
+- **Known limits.** Text stamps and typed text boxes on a turned page are placed
+  correctly but drawn upright to the page, not to the screen. After a page edit the next
+  save rewrites the whole file instead of appending, and clears the undo history, because
+  an incremental save cannot follow a reordered page tree.

@@ -15,6 +15,7 @@ from PySide6.QtGui import QColor, QFont, QPainter, QPen, QTransform, QWheelEvent
 from PySide6.QtWidgets import QGraphicsItem, QGraphicsScene, QGraphicsView
 
 from .document import (
+    AnnotInfo,
     FONT_LABELS,
     FREETEXT_FONTS,
     LINE_FACTOR,
@@ -74,6 +75,26 @@ class Tool(Enum):
     STRIKETHROUGH = "strikethrough"
     #: Edit the words already in the PDF, as opposed to annotating over them.
     PAGE_TEXT = "page_text"
+    UNDERLINE = "underline"
+    SQUIGGLY = "squiggly"
+    RECT = "rect"
+    ELLIPSE = "ellipse"
+    LINE = "line"
+    ARROW = "arrow"
+    INK = "ink"
+    NOTE = "note"
+    STAMP = "stamp"
+    IMAGE = "image"
+    REDACT = "redact"
+    FORM = "form"
+
+
+#: Tools that drag across text and snap to the words underneath.
+TEXT_SWEEP_TOOLS = {Tool.HIGHLIGHT, Tool.STRIKETHROUGH, Tool.UNDERLINE, Tool.SQUIGGLY, Tool.REDACT}
+#: Tools that drag out a rectangle.
+BOX_TOOLS = {Tool.RECT, Tool.ELLIPSE, Tool.STAMP, Tool.IMAGE}
+#: Tools that drag a straight line.
+LINE_TOOLS = {Tool.LINE, Tool.ARROW}
 
 
 Tool.STRIKEOUT = Tool.STRIKETHROUGH
@@ -217,6 +238,26 @@ class PdfView(QGraphicsView):
     #: ``(page, block, new runs)`` after editing the page's own text.
     pageTextChanged = Signal(int, object, object)
     annotDeleteRequested = Signal(int, int)
+    #: ``(page, "underline" | "squiggly", rects)`` after a sweep with those tools.
+    markupRequested = Signal(int, str, list)
+    #: ``(page, rects)``: mark these for redaction.
+    redactRequested = Signal(int, list)
+    #: ``(page, "rect" | "ellipse" | "stamp" | "image", rect)`` after a box drag.
+    shapeRequested = Signal(int, str, QRectF)
+    #: ``(page, start, end, arrow)`` after a line drag.
+    lineRequested = Signal(int, QPointF, QPointF, bool)
+    #: ``(page, [[(x, y), ...]])``: one freehand stroke finished.
+    inkRequested = Signal(int, list)
+    #: ``(page, point)``: put a sticky note here.
+    noteRequested = Signal(int, QPointF)
+    #: ``(page, xref, global position)``: a form field was clicked with the form tool.
+    fieldActivated = Signal(int, int, QPointF)
+    #: ``(page, xref, global position)``: right-click on an annotation.
+    annotMenuRequested = Signal(int, int, QPointF)
+    #: ``(page, global position)``: right-click on a page, away from annotations.
+    pageMenuRequested = Signal(int, QPointF)
+    #: ``(page, xref)``: open a sticky note (or other annotation) to edit its text.
+    annotEditRequested = Signal(int, int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -238,6 +279,20 @@ class PdfView(QGraphicsView):
         self._hl_page: int | None = None
         self._hl_start = QPointF()
         self._hl_rects: list[QRectF] = []
+        self._hl_tool = Tool.HIGHLIGHT
+        #: Colour and width the drawing tools preview with.
+        self.draw_color = "#d32f2f"
+        self.draw_width = 2.0
+        #: A box or line being dragged out: page, start and current end, in page points.
+        self._shape_page: int | None = None
+        self._shape_start = QPointF()
+        self._shape_end = QPointF()
+        self._shape_origin = QPointF()
+        #: The freehand stroke being drawn.
+        self._ink_page: int | None = None
+        self._ink_points: list[QPointF] = []
+        #: Width over height of the picture the image tool is placing, to preview it.
+        self.image_aspect = 1.0
         self._tool = Tool.SELECT
         self._selected: TextAnnot | None = None
         self._drag_handle: Handle | None = None
@@ -302,10 +357,16 @@ class PdfView(QGraphicsView):
             return
 
         sizes = self._doc.page_sizes()
+        geometry = self._doc.page_geometry()
         content_width = max((w for w, _h in sizes), default=1.0)
         y = MARGIN
-        for pno, (width, height) in enumerate(sizes):
-            item = PageItem(pno, width, height, self)
+        for pno, ((width, height), (raw_w, raw_h, matrix)) in enumerate(zip(sizes, geometry)):
+            # The item works in the page's unrotated coordinates - the ones word boxes
+            # and annotations use - and is turned for display by the page's own
+            # rotation matrix, so tools never have to convert a click.
+            item = PageItem(pno, raw_w, raw_h, self)
+            if matrix != (1.0, 0.0, 0.0, 1.0, 0.0, 0.0):
+                item.setTransform(QTransform(*matrix))
             item.setPos(MARGIN + (content_width - width) / 2.0, y)
             scene.addItem(item)
             self._items.append(item)
@@ -395,7 +456,8 @@ class PdfView(QGraphicsView):
             self._fit_mode = "page"
             return
         item = self._items[min(self._current_page, len(self._items) - 1)]
-        rect = item.boundingRect()
+        # As seen, so a turned page is fitted the way round it is shown.
+        rect = item.mapRectToScene(item.boundingRect())
         scale = min(
             (self.viewport().width() - 2 * MARGIN) / rect.width(),
             (self.viewport().height() - 2 * MARGIN) / rect.height(),
@@ -495,10 +557,27 @@ class PdfView(QGraphicsView):
         self._paint_hover_block(painter, pno)
         self._paint_selection(painter, pno)
         self._paint_new_box(painter, pno)
+        self._paint_shape_preview(painter, pno)
         if pno != self._hl_page or not self._hl_rects:
             return
         painter.save()
-        if self._tool is Tool.STRIKETHROUGH:
+        if self._hl_tool in (Tool.UNDERLINE, Tool.SQUIGGLY, Tool.REDACT):
+            pen = QPen(QColor(self.draw_color if self._hl_tool is not Tool.REDACT else "#d32f2f"))
+            pen.setWidthF(1.2)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            for preview in self._hl_rects:
+                if self._hl_tool is Tool.REDACT:
+                    shade = QColor(0, 0, 0, 90)
+                    painter.fillRect(preview, shade)
+                    painter.drawRect(preview)
+                    continue
+                y = preview.bottom() - 0.5
+                if self._hl_tool is Tool.UNDERLINE:
+                    painter.drawLine(QPointF(preview.left(), y), QPointF(preview.right(), y))
+                else:
+                    _draw_squiggle(painter, preview.left(), preview.right(), y)
+        elif self._hl_tool is Tool.STRIKETHROUGH:
             pen = QPen(QColor(self.strikethrough_color))
             pen.setWidthF(1.5)
             painter.setPen(pen)
@@ -572,8 +651,11 @@ class PdfView(QGraphicsView):
     def set_tool(self, tool: Tool) -> None:
         # Picking up any tool puts down whatever was being typed.
         self.put_down_text()
-        if tool not in (Tool.HIGHLIGHT, Tool.STRIKETHROUGH):
+        if tool not in TEXT_SWEEP_TOOLS:
             self._end_highlight(commit=False)
+        self._shape_page = None
+        self._ink_page = None
+        self._ink_points = []
         if tool is not Tool.SELECT:
             self.clear_selection()
         if tool is not Tool.PAGE_TEXT:
@@ -585,11 +667,12 @@ class PdfView(QGraphicsView):
             self.viewport().setCursor(Qt.CursorShape.OpenHandCursor)
         else:
             self.setDragMode(QGraphicsView.DragMode.NoDrag)
-            cursor = (
-                Qt.CursorShape.IBeamCursor
-                if tool in (Tool.TEXT, Tool.PAGE_TEXT)
-                else Qt.CursorShape.CrossCursor
-            )
+            if tool in (Tool.TEXT, Tool.PAGE_TEXT):
+                cursor = Qt.CursorShape.IBeamCursor
+            elif tool is Tool.FORM:
+                cursor = Qt.CursorShape.PointingHandCursor
+            else:
+                cursor = Qt.CursorShape.CrossCursor
             self.viewport().setCursor(cursor)
 
     def page_item_at(self, viewport_pos) -> PageItem | None:
@@ -986,6 +1069,10 @@ class PdfView(QGraphicsView):
         painter.setPen(frame)
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawRect(live)
+        if not _movable(selected):
+            # Lines, ink and text markup are picked whole: a frame, but no grips.
+            painter.restore()
+            return
 
         size = HANDLE_PX * scale
         edge = QPen(QColor(self.colors["base"]))
@@ -1004,6 +1091,9 @@ class PdfView(QGraphicsView):
         wash = QColor(self.colors["accent2"])
         wash.setAlpha(38)
         painter.fillRect(live, wash)
+        if not isinstance(annot, TextAnnot):
+            painter.restore()
+            return
         font = QFont(qt_family(annot.fontname))
         font.setPointSizeF(max(annot.fontsize, 1.0) * 0.75)
         painter.setFont(font)
@@ -1041,7 +1131,22 @@ class PdfView(QGraphicsView):
 
     @property
     def selected_annot(self) -> TextAnnot | None:
+        """The selected text box, if what is selected is a text box."""
+        return self._selected if isinstance(self._selected, TextAnnot) else None
+
+    @property
+    def selected_any(self) -> "TextAnnot | AnnotInfo | None":
+        """Whatever annotation is selected: a text box, a shape, a stamp, a note..."""
         return self._selected
+
+    def _pick(self, pno: int, point: QPointF) -> "TextAnnot | AnnotInfo | None":
+        """The annotation a click lands on: a text box first, then anything else."""
+        if self._doc is None:
+            return None
+        annot = self._doc.text_annot_at(pno, _to_point(point))
+        if annot is not None:
+            return annot
+        return self._doc.annot_at(pno, _to_point(point))
 
     def select_annot(self, annot: TextAnnot | None) -> None:
         previous = self._selected
@@ -1062,7 +1167,10 @@ class PdfView(QGraphicsView):
         """Re-read the selected box from the document after it changed."""
         if self._selected is None or self._doc is None:
             return
-        current = self._doc.find_text_annot(self._selected.pno, self._selected.xref)
+        if isinstance(self._selected, TextAnnot):
+            current = self._doc.find_text_annot(self._selected.pno, self._selected.xref)
+        else:
+            current = self._doc.find_annot(self._selected.pno, self._selected.xref)
         self._selected = current
         if current is None:
             self.selectionChanged.emit(-1, -1)
@@ -1072,12 +1180,13 @@ class PdfView(QGraphicsView):
     def select_xref(self, pno: int, xref: int) -> None:
         if self._doc is None:
             return
-        self.select_annot(self._doc.find_text_annot(pno, xref))
+        annot = self._doc.find_text_annot(pno, xref) or self._doc.find_annot(pno, xref)
+        self.select_annot(annot)
 
     def _handle_at(self, pno: int, point: QPointF) -> Handle | None:
         """Which grip (if any) is under a page-space point."""
         selected = self._selected
-        if selected is None or selected.pno != pno:
+        if selected is None or selected.pno != pno or not _movable(selected):
             return None
         rect = self._rect_of(selected)
         tolerance = HANDLE_GRAB_PX / max(self._zoom, 0.01)
@@ -1094,9 +1203,11 @@ class PdfView(QGraphicsView):
             self.annotDeleteRequested.emit(self._selected.pno, self._selected.xref)
 
     def edit_selected(self) -> None:
-        """Open the in-place editor on the selected box."""
-        if self._selected is not None:
+        """Open the in-place editor on the selected box (or a note's text)."""
+        if isinstance(self._selected, TextAnnot):
             self.edit_annot(self._selected)
+        elif self._selected is not None:
+            self.annotEditRequested.emit(self._selected.pno, self._selected.xref)
 
     # -- highlight & strikethrough tools ------------------------------------
 
@@ -1149,10 +1260,136 @@ class PdfView(QGraphicsView):
         if pno is not None and 0 <= pno < len(self._items):
             self._items[pno].update()
         if commit and pno is not None and rects:
-            if self._tool is Tool.STRIKETHROUGH:
+            tool = self._hl_tool
+            if tool is Tool.STRIKETHROUGH:
                 self.strikethroughRequested.emit(pno, rects)
+            elif tool is Tool.UNDERLINE:
+                self.markupRequested.emit(pno, "underline", rects)
+            elif tool is Tool.SQUIGGLY:
+                self.markupRequested.emit(pno, "squiggly", rects)
+            elif tool is Tool.REDACT:
+                self.redactRequested.emit(pno, rects)
             else:
                 self.highlightRequested.emit(pno, rects)
+
+    # -- drawing tools -------------------------------------------------------
+
+    def set_draw_style(self, color: str, width: float) -> None:
+        self.draw_color = color
+        self.draw_width = float(width)
+
+    def _paint_shape_preview(self, painter: QPainter, pno: int) -> None:
+        """The shape, line or freehand stroke being dragged out, before it is kept."""
+        if self._ink_page == pno and len(self._ink_points) > 1:
+            painter.save()
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            pen = QPen(QColor(self.draw_color))
+            pen.setWidthF(self.draw_width)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(pen)
+            painter.drawPolyline(self._ink_points)
+            painter.restore()
+        if self._shape_page != pno:
+            return
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        pen = QPen(QColor(self.draw_color))
+        pen.setWidthF(self.draw_width)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        rect = QRectF(self._shape_start, self._shape_end).normalized()
+        if self._tool in LINE_TOOLS:
+            painter.drawLine(self._shape_start, self._shape_end)
+        elif self._tool is Tool.ELLIPSE:
+            painter.drawEllipse(rect)
+        elif self._tool is Tool.RECT:
+            painter.drawRect(rect)
+        else:
+            outline = QPen(QColor(self.colors["accent"]))
+            outline.setCosmetic(True)
+            outline.setStyle(Qt.PenStyle.DashLine)
+            painter.setPen(outline)
+            wash = QColor(self.colors["accent2"])
+            wash.setAlpha(30)
+            painter.setBrush(wash)
+            painter.drawRect(rect)
+        painter.restore()
+
+    def _end_shape(self, position) -> None:
+        pno, start = self._shape_page, QPointF(self._shape_start)
+        self._shape_page = None
+        if pno is None:
+            return
+        item = self._items[pno]
+        end = self._clamp_to_page(item, item.mapFromScene(self.mapToScene(position)))
+        item.update()
+        travel = max(
+            abs(position.x() - self._shape_origin.x()), abs(position.y() - self._shape_origin.y())
+        )
+        tool = self._tool
+        if tool in LINE_TOOLS:
+            if travel >= DRAG_SLOP_PX:
+                self.lineRequested.emit(pno, start, end, tool is Tool.ARROW)
+            return
+        rect = QRectF(start, end).normalized()
+        if travel < DRAG_SLOP_PX or rect.width() < 4 or rect.height() < 4:
+            if tool not in (Tool.STAMP, Tool.IMAGE):
+                return
+            # A plain click places a stamp or picture at a sensible default size,
+            # centred on the click.
+            width = 170.0 if tool is Tool.STAMP else 160.0
+            height = 56.0 if tool is Tool.STAMP else width / max(self.image_aspect, 0.05)
+            rect = QRectF(start.x() - width / 2, start.y() - height / 2, width, height)
+            rect = _clamp_rect(rect, item.boundingRect())
+        kind = {
+            Tool.RECT: "rect",
+            Tool.ELLIPSE: "ellipse",
+            Tool.STAMP: "stamp",
+            Tool.IMAGE: "image",
+        }[tool]
+        self.shapeRequested.emit(pno, kind, rect)
+
+    def _end_ink(self) -> None:
+        pno, points = self._ink_page, list(self._ink_points)
+        self._ink_page = None
+        self._ink_points = []
+        if pno is None:
+            return
+        self._items[pno].update()
+        if len(points) >= 2:
+            self.inkRequested.emit(pno, [(p.x(), p.y()) for p in points])
+
+    def _update_field_hover(self, position) -> None:
+        """A pointing hand over a fillable field, an arrow elsewhere."""
+        cursor = Qt.CursorShape.ArrowCursor
+        item = self.page_item_at(position)
+        if item is not None and self._doc is not None:
+            point = item.mapFromScene(self.mapToScene(position))
+            if self._doc.field_at(item.pno, _to_point(point)) is not None:
+                cursor = Qt.CursorShape.PointingHandCursor
+        if self.viewport().cursor().shape() != cursor:
+            self.viewport().setCursor(cursor)
+
+    def contextMenuEvent(self, event) -> None:
+        """Right-click: the annotation's menu if one is under the pointer, else the page's."""
+        if self._editor is not None:
+            super().contextMenuEvent(event)
+            return
+        position = event.pos()
+        item = self.page_item_at(position)
+        if item is None:
+            super().contextMenuEvent(event)
+            return
+        point = item.mapFromScene(self.mapToScene(position))
+        annot = self._pick(item.pno, point)
+        where = QPointF(event.globalPos())
+        if annot is not None:
+            self.select_annot(annot)
+            self.annotMenuRequested.emit(annot.pno, annot.xref, where)
+        else:
+            self.pageMenuRequested.emit(item.pno, where)
+        event.accept()
 
     # -- events -------------------------------------------------------------
 
@@ -1189,8 +1426,41 @@ class PdfView(QGraphicsView):
                 if self.begin_page_text(item, page_point):
                     event.accept()
                     return
-        elif self._tool in (Tool.HIGHLIGHT, Tool.STRIKETHROUGH):
+        elif self._tool in BOX_TOOLS or self._tool in LINE_TOOLS:
             if item is not None:
+                point = self._clamp_to_page(item, item.mapFromScene(self.mapToScene(position)))
+                self._shape_page = item.pno
+                self._shape_start = point
+                self._shape_end = point
+                self._shape_origin = QPointF(position)
+                event.accept()
+                return
+        elif self._tool is Tool.INK:
+            if item is not None:
+                point = self._clamp_to_page(item, item.mapFromScene(self.mapToScene(position)))
+                self._ink_page = item.pno
+                self._ink_points = [point]
+                event.accept()
+                return
+        elif self._tool is Tool.NOTE:
+            if item is not None:
+                point = self._clamp_to_page(item, item.mapFromScene(self.mapToScene(position)))
+                self.noteRequested.emit(item.pno, point)
+                event.accept()
+                return
+        elif self._tool is Tool.FORM:
+            if item is not None and self._doc is not None:
+                point = item.mapFromScene(self.mapToScene(position))
+                field = self._doc.field_at(item.pno, _to_point(point))
+                if field is not None:
+                    self.fieldActivated.emit(
+                        item.pno, field.xref, QPointF(self.viewport().mapToGlobal(position))
+                    )
+                    event.accept()
+                    return
+        elif self._tool in TEXT_SWEEP_TOOLS:
+            if item is not None:
+                self._hl_tool = self._tool
                 self._hl_page = item.pno
                 self._hl_start = self._clamp_to_page(
                     item, item.mapFromScene(self.mapToScene(position))
@@ -1202,12 +1472,23 @@ class PdfView(QGraphicsView):
             page_point = item.mapFromScene(self.mapToScene(position))
             handle = self._handle_at(item.pno, page_point)
             if handle is None and self._doc is not None:
-                annot = self._doc.text_annot_at(item.pno, _to_point(page_point))
+                annot = self._pick(item.pno, page_point)
                 if annot is not None:
                     self.select_annot(annot)
-                    handle = Handle.MOVE
+                    handle = Handle.MOVE if _movable(annot) else None
+                    if handle is None:
+                        event.accept()
+                        return
                 else:
                     self.clear_selection()
+                    field = self._doc.field_at(item.pno, _to_point(page_point))
+                    if field is not None:
+                        # Forms fill straight from the select tool, as in any reader.
+                        self.fieldActivated.emit(
+                            item.pno, field.xref, QPointF(self.viewport().mapToGlobal(position))
+                        )
+                        event.accept()
+                        return
             if handle is not None and self._selected is not None:
                 self._drag_handle = handle
                 self._drag_origin = page_point
@@ -1234,6 +1515,25 @@ class PdfView(QGraphicsView):
             self._update_highlight(position)
             event.accept()
             return
+        if self._shape_page is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            item = self._items[self._shape_page]
+            self._shape_end = self._clamp_to_page(item, item.mapFromScene(self.mapToScene(position)))
+            item.update()
+            event.accept()
+            return
+        if self._ink_page is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            item = self._items[self._ink_page]
+            point = self._clamp_to_page(item, item.mapFromScene(self.mapToScene(position)))
+            last = self._ink_points[-1]
+            # Skip points closer than half a point to the last one: they add bulk to
+            # the file and nothing to the line.
+            if abs(point.x() - last.x()) + abs(point.y() - last.y()) > 0.5:
+                self._ink_points.append(point)
+                item.update()
+            event.accept()
+            return
+        if self._tool is Tool.FORM and not event.buttons():
+            self._update_field_hover(position)
         if self._tool is Tool.SELECT and not event.buttons():
             self._update_hover_cursor(position)
         elif self._tool is Tool.PAGE_TEXT and not event.buttons():
@@ -1259,6 +1559,14 @@ class PdfView(QGraphicsView):
             self._end_highlight(commit=True)
             event.accept()
             return
+        if self._shape_page is not None:
+            self._end_shape(position)
+            event.accept()
+            return
+        if self._ink_page is not None:
+            self._end_ink()
+            event.accept()
+            return
         super().mouseReleaseEvent(event)
 
     def mouseDoubleClickEvent(self, event) -> None:
@@ -1276,6 +1584,14 @@ class PdfView(QGraphicsView):
                     self._drag_rect = None
                     self.select_annot(annot)
                     self.edit_annot(annot, caret_at=page_point)
+                    event.accept()
+                    return
+                other = self._doc.annot_at(item.pno, _to_point(page_point))
+                if other is not None:
+                    self._drag_handle = None
+                    self._drag_rect = None
+                    self.select_annot(other)
+                    self.annotEditRequested.emit(other.pno, other.xref)
                     event.accept()
                     return
         super().mouseDoubleClickEvent(event)
@@ -1334,8 +1650,9 @@ class PdfView(QGraphicsView):
             handle = self._handle_at(item.pno, page_point)
             if handle is not None:
                 cursor = _HANDLE_CURSORS[handle]
-            elif self._doc is not None and self._doc.text_annot_at(
-                item.pno, _to_point(page_point)
+            elif self._pick(item.pno, page_point) is not None or (
+                self._doc is not None
+                and self._doc.field_at(item.pno, _to_point(page_point)) is not None
             ):
                 cursor = Qt.CursorShape.PointingHandCursor
         if self.viewport().cursor().shape() != cursor:
@@ -1437,6 +1754,25 @@ def _cover(block: TextBlock, index: int) -> QRectF:
     return QRectF(
         line.rect.x0 - PATCH_PAD_PT, top, line.rect.width + 2 * PATCH_PAD_PT, bottom - top
     )
+
+
+def _movable(annot) -> bool:
+    """Whether a selected annotation can be dragged and resized by its rectangle."""
+    return isinstance(annot, TextAnnot) or bool(getattr(annot, "movable", False))
+
+
+def _draw_squiggle(painter: QPainter, left: float, right: float, y: float) -> None:
+    """A wavy underline, as the squiggly tool previews it."""
+    step = 2.0
+    points = []
+    x = left
+    up = True
+    while x <= right:
+        points.append(QPointF(x, y - (1.2 if up else 0.0)))
+        x += step
+        up = not up
+    if len(points) > 1:
+        painter.drawPolyline(points)
 
 
 def _to_point(point: QPointF) -> "pymupdf.Point":

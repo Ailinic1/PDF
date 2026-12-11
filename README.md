@@ -3,10 +3,11 @@
 > **Emberleaf** — *ember* for the glowing amber shards in its icon, *leaf* for a page of
 > paper: a fast, gray-toned PDF reader and annotation editor that stays out of your way.
 
-A lightweight desktop PDF editor for Linux (built and tested on Linux Mint / Cinnamon),
-inspired by PDF-XChange Editor. It prioritises speed and a small footprint over
-feature-completeness: open a PDF, read it, mark it up, and have those marks be **real PDF
-annotations** that any other viewer can read.
+A lightweight desktop PDF editing suite for Linux (built and tested on Linux Mint /
+Cinnamon), inspired by PDF-XChange Editor. Open a PDF, read it, mark it up, fill in its
+forms, rearrange, combine and split its pages, protect it, shrink it and print it, with
+every mark saved as a **real PDF annotation** that any other viewer can read. It stays
+fast and small: one Python package on top of MuPDF and Qt.
 
 ![Emberleaf, dark theme](resources/screenshots/dark.png)
 
@@ -87,6 +88,67 @@ annotations** that any other viewer can read.
 - **Gray themes.** Dark and light neutral-gray palettes, applied through a Qt stylesheet
   so the whole app feels like one piece.
 
+## Editing suite
+
+Everything below is in the menu bar (File, Edit, View, Pages, Annotate, Document, Help),
+most of it also on the toolbars, and the page tools also on a right-click.
+
+- **Pages panel (`F4`).** Thumbnails of every page, docked beside the chapters. Drag
+  thumbnails to reorder; select several with `Ctrl`/`Shift`; right-click to rotate,
+  duplicate, move, insert a blank page or another PDF, extract, export as pictures, crop
+  or delete. Every page edit is undoable, and a page you draw on after turning it keeps
+  the drawing where you put it.
+- **Page tools.** Rotate (`Ctrl+R` / `Ctrl+Shift+R`), delete, duplicate, move, reverse,
+  insert blank pages (A4, Letter, Legal, A5 or the current page's size), insert pages from
+  another PDF or picture, crop margins (in millimetres), page numbers, headers and
+  footers (`{n}` and `{total}` fill in), and a diagonal or straight watermark.
+- **Markup and drawing.** Highlight, strikethrough, underline, squiggly underline,
+  rectangle, ellipse, line, arrow, freehand pen, sticky note, stamps (Approved, Draft,
+  Confidential and more), pictures and a drawn or loaded signature. Colour and line width
+  sit on the toolbar; select any mark to move it, change its colour, width, fill or
+  comment, or delete it.
+- **Forms.** Click a field to type in it, tick it or pick from its list (with the
+  select tool or the Fill form tool, `F`). Read-only fields are left alone; *Clear form*
+  empties the rest; *Flatten* bakes fields and marks into the page.
+- **Redaction.** Drag across text with the Redact tool, or *Find and redact* every match
+  of a word or phrase, then *Apply redactions*: the text is removed from the file, not
+  just covered. *Remove hidden information* strips metadata, scripts and attachments.
+- **Whole documents.** Combine several PDFs (each becomes a bookmark), make a PDF from
+  pictures, split by page count, ranges or top-level bookmarks, extract pages, save a
+  smaller copy (recompressed pictures, subset fonts), protect with a password (AES-256,
+  with print/copy/edit permissions), remove a password, edit the title, author, subject
+  and keywords, export pages as PNG/JPEG, export the text, save the embedded pictures, and
+  print (`Ctrl+P`). Password-protected PDFs ask for the password when opened and keep it
+  when saved.
+
+## Command line
+
+The same engine runs without a window, for scripts and batches:
+
+```bash
+emberleaf merge a.pdf b.pdf cover.png -o both.pdf
+emberleaf split report.pdf --every 10 -d parts/
+emberleaf split report.pdf --ranges "1-3;4-9;10-" -d parts/
+emberleaf extract report.pdf --pages 2-5,9 -o excerpt.pdf
+emberleaf rotate scan.pdf --angle 90 --pages 1,3 -o fixed.pdf
+emberleaf delete report.pdf --pages 4 -o shorter.pdf
+emberleaf reorder report.pdf --order 3,1,2,4- -o reordered.pdf
+emberleaf compress big.pdf --dpi 150 -o small.pdf
+emberleaf encrypt report.pdf -o locked.pdf          # asks for the new password
+emberleaf decrypt locked.pdf -o open.pdf            # asks for the password
+emberleaf watermark report.pdf --text DRAFT -o draft.pdf
+emberleaf number report.pdf --text "Page {n} of {total}" -o numbered.pdf
+emberleaf images-to-pdf *.jpg --page-size A4 -o photos.pdf
+emberleaf export-images report.pdf --dpi 150 -d pages/
+emberleaf export-text report.pdf -o report.txt
+emberleaf redact report.pdf --text "Jane Doe" -o redacted.pdf
+emberleaf flatten form.pdf -o flat.pdf
+emberleaf info report.pdf
+```
+
+`emberleaf <command> --help` lists each command's options. A file name on its own still
+opens the window, as before.
+
 ## Requirements
 
 - Python 3.11+
@@ -119,7 +181,7 @@ in `src/`; if you run it from elsewhere, set `PYTHONPATH=/path/to/emberleaf/src`
 
 ```bash
 ./scripts/build_deb.sh      # builds dist/emberleaf_<version>_amd64.deb
-sudo apt install ./dist/emberleaf_1.2.0_amd64.deb
+sudo apt install ./dist/emberleaf_1.3.0_amd64.deb
 ```
 
 Or double-click the `.deb` in the file manager to install it with the package
@@ -189,6 +251,11 @@ To remove everything:
 | `Ctrl+S` / `Ctrl+Shift+S` | Save / Save as |
 | `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / Redo |
 | `S` / `T` / `E` / `H` | Select / Text / Edit text / Highlight tool |
+| `U` / `R` / `O` / `L` / `A` / `P` / `N` / `F` | Underline / Rectangle / Ellipse / Line / Arrow / Pen / Note / Fill form tool |
+| Right-click a mark or a page | Its own menu: style, delete, or the page tools |
+| `Ctrl+R` / `Ctrl+Shift+R` | Rotate the page (or the selected thumbnails) right / left |
+| `Ctrl+P` | Print |
+| `F4` | Show/hide the pages panel |
 | Double-click | Edit the text box under the pointer, caret where you clicked |
 | `Enter` / `F2` | Edit the selected text box |
 | `Del` | Delete the selected text box |
@@ -238,6 +305,14 @@ importantly — an
 with poppler's `pdftoppm`, the same engine Xreader and evince use, and asserts the ink
 actually appears.
 
+The editing suite adds four more: every document operation checked against the files
+it writes (merge, split, crop, stamps, redaction that really removes the text, AES-256
+checked with `qpdf`, a compressed copy that passes `qpdf --check`); every command-line
+command; the editor driven with real mouse drags (each drawing tool, moving and
+restyling marks, undo, the pages panel and its drag-to-reorder, drawing on a turned page,
+redaction, signature, print to a PDF file, password prompts) with the saved file read
+back by both MuPDF and poppler; and form filling and the dialogs' own checks.
+
 ## Project layout
 
 ```
@@ -265,6 +340,11 @@ src/emberleaf/      application package
   inline_edit.py    the in-place, chrome-free text editor
   pdffont.py        the fonts the page is drawn in, handed to Qt
   widgets.py        colour swatch button
+  ops.py            page and document operations, with no Qt (used by the GUI and CLI)
+  suite.py          the editing suite: menus, tools, page and document commands
+  pages.py          the pages panel (thumbnails, drag to reorder, page menu)
+  dialogs.py        the dialogs for the document commands and the signature pad
+  cli.py            the command-line tools
 resources/          icon.svg, generated icons, QSS theme, screenshots
 packaging/          .desktop entry, PyInstaller spec, .ico
 scripts/            build, .deb, install, uninstall, icon generation, tests

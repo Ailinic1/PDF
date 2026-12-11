@@ -16,7 +16,7 @@ try:  # PyMuPDF >= 1.24 prefers the `pymupdf` name; `fitz` is the legacy alias.
 except ImportError:  # pragma: no cover - older PyMuPDF
     import fitz as pymupdf
 
-from . import sysfonts
+from . import ops, sysfonts
 from .config import file_hash
 from .reading import Reading, read
 from .textedit import (
@@ -95,6 +95,100 @@ class LineSpan:
 
     rect: "pymupdf.Rect"
     text: str
+
+
+#: Annotation types that are only drawn, never picked: links, the pop-up windows of
+#: notes, and form fields (which have their own tool).
+_UNPICKABLE = {"Link", "Popup", "Widget"}
+
+#: Annotation types whose rectangle is all there is to them, so moving or resizing
+#: one is a matter of setting a new rectangle.
+MOVABLE_KINDS = {"Square", "Circle", "Stamp", "Text", "FreeText"}
+
+#: Names of the standard rubber stamps, in the order MuPDF numbers them.
+STAMPS = (
+    "Approved",
+    "As Is",
+    "Confidential",
+    "Departmental",
+    "Experimental",
+    "Expired",
+    "Final",
+    "For Comment",
+    "For Public Release",
+    "Not Approved",
+    "Not For Public Release",
+    "Sold",
+    "Top Secret",
+    "Draft",
+)
+
+
+@dataclass(frozen=True)
+class AnnotInfo:
+    """Any annotation on a page, as the select tool and the comments list see it."""
+
+    xref: int
+    pno: int
+    kind: str
+    rect: "pymupdf.Rect"
+    color: tuple[float, float, float] | None
+    content: str
+    author: str
+    opacity: float = 1.0
+    #: For lines, freehand ink and polygons: the strokes, so a click has to land
+    #: on the drawing itself rather than anywhere in its bounding box.
+    strokes: tuple[tuple[tuple[float, float], ...], ...] = ()
+
+    @property
+    def movable(self) -> bool:
+        return self.kind in MOVABLE_KINDS
+
+
+#: Form-field kinds, by MuPDF's widget type number.
+FIELD_KINDS = {
+    pymupdf.PDF_WIDGET_TYPE_BUTTON: "button",
+    pymupdf.PDF_WIDGET_TYPE_CHECKBOX: "checkbox",
+    pymupdf.PDF_WIDGET_TYPE_COMBOBOX: "combobox",
+    pymupdf.PDF_WIDGET_TYPE_LISTBOX: "listbox",
+    pymupdf.PDF_WIDGET_TYPE_RADIOBUTTON: "radio",
+    pymupdf.PDF_WIDGET_TYPE_SIGNATURE: "signature",
+    pymupdf.PDF_WIDGET_TYPE_TEXT: "text",
+}
+
+
+@dataclass(frozen=True)
+class FormField:
+    """One fillable form field (one widget of it, where a field has several)."""
+
+    xref: int
+    pno: int
+    name: str
+    kind: str
+    rect: "pymupdf.Rect"
+    value: str
+    choices: tuple[str, ...] = ()
+    on_state: str = ""
+    readonly: bool = False
+    multiline: bool = False
+
+    @property
+    def checked(self) -> bool:
+        return self.kind in ("checkbox", "radio") and self.value not in ("", "Off", "False", False)
+
+
+def _clear_field_value(doc, widget) -> None:
+    """Empty a text or choice field's value, on the field that holds it (a widget's parent
+    when the widget itself carries no name)."""
+    xref = widget.xref
+    for _depth in range(8):
+        if doc.xref_get_key(xref, "T")[0] != "null":
+            break
+        kind, parent = doc.xref_get_key(xref, "Parent")
+        if kind != "xref":
+            break
+        xref = int(parent.split()[0])
+    doc.xref_set_key(xref, "V", "()")
 
 
 def wrap_text(text: str, width: float, fontname: str, fontsize: float) -> list[str]:
@@ -180,6 +274,10 @@ class PdfError(RuntimeError):
     """Raised for document-level failures we want to show the user verbatim."""
 
 
+class PasswordRequired(PdfError):
+    """The PDF is encrypted and the password given (if any) does not open it."""
+
+
 class PdfDocument:
     """Owns a :class:`pymupdf.Document` and serialises every access to it.
 
@@ -188,11 +286,13 @@ class PdfDocument:
     :attr:`lock`. Callers that need a page object directly must hold the lock too.
     """
 
-    def __init__(self, path: str | Path | None = None) -> None:
+    def __init__(self, path: str | Path | None = None, password: str | None = None) -> None:
         self.lock = threading.RLock()
         self.path: Path | None = Path(path).resolve() if path else None
         self._readings: dict[int, Reading] = {}
         self._text_annots: dict[int, list[TextAnnot]] = {}
+        self._annots: dict[int, list[AnnotInfo]] = {}
+        self._fields: dict[int, list[FormField]] = {}
         self._blocks: dict[int, list[TextBlock]] = {}
         #: Per-page search text, owned by :mod:`emberleaf.search`.
         self.search_cache: dict[int, object] = {}
@@ -200,6 +300,12 @@ class PdfDocument:
         #: down to the glyphs used before the file is written.
         self.embedded_fonts = False
         self.dirty = False
+        #: The password the file was unlocked with, needed again whenever the
+        #: document is re-read from memory (see :meth:`restore`).
+        self.password = password or ""
+        #: Set once the document has been rebuilt from a snapshot: MuPDF can no longer
+        #: append to the original file, so the next save is a full rewrite.
+        self.from_memory = False
         try:
             if self.path is None:
                 self.doc = pymupdf.open()
@@ -207,9 +313,11 @@ class PdfDocument:
                 self.doc = pymupdf.open(str(self.path))
         except Exception as exc:  # pymupdf raises a variety of types
             raise PdfError(str(exc)) from exc
-        if self.doc.needs_pass:
+        if self.doc.needs_pass and not (password and self.doc.authenticate(password)):
             self.doc.close()
-            raise PdfError("This PDF is password protected; Emberleaf cannot open it.")
+            if password:
+                raise PasswordRequired("That password does not open this PDF.")
+            raise PasswordRequired("This PDF is password protected.")
         self.content_hash = file_hash(self.path) if self.path else ""
 
     # -- basics -------------------------------------------------------------
@@ -232,11 +340,44 @@ class PdfDocument:
         with self.lock:
             return [(p.rect.width, p.rect.height) for p in self.doc]
 
-    def render(self, pno: int, zoom: float) -> tuple[bytes, int, int, int]:
-        """Rasterise a page, returning ``(samples, width, height, stride)`` RGB888."""
-        matrix = pymupdf.Matrix(zoom, zoom)
+    def page_geometry(self) -> list[tuple[float, float, tuple[float, ...]]]:
+        """For every page: its unrotated width and height, and its rotation matrix.
+
+        The canvas lays each page out in the unrotated coordinates every annotation,
+        word box and content stream uses, and turns it for display with the matrix, so
+        a click on a turned page lands on the right spot without any conversion.
+        """
         with self.lock:
-            pix = self.doc[pno].get_pixmap(matrix=matrix, alpha=False, annots=True)
+            found = []
+            for page in self.doc:
+                unrotated = (page.rect * page.derotation_matrix).normalize()
+                m = page.rotation_matrix
+                found.append((unrotated.width, unrotated.height, (m.a, m.b, m.c, m.d, m.e, m.f)))
+            return found
+
+    def rotation(self, pno: int) -> int:
+        with self.lock:
+            return self.doc[pno].rotation
+
+    def render(self, pno: int, zoom: float) -> tuple[bytes, int, int, int]:
+        """Rasterise a page, returning ``(samples, width, height, stride)`` RGB888.
+
+        The bitmap is of the page *unrotated*; the canvas turns it (see
+        :meth:`page_geometry`).
+        """
+        with self.lock:
+            page = self.doc[pno]
+            matrix = page.derotation_matrix * pymupdf.Matrix(zoom, zoom)
+            pix = page.get_pixmap(matrix=matrix, alpha=False, annots=True)
+        return pix.samples, pix.width, pix.height, pix.stride
+
+    def render_thumbnail(self, pno: int, longest: int) -> tuple[bytes, int, int, int]:
+        """A small picture of a page as it is seen (turned), ``longest`` pixels on its long side."""
+        with self.lock:
+            page = self.doc[pno]
+            rect = page.rect
+            scale = longest / max(rect.width, rect.height, 1.0)
+            pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False, annots=True)
         return pix.samples, pix.width, pix.height, pix.stride
 
     @property
@@ -542,10 +683,415 @@ class PdfDocument:
         with self.lock:
             return sum(1 for _ in self.doc[pno].annots())
 
+    # -- every other kind of annotation ---------------------------------------
+
+    def annotations(self, pno: int) -> list[AnnotInfo]:
+        """Every pickable annotation on a page, bottom first. Cached per page."""
+        cached = self._annots.get(pno)
+        if cached is not None:
+            return cached
+        found: list[AnnotInfo] = []
+        with self.lock:
+            page = self.doc[pno]
+            for annot in page.annots():
+                kind = annot.type[1]
+                if kind in _UNPICKABLE:
+                    continue
+                colors = annot.colors or {}
+                stroke = colors.get("stroke") or colors.get("fill")
+                info = annot.info or {}
+                found.append(
+                    AnnotInfo(
+                        xref=annot.xref,
+                        pno=pno,
+                        kind=kind,
+                        rect=pymupdf.Rect(annot.rect),
+                        color=tuple(stroke[:3]) if stroke and len(stroke) >= 3 else None,
+                        content=info.get("content", "") or "",
+                        author=info.get("title", "") or "",
+                        opacity=annot.opacity if annot.opacity >= 0 else 1.0,
+                        strokes=_strokes(annot) if kind in _STROKED else (),
+                    )
+                )
+        self._annots[pno] = found
+        return found
+
+    def annot_at(self, pno: int, point: "pymupdf.Point", slop: float = 3.0) -> AnnotInfo | None:
+        """The topmost annotation under ``point`` (within ``slop`` points of it)."""
+        for annot in reversed(self.annotations(pno)):
+            if annot.strokes:
+                reach = max(slop, 4.0)
+                if any(
+                    _segment_distance(point, a, b) <= reach
+                    for stroke in annot.strokes
+                    for a, b in zip(stroke, stroke[1:])
+                ):
+                    return annot
+                continue
+            near = pymupdf.Rect(annot.rect)
+            near.x0 -= slop
+            near.y0 -= slop
+            near.x1 += slop
+            near.y1 += slop
+            if near.contains(point):
+                return annot
+        return None
+
+    def find_annot(self, pno: int, xref: int) -> AnnotInfo | None:
+        return next((a for a in self.annotations(pno) if a.xref == xref), None)
+
+    def all_annotations(self) -> list[AnnotInfo]:
+        """Every pickable annotation in the document, page by page."""
+        found: list[AnnotInfo] = []
+        for pno in range(self.page_count):
+            found.extend(self.annotations(pno))
+        return found
+
+    def _finish(self, pno: int, annot, opacity: float | None = None) -> int:
+        """Common tail of every ``add_*``: author, opacity, appearance. Lock held."""
+        annot.set_info(title="Emberleaf")
+        if opacity is not None and opacity < 1.0:
+            annot.set_opacity(max(0.05, float(opacity)))
+        annot.update()
+        self._touch(pno)
+        return annot.xref
+
+    def add_text_markup(
+        self,
+        pno: int,
+        kind: str,
+        rects: list["pymupdf.Rect"],
+        color: tuple[float, float, float],
+    ) -> int:
+        """Underline or squiggly-underline text: ``kind`` is ``underline`` or ``squiggly``."""
+        quads = [pymupdf.Rect(r).quad for r in rects]
+        with self.lock:
+            page = self.doc[pno]
+            if kind == "squiggly":
+                annot = page.add_squiggly_annot(quads=quads)
+            elif kind == "underline":
+                annot = page.add_underline_annot(quads=quads)
+            else:
+                raise ValueError(f"unknown text markup {kind!r}")
+            annot.set_colors(stroke=color)
+            return self._finish(pno, annot)
+
+    def add_shape(
+        self,
+        pno: int,
+        kind: str,
+        rect: "pymupdf.Rect",
+        color: tuple[float, float, float],
+        width: float = 1.5,
+        fill: tuple[float, float, float] | None = None,
+        opacity: float = 1.0,
+    ) -> int:
+        """A rectangle (``kind="rect"``) or ellipse (``"ellipse"``) annotation.
+
+        ``rect`` is the outside of the stroke, as dragged out; MuPDF adds half the
+        border width around the rectangle it is given, so that is taken off first.
+        """
+        half = max(0.25, float(width)) / 2.0
+        inner = pymupdf.Rect(rect)
+        if inner.width > 2 * half and inner.height > 2 * half:
+            inner = pymupdf.Rect(inner.x0 + half, inner.y0 + half, inner.x1 - half, inner.y1 - half)
+        with self.lock:
+            page = self.doc[pno]
+            if kind == "ellipse":
+                annot = page.add_circle_annot(inner)
+            elif kind == "rect":
+                annot = page.add_rect_annot(inner)
+            else:
+                raise ValueError(f"unknown shape {kind!r}")
+            annot.set_colors(stroke=color, fill=fill)
+            annot.set_border(width=max(0.25, float(width)))
+            return self._finish(pno, annot, opacity)
+
+    def add_line(
+        self,
+        pno: int,
+        start: "pymupdf.Point",
+        end: "pymupdf.Point",
+        color: tuple[float, float, float],
+        width: float = 1.5,
+        arrow: bool = False,
+        opacity: float = 1.0,
+    ) -> int:
+        """A straight line, with an open arrowhead at ``end`` when ``arrow`` is set."""
+        with self.lock:
+            page = self.doc[pno]
+            annot = page.add_line_annot(pymupdf.Point(start), pymupdf.Point(end))
+            annot.set_colors(stroke=color, fill=color if arrow else None)
+            annot.set_border(width=max(0.25, float(width)))
+            if arrow:
+                annot.set_line_ends(pymupdf.PDF_ANNOT_LE_NONE, pymupdf.PDF_ANNOT_LE_CLOSED_ARROW)
+            return self._finish(pno, annot, opacity)
+
+    def add_ink(
+        self,
+        pno: int,
+        strokes: list[list[tuple[float, float]]],
+        color: tuple[float, float, float],
+        width: float = 2.0,
+        opacity: float = 1.0,
+    ) -> int:
+        """Freehand drawing: one or more strokes, each a list of points."""
+        usable = [[(float(x), float(y)) for x, y in stroke] for stroke in strokes if len(stroke) >= 2]
+        if not usable:
+            raise ValueError("an ink annotation needs a stroke of at least two points")
+        with self.lock:
+            page = self.doc[pno]
+            annot = page.add_ink_annot(usable)
+            annot.set_colors(stroke=color)
+            annot.set_border(width=max(0.25, float(width)))
+            return self._finish(pno, annot, opacity)
+
+    def add_note(
+        self,
+        pno: int,
+        point: "pymupdf.Point",
+        text: str,
+        color: tuple[float, float, float] = (1.0, 0.82, 0.25),
+    ) -> int:
+        """A sticky note: an icon on the page whose text opens in a pop-up."""
+        with self.lock:
+            page = self.doc[pno]
+            annot = page.add_text_annot(pymupdf.Point(point), text, icon="Note")
+            annot.set_colors(stroke=color)
+            return self._finish(pno, annot)
+
+    def add_stamp(self, pno: int, rect: "pymupdf.Rect", stamp: int | bytes) -> int:
+        """A rubber stamp: one of :data:`STAMPS` by number, or a picture's bytes.
+
+        A picture stamp (a signature, a logo) is fitted inside ``rect`` keeping its
+        proportions, and stays an annotation, so it can be moved, resized or deleted.
+        """
+        with self.lock:
+            page = self.doc[pno]
+            annot = page.add_stamp_annot(pymupdf.Rect(rect), stamp=stamp)
+            annot.set_info(title="Emberleaf")
+            self._touch(pno)
+            return annot.xref
+
+    def set_annot_rect(self, pno: int, xref: int, rect: "pymupdf.Rect") -> bool:
+        """Move or resize an annotation whose rectangle is all there is to it."""
+        with self.lock:
+            page = self.doc[pno]
+            annot = page.load_annot(xref)
+            if annot is None:
+                return False
+            target = pymupdf.Rect(rect)
+            if annot.type[1] in ("Square", "Circle"):
+                # Their rectangle includes half the border, which regenerating the
+                # appearance adds back on: take it off first, or every move would
+                # grow the shape by a border's width.
+                delta = annot.rect_delta or (0, 0, 0, 0)
+                target = pymupdf.Rect(
+                    target.x0 + delta[0],
+                    target.y0 + delta[1],
+                    target.x1 + delta[2],
+                    target.y1 + delta[3],
+                )
+            annot.set_rect(target)
+            if annot.type[1] != "Stamp":
+                # A stamp keeps the picture or lettering it was made with; regenerating
+                # its appearance would replace a picture with MuPDF's default.
+                annot.update()
+            self._touch(pno)
+            return True
+
+    def set_annot_style(
+        self,
+        pno: int,
+        xref: int,
+        color: tuple[float, float, float] | None = None,
+        opacity: float | None = None,
+        content: str | None = None,
+    ) -> bool:
+        """Recolour an annotation, change its opacity, or its note text."""
+        with self.lock:
+            page = self.doc[pno]
+            annot = page.load_annot(xref)
+            if annot is None:
+                return False
+            kind = annot.type[1]
+            if color is not None and kind not in ("Stamp", "FreeText"):
+                fill = (annot.colors or {}).get("fill")
+                annot.set_colors(stroke=color, fill=color if fill else None)
+            if opacity is not None:
+                annot.set_opacity(max(0.05, min(1.0, float(opacity))))
+            if content is not None:
+                annot.set_info(content=content)
+            if kind != "Stamp":
+                annot.update()
+            self._touch(pno)
+            return True
+
+    # -- form fields ------------------------------------------------------------
+
+    @property
+    def has_forms(self) -> bool:
+        with self.lock:
+            return bool(self.doc.is_form_pdf)
+
+    def form_fields(self, pno: int) -> list[FormField]:
+        """The fillable fields on a page, cached until the page changes."""
+        cached = self._fields.get(pno)
+        if cached is not None:
+            return cached
+        found: list[FormField] = []
+        with self.lock:
+            page = self.doc[pno]
+            for widget in page.widgets():
+                kind = FIELD_KINDS.get(widget.field_type, "unknown")
+                on_state = ""
+                if kind in ("checkbox", "radio"):
+                    try:
+                        on_state = widget.on_state() or "Yes"
+                    except Exception:  # pragma: no cover - malformed button
+                        on_state = "Yes"
+                value = widget.field_value
+                found.append(
+                    FormField(
+                        xref=widget.xref,
+                        pno=pno,
+                        name=widget.field_name or "",
+                        kind=kind,
+                        rect=pymupdf.Rect(widget.rect),
+                        value="" if value is None else str(value),
+                        choices=tuple(_choice_label(c) for c in (widget.choice_values or ())),
+                        on_state=str(on_state),
+                        readonly=bool(widget.field_flags & 1),
+                        multiline=bool(widget.field_flags & (1 << 12)),
+                    )
+                )
+        self._fields[pno] = found
+        return found
+
+    def all_form_fields(self) -> list[FormField]:
+        found: list[FormField] = []
+        for pno in range(self.page_count):
+            found.extend(self.form_fields(pno))
+        return found
+
+    def field_at(self, pno: int, point: "pymupdf.Point") -> FormField | None:
+        for field in reversed(self.form_fields(pno)):
+            if field.rect.contains(point):
+                return field
+        return None
+
+    def set_field_value(self, pno: int, xref: int, value: str | bool) -> bool:
+        """Fill one field. Check boxes and radio buttons take ``True``/``False``."""
+        with self.lock:
+            page = self.doc[pno]
+            widget = next((w for w in page.widgets() if w.xref == xref), None)
+            if widget is None:
+                return False
+            if widget.field_flags & 1:
+                raise PdfError(f"The field {widget.field_name!r} is read-only.")
+            kind = FIELD_KINDS.get(widget.field_type)
+            if kind in ("checkbox", "radio"):
+                on = value if isinstance(value, bool) else str(value) not in ("", "Off", "False", "0")
+                widget.field_value = (widget.on_state() or True) if on else "Off"
+            else:
+                if str(value) == "":
+                    # PyMuPDF skips an empty value, so clear it in the field itself.
+                    _clear_field_value(self.doc, widget)
+                widget.field_value = str(value)
+            widget.update()
+            self._touch(pno)
+            # Radio buttons switch their siblings off, which can live on other pages.
+            if kind == "radio":
+                self._fields.clear()
+            return True
+
+    def reset_form(self) -> None:
+        with self.lock:
+            for page in self.doc:
+                for widget in list(page.widgets()):
+                    if widget.field_flags & 1:  # read-only fields keep their value
+                        continue
+                    kind = widget.field_type
+                    if kind in (pymupdf.PDF_WIDGET_TYPE_CHECKBOX, pymupdf.PDF_WIDGET_TYPE_RADIOBUTTON):
+                        widget.field_value = False
+                    elif kind in (pymupdf.PDF_WIDGET_TYPE_TEXT, pymupdf.PDF_WIDGET_TYPE_COMBOBOX):
+                        _clear_field_value(self.doc, widget)
+                        widget.field_value = ""
+                    elif kind == pymupdf.PDF_WIDGET_TYPE_LISTBOX:
+                        widget.field_value = []
+                    else:
+                        continue
+                    try:
+                        widget.update()
+                    except Exception:  # pragma: no cover - odd widgets are skipped
+                        pass
+            self._fields.clear()
+            self._touch_all()
+
+    # -- whole-document edits -----------------------------------------------------
+
+    def snapshot(self) -> bytes:
+        """The whole document as bytes, object numbers kept, for undo."""
+        with self.lock:
+            return self.doc.tobytes(garbage=0, encryption=pymupdf.PDF_ENCRYPT_KEEP)
+
+    def restore(self, data: bytes) -> None:
+        """Replace the document with a :meth:`snapshot`, as undo and redo do."""
+        with self.lock:
+            fresh = pymupdf.open("pdf", data)
+            if fresh.needs_pass and not fresh.authenticate(self.password):
+                fresh.close()
+                raise PdfError("Could not reopen the document's snapshot.")
+            old = self.doc
+            self.doc = fresh
+            self.from_memory = True
+            try:
+                old.close()
+            except Exception:  # pragma: no cover - already closed
+                pass
+            self._touch_all()
+
+    def apply(self, operation):
+        """Run ``operation(document)`` under the lock, then forget every cached page.
+
+        Used for edits that change the page list or touch many pages at once. Returns
+        whatever ``operation`` returns; an :class:`~emberleaf.ops.OpsError` becomes a
+        :class:`PdfError` with the same message.
+        """
+        with self.lock:
+            try:
+                result = operation(self.doc)
+            except ops.OpsError as exc:
+                raise PdfError(str(exc)) from exc
+            finally:
+                self._touch_all()
+        return result
+
+    @property
+    def metadata(self) -> dict[str, str]:
+        with self.lock:
+            return ops.get_metadata(self.doc)
+
+    @property
+    def is_encrypted(self) -> bool:
+        with self.lock:
+            return bool(self.doc.is_encrypted) or bool(self.password)
+
+    def _touch_all(self) -> None:
+        self.dirty = True
+        self._readings.clear()
+        self._text_annots.clear()
+        self._annots.clear()
+        self._fields.clear()
+        self._blocks.clear()
+        self.search_cache.clear()
+
     def _touch(self, pno: int) -> None:
         self.dirty = True
         self._readings.pop(pno, None)
         self._text_annots.pop(pno, None)
+        self._annots.pop(pno, None)
+        self._fields.pop(pno, None)
         self._blocks.pop(pno, None)
         self.search_cache.pop(pno, None)
 
@@ -775,7 +1321,12 @@ class PdfDocument:
         in_place = self.path is not None and target == self.path
         try:
             with self.lock:
-                if in_place and not self.embedded_fonts and self.can_save_incrementally():
+                if (
+                    in_place
+                    and not self.embedded_fonts
+                    and not self.from_memory
+                    and self.can_save_incrementally()
+                ):
                     self.doc.save(
                         str(target), incremental=True, encryption=pymupdf.PDF_ENCRYPT_KEEP
                     )
@@ -792,26 +1343,38 @@ class PdfDocument:
                     # leaves the original untouched rather than half-written.
                     scratch = target.with_name(f".{target.name}.emberleaf-save")
                     try:
-                        self.doc.save(str(scratch), garbage=3, deflate=True)
+                        self.doc.save(
+                            str(scratch),
+                            garbage=3,
+                            deflate=True,
+                            encryption=pymupdf.PDF_ENCRYPT_KEEP,
+                        )
                         self.doc.close()
                         os.replace(scratch, target)
                     except Exception:
                         scratch.unlink(missing_ok=True)
                         raise
                 else:
-                    self.doc.save(str(target), garbage=3, deflate=True)
+                    self.doc.save(
+                        str(target), garbage=3, deflate=True, encryption=pymupdf.PDF_ENCRYPT_KEEP
+                    )
                     self.doc.close()
                 # Re-open from the file we just wrote so later in-place saves can be
                 # incremental again, and so our view of the xref table is accurate.
                 self.doc = pymupdf.open(str(target))
+                if self.doc.needs_pass:
+                    self.doc.authenticate(self.password)
         except Exception as exc:
             raise PdfError(str(exc)) from exc
 
         self.path = target
         self.dirty = False
         self.embedded_fonts = False
+        self.from_memory = False
         self._readings.clear()
         self._text_annots.clear()
+        self._annots.clear()
+        self._fields.clear()
         self._blocks.clear()
         self.search_cache.clear()
         self.content_hash = file_hash(target)
@@ -830,6 +1393,45 @@ class PdfDocument:
             self.doc.subset_fonts()
         except Exception as exc:  # pragma: no cover - MuPDF's subsetter is new
             log.warning("could not subset fonts; saving them whole: %s", exc)
+
+
+#: Annotation kinds drawn as strokes rather than filling their rectangle.
+_STROKED = {"Line", "Ink", "PolyLine", "Polygon"}
+
+
+def _strokes(annot) -> tuple[tuple[tuple[float, float], ...], ...]:
+    """An annotation's vertices as strokes of points; MuPDF nests ink one level deeper."""
+    raw = annot.vertices or []
+    if raw and isinstance(raw[0], (list, tuple)) and raw[0] and isinstance(raw[0][0], (list, tuple)):
+        groups = raw
+    else:
+        groups = [raw]
+    strokes = []
+    for group in groups:
+        points = tuple((float(p[0]), float(p[1])) for p in group)
+        if annot.type[1] == "Polygon" and points:
+            points = points + (points[0],)
+        if len(points) >= 2:
+            strokes.append(points)
+    return tuple(strokes)
+
+
+def _segment_distance(point, a: tuple[float, float], b: tuple[float, float]) -> float:
+    """Distance from ``point`` to the segment ``a``-``b``, in points."""
+    ax, ay = a
+    bx, by = b
+    dx, dy = bx - ax, by - ay
+    length = dx * dx + dy * dy
+    t = 0.0 if length == 0 else max(0.0, min(1.0, ((point.x - ax) * dx + (point.y - ay) * dy) / length))
+    cx, cy = ax + t * dx, ay + t * dy
+    return ((point.x - cx) ** 2 + (point.y - cy) ** 2) ** 0.5
+
+
+def _choice_label(choice) -> str:
+    """A list box's option, which MuPDF gives as a string or an (export, label) pair."""
+    if isinstance(choice, (list, tuple)):
+        return str(choice[-1]) if choice else ""
+    return str(choice)
 
 
 #: Words in a font name that make it a different face of its family.
