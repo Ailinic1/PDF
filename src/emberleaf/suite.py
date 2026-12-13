@@ -729,7 +729,11 @@ class EditingSuite(QObject):
     @Slot(int, int, QRectF, QRectF)
     def _on_geometry(self, pno: int, xref: int, old: QRectF, new: QRectF) -> None:
         doc = self.doc
-        if doc is None or doc.find_text_annot(pno, xref) is not None:
+        if (
+            doc is None
+            or doc.find_text_annot(pno, xref) is not None
+            or doc.find_markup_annot(pno, xref) is not None
+        ):
             return  # text boxes are the window's own business
         annot = doc.find_annot(pno, xref)
         if annot is None:
@@ -751,7 +755,11 @@ class EditingSuite(QObject):
     @Slot(int, int)
     def _on_delete(self, pno: int, xref: int) -> None:
         doc = self.doc
-        if doc is None or doc.find_text_annot(pno, xref) is not None:
+        if (
+            doc is None
+            or doc.find_text_annot(pno, xref) is not None
+            or doc.find_markup_annot(pno, xref) is not None
+        ):
             return
         self.delete_annotation(pno, xref)
 

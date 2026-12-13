@@ -63,6 +63,8 @@ QToolButton:checked {
 }
 
 QToolButton:disabled {
+    background: transparent;
+    border-color: transparent;
     color: @text_dim;
 }
 
@@ -102,6 +104,13 @@ QPlainTextEdit:focus {
     border-color: @accent;
 }
 
+QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled,
+QLineEdit:disabled, QPlainTextEdit:disabled, QTextEdit:disabled {
+    background: @surface;
+    color: @text_dim;
+    border-color: @surface_alt;
+}
+
 QComboBox::drop-down {
     subcontrol-origin: padding;
     subcontrol-position: center right;
@@ -114,8 +123,12 @@ QComboBox::down-arrow {
     height: 0;
     border-left: 4px solid transparent;
     border-right: 4px solid transparent;
-    border-top: 5px solid @accent2;
+    border-top: 5px solid @text;
     margin-right: 5px;
+}
+
+QComboBox::down-arrow:disabled {
+    border-top-color: @border;
 }
 
 QComboBox QAbstractItemView {
@@ -153,6 +166,80 @@ QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {
     border-top: 4px solid @text;
 }
 
+QSpinBox::up-button:disabled, QDoubleSpinBox::up-button:disabled,
+QSpinBox::down-button:disabled, QDoubleSpinBox::down-button:disabled {
+    background: @surface;
+}
+
+QSpinBox::up-arrow:disabled, QDoubleSpinBox::up-arrow:disabled {
+    border-bottom-color: @border;
+}
+
+QSpinBox::down-arrow:disabled, QDoubleSpinBox::down-arrow:disabled {
+    border-top-color: @border;
+}
+
+/* ---- checkboxes and radio buttons ------------------------------------- */
+
+QCheckBox, QRadioButton {
+    spacing: 6px;
+    color: @text;
+}
+
+QCheckBox:disabled, QRadioButton:disabled {
+    color: @text_dim;
+}
+
+QCheckBox::indicator, QRadioButton::indicator {
+    width: 14px;
+    height: 14px;
+    background: @base;
+    border: 2px solid @text_dim;
+}
+
+QCheckBox::indicator {
+    border-radius: 3px;
+}
+
+QRadioButton::indicator {
+    border-radius: 9px;
+}
+
+QCheckBox::indicator:hover, QRadioButton::indicator:hover {
+    border-color: @accent_hi;
+}
+
+QCheckBox::indicator:checked {
+    background: @accent;
+    border-color: @accent;
+}
+
+QRadioButton::indicator:checked {
+    background: qradialgradient(cx:0.5, cy:0.5, radius:0.5,
+                                fx:0.5, fy:0.5,
+                                stop:0 @accent, stop:0.52 @accent,
+                                stop:0.58 @base, stop:1 @base);
+    border-color: @accent;
+}
+
+QCheckBox::indicator:disabled, QRadioButton::indicator:disabled {
+    background: @surface;
+    border-color: @border;
+}
+
+QCheckBox::indicator:checked:disabled {
+    background: @border;
+    border-color: @border;
+}
+
+QRadioButton::indicator:checked:disabled {
+    background: qradialgradient(cx:0.5, cy:0.5, radius:0.5,
+                                fx:0.5, fy:0.5,
+                                stop:0 @border, stop:0.52 @border,
+                                stop:0.58 @surface, stop:1 @surface);
+    border-color: @border;
+}
+
 /* ---- buttons ---------------------------------------------------------- */
 
 QPushButton {
@@ -180,6 +267,13 @@ QPushButton:default {
     color: #202020;
     border-color: @accent2;
     font-weight: bold;
+}
+
+QPushButton:disabled, QPushButton:default:disabled {
+    background: @surface;
+    color: @text_dim;
+    border-color: @border;
+    font-weight: normal;
 }
 
 /* ---- menus ------------------------------------------------------------ */
@@ -223,8 +317,12 @@ QStatusBar::item {
     border: none;
 }
 
+QStatusBar QLabel {
+    background: transparent;
+}
+
 QLabel#statusRight {
-    color: @accent2;
+    color: @text;
     padding-right: 6px;
 }
 
@@ -506,7 +604,8 @@ QLabel#findStatus {
     padding: 0 4px;
 }
 
-QLineEdit#findField[failed="true"] {
+QLineEdit#findField[failed="true"],
+QLineEdit#printRange[failed="true"] {
     border-color: #d84315;
     background: @surface_alt;
 }

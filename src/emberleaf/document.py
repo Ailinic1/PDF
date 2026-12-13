@@ -72,6 +72,10 @@ _SNAP_SLOP = 36.0
 _LEVEL = 0.1
 
 
+#: PDF annotation subtypes Emberleaf handles as text-markup annotations.
+MARKUP_KINDS = ("Highlight", "StrikeOut")
+
+
 @dataclass(frozen=True)
 class TextAnnot:
     """A FreeText annotation, as Emberleaf's canvas needs to know it."""
@@ -87,6 +91,18 @@ class TextAnnot:
     @property
     def font_label(self) -> str:
         return FONT_LABELS.get(self.fontname, "Helvetica")
+
+
+@dataclass(frozen=True)
+class MarkupAnnot:
+    """A Highlight or StrikeOut annotation, as Emberleaf's canvas needs to know it."""
+
+    xref: int
+    pno: int
+    kind: str
+    rect: "pymupdf.Rect"
+    rects: tuple["pymupdf.Rect", ...]
+    color: tuple[float, float, float]
 
 
 @dataclass(frozen=True)
@@ -293,6 +309,7 @@ class PdfDocument:
         self._text_annots: dict[int, list[TextAnnot]] = {}
         self._annots: dict[int, list[AnnotInfo]] = {}
         self._fields: dict[int, list[FormField]] = {}
+        self._markup_annots: dict[int, list[MarkupAnnot]] = {}
         self._blocks: dict[int, list[TextBlock]] = {}
         #: Per-page search text, owned by :mod:`emberleaf.search`.
         self.search_cache: dict[int, object] = {}
@@ -639,6 +656,60 @@ class PdfDocument:
 
     def find_text_annot(self, pno: int, xref: int) -> TextAnnot | None:
         return next((a for a in self.text_annots(pno) if a.xref == xref), None)
+
+    def markup_annots(self, pno: int) -> list[MarkupAnnot]:
+        """Every Highlight and StrikeOut annotation on a page, newest last. Cached per page."""
+        cached = self._markup_annots.get(pno)
+        if cached is not None:
+            return cached
+        found: list[MarkupAnnot] = []
+        with self.lock:
+            page = self.doc[pno]  # keep the page alive: annots are bound to it
+            for annot in page.annots():
+                kind = annot.type[1]
+                if kind not in MARKUP_KINDS:
+                    continue
+                found.append(
+                    MarkupAnnot(
+                        xref=annot.xref,
+                        pno=pno,
+                        kind=kind,
+                        rect=pymupdf.Rect(annot.rect),
+                        rects=_markup_rects(annot),
+                        color=_stroke_rgb(annot.colors, kind),
+                    )
+                )
+        self._markup_annots[pno] = found
+        return found
+
+    def markup_annot_at(self, pno: int, point: "pymupdf.Point") -> MarkupAnnot | None:
+        """Topmost Highlight or StrikeOut containing ``point``; later annotations win."""
+        for annot in reversed(self.markup_annots(pno)):
+            if any(_rect_hits(rect, point) for rect in annot.rects):
+                return annot
+        return None
+
+    def find_markup_annot(self, pno: int, xref: int) -> MarkupAnnot | None:
+        return next((a for a in self.markup_annots(pno) if a.xref == xref), None)
+
+    def update_markup(
+        self,
+        pno: int,
+        xref: int,
+        color: tuple[float, float, float] | None = None,
+    ) -> bool:
+        """Change a Highlight or StrikeOut's colour in place and rebuild its appearance."""
+        if color is None:
+            return False
+        with self.lock:
+            page = self.doc[pno]
+            target = next((a for a in page.annots() if a.xref == xref), None)
+            if target is None or target.type[1] not in MARKUP_KINDS:
+                return False
+            target.set_colors(stroke=color)
+            target.update()
+            self._touch(pno)
+        return True
 
     def update_freetext(
         self,
@@ -1107,6 +1178,7 @@ class PdfDocument:
         self._text_annots.pop(pno, None)
         self._annots.pop(pno, None)
         self._fields.pop(pno, None)
+        self._markup_annots.pop(pno, None)
         self._blocks.pop(pno, None)
         self.search_cache.pop(pno, None)
 
@@ -1390,6 +1462,7 @@ class PdfDocument:
         self._text_annots.clear()
         self._annots.clear()
         self._fields.clear()
+        self._markup_annots.clear()
         self._blocks.clear()
         self.search_cache.clear()
         self.content_hash = file_hash(target)
@@ -1447,6 +1520,46 @@ def _choice_label(choice) -> str:
     if isinstance(choice, (list, tuple)):
         return str(choice[-1]) if choice else ""
     return str(choice)
+
+
+def _markup_rects(annot) -> tuple["pymupdf.Rect", ...]:
+    """Per-line rectangles of a Highlight or StrikeOut annotation."""
+    vertices = annot.vertices or []
+    rects: list[pymupdf.Rect] = []
+    for index in range(0, len(vertices) - 3, 4):
+        quad = pymupdf.Quad(vertices[index : index + 4])
+        rect = pymupdf.Rect(quad.rect)
+        if not rect.is_empty:
+            rects.append(rect)
+    if not rects:
+        rect = pymupdf.Rect(annot.rect)
+        if not rect.is_empty:
+            rects.append(rect)
+    return tuple(rects)
+
+
+def _stroke_rgb(colors: dict | None, kind: str) -> tuple[float, float, float]:
+    """Extract an RGB 0..1 triple from PyMuPDF's annotation ``colors`` dict."""
+    stroke = (colors or {}).get("stroke") or ()
+    if len(stroke) == 3:
+        return (float(stroke[0]), float(stroke[1]), float(stroke[2]))
+    if len(stroke) == 1:
+        grey = float(stroke[0])
+        return (grey, grey, grey)
+    if len(stroke) == 4:
+        c, m, y, k = (float(v) for v in stroke)
+        return ((1.0 - c) * (1.0 - k), (1.0 - m) * (1.0 - k), (1.0 - y) * (1.0 - k))
+    return (0.827, 0.184, 0.184) if kind == "StrikeOut" else (1.0, 0.835, 0.31)
+
+
+def _rect_hits(rect: "pymupdf.Rect", point: "pymupdf.Point") -> bool:
+    """Whether ``point`` hits a markup rectangle, padding very thin strips vertically."""
+    if rect.contains(point):
+        return True
+    if rect.height < 6.0:
+        pad = (6.0 - rect.height) / 2.0
+        return pymupdf.Rect(rect.x0, rect.y0 - pad, rect.x1, rect.y1 + pad).contains(point)
+    return False
 
 
 #: Words in a font name that make it a different face of its family.

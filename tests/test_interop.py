@@ -23,6 +23,8 @@ from emberleaf.theme import to_pdf_rgb  # noqa: E402
 
 TEXT_INK = "#ff6f00"
 HIGHLIGHT_INK = "#ffd54f"
+STRIKEOUT_INK = "#d32f2f"
+RECOLORED_STRIKEOUT_INK = "#1565c0"
 
 
 def count_near(path: Path, target: str, tolerance: int = 45) -> int:
@@ -62,10 +64,18 @@ def main() -> int:
     rects = doc.snap_selection(0, pymupdf.Point(80, 130), pymupdf.Point(460, 200))
     assert rects, "expected snapped text rectangles"
     doc.add_highlight(0, rects, to_pdf_rgb(HIGHLIGHT_INK))
+    strike_rects = doc.snap_selection(0, pymupdf.Point(80, 255), pymupdf.Point(460, 290))
+    assert strike_rects, "expected snapped strikethrough rectangles"
+    strike_xref = doc.add_strikethrough(0, strike_rects, to_pdf_rgb(STRIKEOUT_INK))
     doc.add_highlight(
         2,
         doc.snap_selection(2, pymupdf.Point(80, 130), pymupdf.Point(300, 145)),
         to_pdf_rgb(HIGHLIGHT_INK),
+    )
+    doc.add_strikethrough(
+        2,
+        doc.snap_selection(2, pymupdf.Point(80, 255), pymupdf.Point(300, 270)),
+        to_pdf_rgb(STRIKEOUT_INK),
     )
     incremental = doc.save()
     doc.close()
@@ -86,9 +96,14 @@ def main() -> int:
     rendered = next(workdir.glob("p-*.png"))
     text_pixels = count_near(rendered, TEXT_INK)
     highlight_pixels = count_near(rendered, HIGHLIGHT_INK)
-    print(f"poppler render: {text_pixels} text-ink px, {highlight_pixels} highlight px")
+    strikeout_pixels = count_near(rendered, STRIKEOUT_INK)
+    print(
+        f"poppler render: {text_pixels} text-ink px, {highlight_pixels} highlight px, "
+        f"{strikeout_pixels} strikeout px"
+    )
     assert text_pixels > 100, f"FreeText did not render in poppler ({text_pixels} px)"
     assert highlight_pixels > 2000, f"Highlight did not render in poppler ({highlight_pixels} px)"
+    assert strikeout_pixels > 150, f"StrikeOut did not render in poppler ({strikeout_pixels} px)"
 
     # --- and the annotation objects themselves are intact -------------------
     reopened = pymupdf.open(target)
@@ -97,8 +112,41 @@ def main() -> int:
     }
     kinds = {k: v for k, v in kinds.items() if v}
     print("annotation objects after round-trip:", kinds)
-    assert kinds == {0: ["FreeText", "Highlight"], 2: ["Highlight"]}, kinds
+    assert kinds == {
+        0: ["FreeText", "Highlight", "StrikeOut"],
+        2: ["Highlight", "StrikeOut"],
+    }, kinds
     reopened.close()
+
+    # --- recoloring an existing strikethrough also survives in poppler ------
+    recolor_doc = PdfDocument(target)
+    assert recolor_doc.update_markup(0, strike_xref, color=to_pdf_rgb(RECOLORED_STRIKEOUT_INK))
+    recolor_inc = recolor_doc.save()
+    recolor_doc.close()
+    print("recolored strikethrough saved incrementally:", recolor_inc)
+
+    subprocess.run(
+        [
+            "pdftoppm",
+            "-png",
+            "-r",
+            "100",
+            "-f",
+            "1",
+            "-l",
+            "1",
+            str(target),
+            str(workdir / "recolored"),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    recolored_png = next(workdir.glob("recolored-*.png"))
+    old_strike_px = count_near(recolored_png, STRIKEOUT_INK)
+    new_strike_px = count_near(recolored_png, RECOLORED_STRIKEOUT_INK)
+    print(f"poppler recolored strikeout: {old_strike_px} old red px, {new_strike_px} new blue px")
+    assert old_strike_px == 0, f"old StrikeOut colour still rendered ({old_strike_px} px)"
+    assert new_strike_px > 150, f"recolored StrikeOut did not render ({new_strike_px} px)"
 
     shutil.copy(target, ROOT / "tests/out/annotated-interop.pdf")
     shutil.rmtree(workdir, ignore_errors=True)

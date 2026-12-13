@@ -33,14 +33,24 @@ from .commands import (
     AddStrikeout,
     AnnotRef,
     DeleteFreeText,
+    DeleteMarkup,
     ReplacePageText,
     UndoStack,
     UpdateFreeText,
+    UpdateMarkup,
 )
 from .chapters import ChaptersPanel
 from .config import icon_path
 from .db import StateStore, ViewState
-from .document import FREETEXT_FONTS, PasswordRequired, PdfDocument, PdfError, pymupdf
+from .document import (
+    FREETEXT_FONTS,
+    MarkupAnnot,
+    PasswordRequired,
+    PdfDocument,
+    PdfError,
+    TextAnnot,
+    pymupdf,
+)
 from .findbar import FindBar
 from .pdffont import register_base14
 from .printing import PDF_PRINTER, PrintDialog, PrintSettings
@@ -174,17 +184,32 @@ class MainWindow(QMainWindow):
         active = self._when_active
         view.pageChanged.connect(active(tab, self._on_page_changed))
         view.zoomChanged.connect(active(tab, self._on_zoom_changed))
-        view.textCommitted.connect(active(tab, self._on_text_committed))
+        view.textCommitted.connect(
+            lambda pno, rect, text, fontsize, color, fontname, target=tab: self._on_text_committed(
+                pno, rect, text, fontsize, color, fontname, tab=target
+            )
+        )
         view.highlightRequested.connect(active(tab, self._on_highlight_requested))
         view.strikethroughRequested.connect(active(tab, self._on_strikethrough_requested))
         view.toolCleared.connect(active(tab, self.clear_tool))
         view.selectionChanged.connect(active(tab, self._on_selection_changed))
         view.annotGeometryChanged.connect(active(tab, self._on_annot_geometry_changed))
-        view.annotTextChanged.connect(active(tab, self._on_annot_text_changed))
+        view.annotTextChanged.connect(
+            lambda pno, xref, text, target=tab: self._on_annot_text_changed(
+                pno, xref, text, tab=target
+            )
+        )
         view.editingChanged.connect(active(tab, self._on_editing_changed))
-        view.pageTextChanged.connect(active(tab, self._on_page_text_changed))
+        view.uncommittedEditChanged.connect(active(tab, self._on_uncommitted_edit_changed))
+        view.pageTextChanged.connect(
+            lambda pno, block, text, target=tab: self._on_page_text_changed(
+                pno, block, text, tab=target
+            )
+        )
         view.annotDeleteRequested.connect(active(tab, self._on_annot_delete_requested))
-        tab.undo_stack.pageDirty.connect(active(tab, self._on_page_dirty))
+        tab.undo_stack.pageDirty.connect(
+            lambda pno, target=tab: self._on_page_dirty(pno, tab=target)
+        )
         tab.undo_stack.changed.connect(active(tab, self._update_undo_actions))
         self.suite.connect_tab(tab)
         # The chapter scan has to land even when its tab is in the background, so the
@@ -268,12 +293,12 @@ class MainWindow(QMainWindow):
         self.act_select.setChecked(True)
         self.act_select.setShortcut(QKeySequence("S"))
         self.act_select.setToolTip(
-            "Select tool: click a text box to move, resize or edit it (S)"
+            "Select tool: click a text box, highlight or strikethrough to select it (S)"
         )
         self.act_select.toggled.connect(self._on_tool_toggled)
 
-        self.act_delete = QAction("Delete box", self)
-        self.act_delete.setToolTip("Delete the selected text box (Del)")
+        self.act_delete = QAction("Delete", self)
+        self.act_delete.setToolTip("Delete the selected annotation (Del)")
         self.act_delete.triggered.connect(self._forward("delete_selected"))
         self.act_delete.setEnabled(False)
 
@@ -742,6 +767,8 @@ class MainWindow(QMainWindow):
         self.suite.on_tab_changed(tab)
         if tab is None or tab.doc is None:
             self.chapters.clear()
+            self.act_delete.setEnabled(False)
+            self.act_edit_box.setEnabled(False)
             self.status_file.setText("No document")
             self.status_right.setText("")
             if self.find_bar.isVisible():
@@ -765,10 +792,19 @@ class MainWindow(QMainWindow):
         self.chapters.set_current_page(tab.view.current_page)
 
         # A canvas that has just come forward has none of the toolbar's state yet.
-        self._push_text_style()
-        self._push_highlight_style()
-        self._push_strikethrough_style()
+        tab.view.set_text_style(
+            self.size_spin.value(),
+            self.text_color_button.color(),
+            self.font_box.currentText() or "Helvetica",
+        )
+        tab.view.set_highlight_color(self.highlight_color_button.color())
+        tab.view.set_strikethrough_color(self.strikethrough_color_button.color())
         self._on_tool_toggled(True)
+        selected = tab.view.selected_annot
+        if selected is not None:
+            self._on_selection_changed(selected.pno, selected.xref)
+        else:
+            self._on_selection_changed(-1, -1)
         self._on_zoom_changed(tab.view.zoom)
         self.status_file.setText(str(tab.doc.path or tab.doc.display_name))
         self.status_right.setText("")
@@ -1173,7 +1209,7 @@ class MainWindow(QMainWindow):
         if self.view is None or self.doc is None:
             return
         annot = self.view.selected_annot
-        if annot is None:
+        if not isinstance(annot, TextAnnot):
             return
         fontname = FREETEXT_FONTS.get(family, "helv")
         rgb = to_pdf_rgb(color)
@@ -1209,19 +1245,49 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _push_highlight_style(self) -> None:
+        if self._suppress_sync:
+            return
         color = self.highlight_color_button.color()
         view = self.view
         if view is not None:
             view.set_highlight_color(color)
         self.store.set_setting("highlight_color", color)
+        self._recolor_selection("Highlight", color)
 
     @Slot()
     def _push_strikethrough_style(self) -> None:
+        if self._suppress_sync:
+            return
         color = self.strikethrough_color_button.color()
         view = self.view
         if view is not None:
             view.set_strikethrough_color(color)
         self.store.set_setting("strikethrough_color", color)
+        self._recolor_selection("StrikeOut", color)
+
+    def _recolor_selection(self, kind: str, color: str) -> None:
+        """Apply a toolbar swatch change to a selected Highlight or StrikeOut."""
+        if self.view is None or self.doc is None or self.undo_stack is None:
+            return
+        annot = self.view.selected_annot
+        if not isinstance(annot, MarkupAnnot) or annot.kind != kind:
+            return
+        rgb = to_pdf_rgb(color)
+        if max(abs(a - b) for a, b in zip(annot.color, rgb)) < 0.004:
+            return
+        label = "Recolor strikethrough" if kind == "StrikeOut" else "Recolor highlight"
+        self.undo_stack.push(
+            UpdateMarkup(
+                doc=self.doc,
+                ref=self.undo_stack.refs.ref_for(annot.pno, annot.xref),
+                before=annot.color,
+                after=rgb,
+                label=label,
+            )
+        )
+        self.view.select_xref(annot.pno, annot.xref)
+        kind_name = "Strikethrough" if kind == "StrikeOut" else "Highlight"
+        self.status_right.setText(f"{kind_name} colour updated")
 
     @Slot()
     def clear_tool(self) -> None:
@@ -1255,20 +1321,27 @@ class MainWindow(QMainWindow):
             view.set_tool(Tool.SELECT)
             self.status_right.setText("")
 
-    @Slot(int, QRectF, str, float, str, str)
     def _on_text_committed(
-        self, pno: int, rect: QRectF, text: str, fontsize: float, color: str, fontname: str
+        self,
+        pno: int,
+        rect: QRectF,
+        text: str,
+        fontsize: float,
+        color: str,
+        fontname: str,
+        tab: DocumentTab | None = None,
     ) -> None:
-        if self.doc is None:
+        tab = tab or self.tab
+        if tab is None or tab.doc is None:
             return
         box = pymupdf.Rect(rect.left(), rect.top(), rect.right(), rect.bottom())
         # MuPDF lets overflowing FreeText spill out of its rectangle rather than
         # clipping, so the box is always grown to hold the wrapped text.
-        box = self.doc.fit_text_rect(box, text, float(fontsize), fontname)
+        box = tab.doc.fit_text_rect(box, text, float(fontsize), fontname)
         ref = AnnotRef(pno)
-        self.undo_stack.push(
+        tab.undo_stack.push(
             AddFreeText(
-                doc=self.doc,
+                doc=tab.doc,
                 ref=ref,
                 rect=box,
                 text=text,
@@ -1280,11 +1353,12 @@ class MainWindow(QMainWindow):
         # Drop back to the select tool with the new box selected, so it can be
         # positioned straight away - unless the box was put down by picking up
         # another tool, which stays picked up.
-        if self.tool_group.checkedAction() is self.act_text:
+        if tab is self.tab and self.tool_group.checkedAction() is self.act_text:
             self.clear_tool()
         if ref.xref is not None:
-            self.view.select_xref(pno, ref.xref)
-        self.status_right.setText(f"Text added on page {pno + 1}")
+            tab.view.select_xref(pno, ref.xref)
+        if tab is self.tab:
+            self.status_right.setText(f"Text added on page {pno + 1}")
 
     @Slot(int, list)
     def _on_highlight_requested(self, pno: int, rects: list) -> None:
@@ -1332,34 +1406,58 @@ class MainWindow(QMainWindow):
 
     @Slot(int, int)
     def _on_selection_changed(self, pno: int, xref: int) -> None:
-        """Mirror the selected box's styling into the annotation toolbar."""
+        """Mirror the selected annotation's styling into the annotation toolbar."""
         selected = pno >= 0 and xref >= 0
-        self.act_delete.setEnabled(selected)
-        self.act_edit_box.setEnabled(selected)
-        annot = self.view.selected_annot if selected else None
+        annot = self.view.selected_annot if selected and self.view is not None else None
+        is_text = isinstance(annot, TextAnnot)
+        is_markup = isinstance(annot, MarkupAnnot)
+        self.act_delete.setEnabled(annot is not None)
+        self.act_edit_box.setEnabled(is_text)
         if annot is None:
             self.status_right.setText("")
             return
         self._suppress_sync = True
-        self.font_box.setCurrentText(annot.font_label)
-        self.size_spin.setValue(annot.fontsize)
-        self.text_color_button.set_color(QColor.fromRgbF(*annot.color).name())
-        self._suppress_sync = False
-        self.status_right.setText(
-            "Text box selected - drag to move, handles to resize, double-click to edit"
-        )
-
-    def _on_page_text_changed(self, pno: int, block, text) -> None:
-        """Commit an edit to the page's own text (plain, or styled runs)."""
-        doc = self.doc
-        if doc is None:
+        if is_text:
+            self.font_box.setCurrentText(annot.font_label)
+            self.size_spin.setValue(annot.fontsize)
+            self.text_color_button.set_color(QColor.fromRgbF(*annot.color).name())
+            self._suppress_sync = False
+            self.status_right.setText(
+                "Text box selected - drag to move, handles to resize, double-click to edit"
+            )
             return
-        command = ReplacePageText(doc=doc, pno=pno, block=block, text=text)
-        self.undo_stack.push(command)
+        if is_markup:
+            hex_color = QColor.fromRgbF(*annot.color).name()
+            if annot.kind == "StrikeOut":
+                self.strikethrough_color_button.set_color(hex_color)
+                kind_label = "Strikethrough"
+            else:
+                self.highlight_color_button.set_color(hex_color)
+                kind_label = "Highlight"
+            self._suppress_sync = False
+            self.status_right.setText(
+                f"{kind_label} selected - pick a colour swatch to recolor, or press Del to delete"
+            )
+            return
+        self._suppress_sync = False
+
+    def _on_page_text_changed(
+        self, pno: int, block, text, tab: DocumentTab | None = None
+    ) -> None:
+        """Commit an edit to the page's own text (plain, or styled runs)."""
+        tab = tab or self.tab
+        if tab is None or tab.doc is None:
+            return
+        command = ReplacePageText(doc=tab.doc, pno=pno, block=block, text=text)
+        tab.undo_stack.push(command)
+        if tab is not self.tab:
+            return
         if command.after is None:
             self.status_right.setText("Nothing changed")
             return
-        message = f"Rewrote a paragraph on page {pno + 1} {_font_story(doc.edit_fonts(block, text))}"
+        message = (
+            f"Rewrote a paragraph on page {pno + 1} {_font_story(tab.doc.edit_fonts(block, text))}"
+        )
         if command.lines_added:
             # Nothing below the paragraph moves, so say so rather than let the reader
             # discover it.
@@ -1378,6 +1476,11 @@ class MainWindow(QMainWindow):
             self.status_right.setText(f"Editing in place - {hint}")
         elif self.status_right.text().startswith("Editing in place"):
             self.status_right.setText("")
+        self._update_enabled()
+
+    @Slot(bool)
+    def _on_uncommitted_edit_changed(self, _dirty: bool) -> None:
+        self._update_enabled()
 
     @Slot(int, int, QRectF, QRectF)
     def _on_annot_geometry_changed(
@@ -1406,61 +1509,81 @@ class MainWindow(QMainWindow):
             )
         )
 
-    @Slot(int, int, str)
-    def _on_annot_text_changed(self, pno: int, xref: int, text: str) -> None:
-        if self.doc is None:
+    def _on_annot_text_changed(
+        self, pno: int, xref: int, text: str, tab: DocumentTab | None = None
+    ) -> None:
+        tab = tab or self.tab
+        if tab is None or tab.doc is None:
             return
-        annot = self.doc.find_text_annot(pno, xref)
+        annot = tab.doc.find_text_annot(pno, xref)
         if annot is None or text == annot.text:
             return
         # Editing the content re-fits the box to it, in both directions.
-        fitted = self.doc.fit_text_rect(
+        fitted = tab.doc.fit_text_rect(
             annot.rect, text, annot.fontsize, annot.fontname, grow_only=False
         )
-        self.undo_stack.push(
+        tab.undo_stack.push(
             UpdateFreeText(
-                doc=self.doc,
-                ref=self.undo_stack.refs.ref_for(pno, xref),
+                doc=tab.doc,
+                ref=tab.undo_stack.refs.ref_for(pno, xref),
                 before={"text": annot.text, "rect": annot.rect},
                 after={"text": text, "rect": fitted},
             )
         )
-        self.view.select_xref(pno, xref)
-        self.status_right.setText("Text box updated")
+        tab.view.select_xref(pno, xref)
+        if tab is self.tab:
+            self.status_right.setText("Text box updated")
 
     @Slot(int, int)
     def _on_annot_delete_requested(self, pno: int, xref: int) -> None:
-        if self.doc is None:
+        if self.doc is None or self.undo_stack is None:
             return
-        snapshot = self.doc.find_text_annot(pno, xref)
-        if snapshot is None:
+        text_snapshot = self.doc.find_text_annot(pno, xref)
+        if text_snapshot is not None:
+            self.view.clear_selection()
+            self.undo_stack.push(
+                DeleteFreeText(
+                    doc=self.doc,
+                    ref=self.undo_stack.refs.ref_for(pno, xref),
+                    snapshot=text_snapshot,
+                )
+            )
+            self.status_right.setText("Text box deleted")
+            return
+        markup_snapshot = self.doc.find_markup_annot(pno, xref)
+        if markup_snapshot is None:
             return
         self.view.clear_selection()
+        is_strike = markup_snapshot.kind == "StrikeOut"
         self.undo_stack.push(
-            DeleteFreeText(
+            DeleteMarkup(
                 doc=self.doc,
                 ref=self.undo_stack.refs.ref_for(pno, xref),
-                snapshot=snapshot,
+                snapshot=markup_snapshot,
+                label="Delete strikethrough" if is_strike else "Delete highlight",
             )
         )
-        self.status_right.setText("Text box deleted")
+        self.status_right.setText(
+            "Strikethrough deleted" if is_strike else "Highlight deleted"
+        )
 
-    @Slot(int)
-    def _on_page_dirty(self, pno: int) -> None:
-        view = self.view
-        if view is None:
+    def _on_page_dirty(self, pno: int, tab: DocumentTab | None = None) -> None:
+        tab = tab or self.tab
+        if tab is None:
             return
         if pno < 0:
             self._on_document_restructured()
         else:
-            view.invalidate_page(pno)
-            view.refresh_selection()
-            if self.find_bar.isVisible() and self._find_tab is self.tab:
+            tab.view.invalidate_page(pno)
+            tab.view.refresh_selection()
+            if tab is self.tab and self.find_bar.isVisible() and self._find_tab is tab:
                 # Editing the page's text can add or remove hits on it.
                 self.search.refresh_page(pno)
+        self._refresh_tab_title(tab)
+        if tab is not self.tab:
+            return
         self.suite.on_document_changed(pno)
         self._update_title()
-        self._refresh_tab_title()
         self._update_enabled()
 
     def _on_document_restructured(self) -> None:
@@ -1551,6 +1674,11 @@ class MainWindow(QMainWindow):
 
     # -- saving -------------------------------------------------------------
 
+    def _commit_tab_editor(self, tab: DocumentTab | None) -> None:
+        """Commit any open in-place editor on ``tab`` before saving or closing it."""
+        if tab is not None and tab.view.text_editor_active:
+            tab.view.commit_text()
+
     @Slot()
     def save(self) -> bool:
         return self.save_tab(self.tab)
@@ -1558,6 +1686,7 @@ class MainWindow(QMainWindow):
     def save_tab(self, tab: DocumentTab | None) -> bool:
         if tab is None or tab.doc is None:
             return False
+        self._commit_tab_editor(tab)
         if tab.doc.path is None:
             return self.save_as(tab)
         return self._write(tab.doc.path, tab)
@@ -1567,6 +1696,7 @@ class MainWindow(QMainWindow):
         tab = tab or self.tab
         if tab is None or tab.doc is None:
             return False
+        self._commit_tab_editor(tab)
         suggested = str(tab.doc.path or Path.home() / "untitled.pdf")
         path, _filter = QFileDialog.getSaveFileName(
             self, "Save PDF as", suggested, "PDF documents (*.pdf)"
@@ -1580,6 +1710,7 @@ class MainWindow(QMainWindow):
     def _write(self, path: str | Path, tab: DocumentTab | None = None) -> bool:
         tab = tab or self.tab
         assert tab is not None and tab.doc is not None
+        self._commit_tab_editor(tab)
         try:
             xrefs_kept = tab.doc.save(path)
         except PdfError as exc:
@@ -1589,6 +1720,9 @@ class MainWindow(QMainWindow):
             # A full rewrite may renumber objects, so xref-keyed history is no longer
             # safe to replay.
             tab.undo_stack.clear()
+            tab.view.clear_selection()
+        else:
+            tab.view.refresh_selection()
         tab.renderer.invalidate()
         tab.view.viewport().update()
         self.persist_state(tab)
@@ -1608,7 +1742,10 @@ class MainWindow(QMainWindow):
 
     def _maybe_save_tab(self, tab: DocumentTab | None) -> bool:
         """Ask about one tab's unsaved annotations. False aborts whatever prompted it."""
-        if tab is None or tab.doc is None or not tab.doc.dirty:
+        if tab is None or tab.doc is None:
+            return True
+        self._commit_tab_editor(tab)
+        if not tab.doc.dirty:
             return True
         if tab is not self.tab:
             # Make it obvious which document is being asked about.
@@ -1642,8 +1779,11 @@ class MainWindow(QMainWindow):
 
     def _update_enabled(self) -> None:
         doc = self.doc
+        view = self.view
         has_doc = doc is not None
-        self.act_save.setEnabled(has_doc and doc.dirty)
+        self.act_save.setEnabled(
+            has_doc and (doc.dirty or (view is not None and view.has_uncommitted_edit))
+        )
         self.act_close_tab.setEnabled(has_doc)
         for action in (self.act_find, self.act_find_next, self.act_find_previous):
             action.setEnabled(has_doc)

@@ -19,6 +19,7 @@ from .document import (
     FONT_LABELS,
     FREETEXT_FONTS,
     LINE_FACTOR,
+    MarkupAnnot,
     PdfDocument,
     TextAnnot,
     pymupdf,
@@ -235,6 +236,8 @@ class PdfView(QGraphicsView):
     annotTextChanged = Signal(int, int, str)
     #: An in-place editor opened (``True``) or closed (``False``).
     editingChanged = Signal(bool)
+    #: Whether the open in-place editor holds changes not yet committed to the document.
+    uncommittedEditChanged = Signal(bool)
     #: ``(page, block, new runs)`` after editing the page's own text.
     pageTextChanged = Signal(int, object, object)
     annotDeleteRequested = Signal(int, int)
@@ -294,7 +297,7 @@ class PdfView(QGraphicsView):
         #: Width over height of the picture the image tool is placing, to preview it.
         self.image_aspect = 1.0
         self._tool = Tool.SELECT
-        self._selected: TextAnnot | None = None
+        self._selected: TextAnnot | MarkupAnnot | None = None
         self._drag_handle: Handle | None = None
         self._drag_origin = QPointF()
         self._drag_start_rect = QRectF()
@@ -305,6 +308,8 @@ class PdfView(QGraphicsView):
         self._new_box_rect: QRectF | None = None
         self._edit_target: tuple[int, int] | None = None
         self._editor: InlineTextItem | None = None
+        self._editor_initial_text: str | None = None
+        self._has_uncommitted_edit = False
         #: The annotation hidden behind the open editor, so it can be shown again.
         self._hidden_annot: tuple[int, int] | None = None
         #: The paragraph of page text being edited, and the patch covering it.
@@ -697,6 +702,25 @@ class PdfView(QGraphicsView):
         """The open in-place editor, if there is one."""
         return self._editor
 
+    @property
+    def has_uncommitted_edit(self) -> bool:
+        """Whether an open in-place editor holds changes not yet committed."""
+        editor = self._editor
+        if editor is None:
+            return False
+        text = editor.text()
+        if self._page_block is not None:
+            return bool(text.strip()) and text.strip() != self._page_block.text.strip()
+        if self._edit_target is not None:
+            return text != (self._editor_initial_text or "")
+        return bool(text.strip())
+
+    def _sync_uncommitted_edit(self) -> None:
+        dirty = self.has_uncommitted_edit
+        if dirty != self._has_uncommitted_edit:
+            self._has_uncommitted_edit = dirty
+            self.uncommittedEditChanged.emit(dirty)
+
     def set_text_style(self, fontsize: float, color: str, family: str) -> None:
         self.text_fontsize = float(fontsize)
         self.text_color = color
@@ -726,6 +750,7 @@ class PdfView(QGraphicsView):
             page_rect = _clamp_rect(page_rect, page)
         self._text_page = item.pno
         self._edit_target = None
+        self._editor_initial_text = ""
         self._open_editor(
             item.pno,
             page_rect,
@@ -742,6 +767,7 @@ class PdfView(QGraphicsView):
         self.cancel_text()
         self._edit_target = (annot.pno, annot.xref)
         self._text_page = None
+        self._editor_initial_text = annot.text
         if self._doc is not None and self._doc.set_annot_hidden(annot.pno, annot.xref, True):
             self._hidden_annot = (annot.pno, annot.xref)
             self._rerender_page(annot.pno)
@@ -796,6 +822,8 @@ class PdfView(QGraphicsView):
             # undoing it, takes it away.
             editor.cancelled.connect(editor.commit)
         self._editor = editor
+        editor.document().contentsChanged.connect(self._sync_uncommitted_edit)
+        self._sync_uncommitted_edit()
         self.setFocus(Qt.FocusReason.OtherFocusReason)
         editor.activate()
         if caret_at is not None:
@@ -813,6 +841,12 @@ class PdfView(QGraphicsView):
 
     def cancel_text(self) -> None:
         self._close_editor()
+
+    def commit_text(self) -> None:
+        """Commit whichever in-place editor is open, if any."""
+        editor = self._editor
+        if editor is not None:
+            editor.commit()
 
     def put_down_text(self) -> None:
         """Close the editor the way Escape does: a text box keeps what it holds, an
@@ -836,6 +870,7 @@ class PdfView(QGraphicsView):
         self._editor = None
         self._text_page = None
         self._edit_target = None
+        self._editor_initial_text = None
         if editor is not None:
             editor.deactivate()
             scene = editor.scene()
@@ -854,7 +889,9 @@ class PdfView(QGraphicsView):
             pno, xref = hidden
             self._doc.set_annot_hidden(pno, xref, False)
             self._rerender_page(pno)
-        self.setFocus(Qt.FocusReason.OtherFocusReason)
+        self._sync_uncommitted_edit()
+        if self.isVisible():
+            self.setFocus(Qt.FocusReason.OtherFocusReason)
         if editor is not None:
             self.editingChanged.emit(False)
 
@@ -1050,9 +1087,25 @@ class PdfView(QGraphicsView):
             # While a box is being edited it has to look exactly like a box that is
             # not being edited, so the frame and handles stay away.
             return
-        live = self._drag_rect or self._rect_of(selected)
         accent = QColor(self.colors["accent"])
         accent2 = QColor(self.colors["accent2"])
+        if isinstance(selected, MarkupAnnot):
+            painter.save()
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            frame = QPen(accent)
+            frame.setCosmetic(True)
+            frame.setWidth(2)
+            frame.setStyle(Qt.PenStyle.DashLine)
+            painter.setPen(frame)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            for box in selected.rects:
+                qrect = QRectF(box.x0, box.y0, box.width, box.height).adjusted(
+                    -1.0, -1.0, 1.0, 1.0
+                )
+                painter.drawRect(qrect)
+            painter.restore()
+            return
+        live = self._drag_rect or self._rect_of(selected)
         scale = 1.0 / max(self._zoom, 0.01)
 
         painter.save()
@@ -1130,25 +1183,29 @@ class PdfView(QGraphicsView):
         )
 
     @property
-    def selected_annot(self) -> TextAnnot | None:
-        """The selected text box, if what is selected is a text box."""
-        return self._selected if isinstance(self._selected, TextAnnot) else None
+    def selected_annot(self) -> TextAnnot | MarkupAnnot | None:
+        """The selected text box or markup annotation, if one is selected."""
+        return self._selected if isinstance(self._selected, (TextAnnot, MarkupAnnot)) else None
 
     @property
-    def selected_any(self) -> "TextAnnot | AnnotInfo | None":
-        """Whatever annotation is selected: a text box, a shape, a stamp, a note..."""
+    def selected_any(self) -> "TextAnnot | MarkupAnnot | AnnotInfo | None":
+        """Whatever annotation is selected: a text box, markup, shape, stamp, note..."""
         return self._selected
 
-    def _pick(self, pno: int, point: QPointF) -> "TextAnnot | AnnotInfo | None":
-        """The annotation a click lands on: a text box first, then anything else."""
+    def _pick(self, pno: int, point: QPointF) -> "TextAnnot | MarkupAnnot | AnnotInfo | None":
+        """The annotation a click lands on: text box, then markup, then anything else."""
         if self._doc is None:
             return None
-        annot = self._doc.text_annot_at(pno, _to_point(point))
+        pt = _to_point(point)
+        annot = self._doc.text_annot_at(pno, pt)
         if annot is not None:
             return annot
-        return self._doc.annot_at(pno, _to_point(point))
+        markup = self._doc.markup_annot_at(pno, pt)
+        if markup is not None:
+            return markup
+        return self._doc.annot_at(pno, pt)
 
-    def select_annot(self, annot: TextAnnot | None) -> None:
+    def select_annot(self, annot: "TextAnnot | MarkupAnnot | AnnotInfo | None") -> None:
         previous = self._selected
         self._selected = annot
         for item in (previous, annot):
@@ -1164,23 +1221,34 @@ class PdfView(QGraphicsView):
             self.select_annot(None)
 
     def refresh_selection(self) -> None:
-        """Re-read the selected box from the document after it changed."""
+        """Re-read the selected annotation from the document after it changed."""
         if self._selected is None or self._doc is None:
             return
-        if isinstance(self._selected, TextAnnot):
-            current = self._doc.find_text_annot(self._selected.pno, self._selected.xref)
+        previous = self._selected
+        if isinstance(previous, TextAnnot):
+            current = self._doc.find_text_annot(previous.pno, previous.xref)
+        elif isinstance(previous, MarkupAnnot):
+            current = self._doc.find_markup_annot(previous.pno, previous.xref)
         else:
-            current = self._doc.find_annot(self._selected.pno, self._selected.xref)
+            current = self._doc.find_annot(previous.pno, previous.xref)
         self._selected = current
         if current is None:
+            if 0 <= previous.pno < len(self._items):
+                self._items[previous.pno].update()
             self.selectionChanged.emit(-1, -1)
         else:
             self._items[current.pno].update()
+            if current != previous:
+                self.selectionChanged.emit(current.pno, current.xref)
 
     def select_xref(self, pno: int, xref: int) -> None:
         if self._doc is None:
             return
-        annot = self._doc.find_text_annot(pno, xref) or self._doc.find_annot(pno, xref)
+        annot = (
+            self._doc.find_text_annot(pno, xref)
+            or self._doc.find_markup_annot(pno, xref)
+            or self._doc.find_annot(pno, xref)
+        )
         self.select_annot(annot)
 
     def _handle_at(self, pno: int, point: QPointF) -> Handle | None:
@@ -1600,7 +1668,7 @@ class PdfView(QGraphicsView):
 
     def _update_box_drag(self, position) -> None:
         selected = self._selected
-        if selected is None:
+        if not isinstance(selected, TextAnnot):
             return
         item = self._items[selected.pno]
         current = item.mapFromScene(self.mapToScene(position))
@@ -1611,7 +1679,7 @@ class PdfView(QGraphicsView):
 
     def _end_box_drag(self, position) -> None:
         selected = self._selected
-        if selected is None:
+        if not isinstance(selected, TextAnnot):
             self._drag_handle = None
             self._drag_rect = None
             return
@@ -1694,28 +1762,31 @@ class PdfView(QGraphicsView):
                 self.delete_selected()
                 event.accept()
                 return
-            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_F2):
-                self.edit_selected()
-                event.accept()
-                return
-            nudge = 1.0 if not (event.modifiers() & Qt.KeyboardModifier.ShiftModifier) else 10.0
-            arrows = {
-                Qt.Key.Key_Left: (-nudge, 0.0),
-                Qt.Key.Key_Right: (nudge, 0.0),
-                Qt.Key.Key_Up: (0.0, -nudge),
-                Qt.Key.Key_Down: (0.0, nudge),
-            }
-            if key in arrows and not (event.modifiers() & Qt.KeyboardModifier.ControlModifier):
-                dx, dy = arrows[key]
-                old_rect = self._rect_of(self._selected)
-                page = self._items[self._selected.pno].boundingRect()
-                new_rect = _clamp_rect(old_rect.translated(dx, dy), page)
-                if new_rect != old_rect:
-                    self.annotGeometryChanged.emit(
-                        self._selected.pno, self._selected.xref, old_rect, new_rect
-                    )
-                event.accept()
-                return
+            if isinstance(self._selected, TextAnnot):
+                if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_F2):
+                    self.edit_selected()
+                    event.accept()
+                    return
+                nudge = (
+                    1.0 if not (event.modifiers() & Qt.KeyboardModifier.ShiftModifier) else 10.0
+                )
+                arrows = {
+                    Qt.Key.Key_Left: (-nudge, 0.0),
+                    Qt.Key.Key_Right: (nudge, 0.0),
+                    Qt.Key.Key_Up: (0.0, -nudge),
+                    Qt.Key.Key_Down: (0.0, nudge),
+                }
+                if key in arrows and not (event.modifiers() & Qt.KeyboardModifier.ControlModifier):
+                    dx, dy = arrows[key]
+                    old_rect = self._rect_of(self._selected)
+                    page = self._items[self._selected.pno].boundingRect()
+                    new_rect = _clamp_rect(old_rect.translated(dx, dy), page)
+                    if new_rect != old_rect:
+                        self.annotGeometryChanged.emit(
+                            self._selected.pno, self._selected.xref, old_rect, new_rect
+                        )
+                    event.accept()
+                    return
         if key in (Qt.Key.Key_PageDown, Qt.Key.Key_Space):
             self.next_page()
             event.accept()

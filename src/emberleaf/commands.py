@@ -24,7 +24,7 @@ if TYPE_CHECKING:  # pragma: no cover
 
     import pymupdf
 
-    from .document import PdfDocument, TextAnnot
+    from .document import MarkupAnnot, PdfDocument, TextAnnot
     from .textedit import PageState, Run, TextBlock
 
 log = logging.getLogger(__name__)
@@ -203,6 +203,56 @@ class AddStrikethrough:
 
 
 AddStrikeout = AddStrikethrough
+
+
+@dataclass
+class UpdateMarkup:
+    """Change a Highlight or StrikeOut annotation's colour."""
+
+    doc: "PdfDocument"
+    ref: AnnotRef
+    before: tuple[float, float, float]
+    after: tuple[float, float, float]
+    label: str = "Recolor markup"
+
+    @property
+    def pno(self) -> int:
+        return self.ref.pno
+
+    def do(self) -> None:
+        if self.ref.xref is not None:
+            self.doc.update_markup(self.ref.pno, self.ref.xref, color=self.after)
+
+    def undo(self) -> None:
+        if self.ref.xref is not None:
+            self.doc.update_markup(self.ref.pno, self.ref.xref, color=self.before)
+
+
+@dataclass
+class DeleteMarkup:
+    """Remove a Highlight or StrikeOut annotation, remembering enough to put it back."""
+
+    doc: "PdfDocument"
+    ref: AnnotRef
+    snapshot: "MarkupAnnot"
+    label: str = "Delete markup"
+
+    @property
+    def pno(self) -> int:
+        return self.ref.pno
+
+    def do(self) -> None:
+        if self.ref.xref is not None:
+            self.doc.delete_annot(self.ref.pno, self.ref.xref)
+            self.ref.xref = None
+
+    def undo(self) -> None:
+        snap = self.snapshot
+        rects = list(snap.rects)
+        if snap.kind == "StrikeOut":
+            self.ref.xref = self.doc.add_strikethrough(self.ref.pno, rects, snap.color)
+        else:
+            self.ref.xref = self.doc.add_highlight(self.ref.pno, rects, snap.color)
 
 
 @dataclass
