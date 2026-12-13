@@ -69,6 +69,7 @@ def check_text_selection_menu(win: MainWindow) -> None:
         "Underline",
         "Strikethrough",
         "Squiggly",
+        "Mark for redaction",
         "Clear selection",
     ], f"unexpected text-selection menu: {labels}"
 

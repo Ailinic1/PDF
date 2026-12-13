@@ -50,6 +50,7 @@ from .document import (
     MarkupAnnot,
     PdfDocument,
     PdfLink,
+    RedactAnnot,
     TextAnnot,
     pymupdf,
 )
@@ -62,6 +63,7 @@ from .render import PageRenderer
 from .theme import (
     DARK,
     DEFAULT_HIGHLIGHT_COLOR,
+    DEFAULT_REDACT_COLOR,
     DEFAULT_SQUIGGLY_COLOR,
     DEFAULT_STRIKETHROUGH_COLOR,
     DEFAULT_TEXT_COLOR,
@@ -71,6 +73,7 @@ from .theme import (
 log = logging.getLogger(__name__)
 
 PAGE_GAP = 14.0  # points of breathing room between pages
+SPREAD_GAP = 14.0  # horizontal gutter between two facing pages
 MARGIN = 12.0
 MIN_ZOOM = 0.1
 MAX_ZOOM = 8.0
@@ -109,6 +112,50 @@ TEXT_SELECT_ALPHA = 95
 SMOOTH_SCROLL_MS = 220
 
 
+class PageLayout(Enum):
+    """How pages are arranged on the canvas."""
+
+    CONTINUOUS = "continuous"
+    SINGLE = "single"
+    FACING = "facing"
+
+
+def parse_page_layout(value: PageLayout | str | None) -> PageLayout:
+    """Normalise a stored layout name into a :class:`PageLayout` value."""
+    if isinstance(value, PageLayout):
+        return value
+    if isinstance(value, str):
+        normalised = value.strip().lower()
+        for member in PageLayout:
+            if member.value == normalised:
+                return member
+    return PageLayout.CONTINUOUS
+
+
+def compute_spread_rows(page_count: int, cover_page: bool = False) -> list[tuple[int, ...]]:
+    """Group ``0 .. page_count - 1`` into facing two-page rows.
+
+    When ``cover_page`` is true, page 0 stands alone on the first row and the
+    remaining pages pair up as ``(1, 2)``, ``(3, 4)``, and so on.
+    """
+    if page_count <= 0:
+        return []
+    rows: list[tuple[int, ...]] = []
+    start = 0
+    if cover_page:
+        rows.append((0,))
+        start = 1
+    pno = start
+    while pno < page_count:
+        if pno + 1 < page_count:
+            rows.append((pno, pno + 1))
+            pno += 2
+        else:
+            rows.append((pno,))
+            pno += 1
+    return rows
+
+
 class Tool(Enum):
     """Which pointer tool is armed."""
 
@@ -122,6 +169,8 @@ class Tool(Enum):
     STRIKETHROUGH = "strikethrough"
     UNDERLINE = "underline"
     SQUIGGLY = "squiggly"
+    #: Mark text ranges or rectangular regions for permanent redaction.
+    REDACT = "redact"
     #: Edit the words already in the PDF, as opposed to annotating over them.
     PAGE_TEXT = "page_text"
     UNDERLINE = "underline"
@@ -148,7 +197,13 @@ LINE_TOOLS = {Tool.LINE, Tool.ARROW}
 
 Tool.STRIKEOUT = Tool.STRIKETHROUGH
 
-_MARKUP_TOOLS = (Tool.HIGHLIGHT, Tool.STRIKETHROUGH, Tool.UNDERLINE, Tool.SQUIGGLY)
+_MARKUP_TOOLS = (
+    Tool.HIGHLIGHT,
+    Tool.STRIKETHROUGH,
+    Tool.UNDERLINE,
+    Tool.SQUIGGLY,
+    Tool.REDACT,
+)
 
 
 class Handle(Enum):
@@ -173,7 +228,7 @@ class CanvasContext:
     pno: int
     page_point: QPointF
     viewport_pos: QPoint
-    annot: TextAnnot | MarkupAnnot | None = None
+    annot: TextAnnot | RedactAnnot | MarkupAnnot | None = None
     selection_rects: tuple[QRectF, ...] = ()
     selection_text: str = ""
 
@@ -207,7 +262,15 @@ def handle_points(rect: QRectF) -> dict[Handle, QPointF]:
     }
 
 
-def resize_rect(rect: QRectF, handle: Handle, dx: float, dy: float) -> QRectF:
+def resize_rect(
+    rect: QRectF,
+    handle: Handle,
+    dx: float,
+    dy: float,
+    *,
+    min_w: float = MIN_BOX_W,
+    min_h: float = MIN_BOX_H,
+) -> QRectF:
     """Apply a drag delta to ``rect``, honouring which handle was grabbed."""
     if handle is Handle.MOVE:
         return rect.translated(dx, dy)
@@ -221,16 +284,16 @@ def resize_rect(rect: QRectF, handle: Handle, dx: float, dy: float) -> QRectF:
     if handle in (Handle.S, Handle.SW, Handle.SE):
         bottom += dy
     # Keep the box usable even if the user drags an edge past its opposite.
-    if right - left < MIN_BOX_W:
+    if right - left < min_w:
         if handle in (Handle.W, Handle.NW, Handle.SW):
-            left = right - MIN_BOX_W
+            left = right - min_w
         else:
-            right = left + MIN_BOX_W
-    if bottom - top < MIN_BOX_H:
+            right = left + min_w
+    if bottom - top < min_h:
         if handle in (Handle.N, Handle.NW, Handle.NE):
-            top = bottom - MIN_BOX_H
+            top = bottom - min_h
         else:
-            bottom = top + MIN_BOX_H
+            bottom = top + min_h
     return QRectF(QPointF(left, top), QPointF(right, bottom))
 
 
@@ -285,12 +348,14 @@ class PdfView(QGraphicsView):
 
     pageChanged = Signal(int)
     zoomChanged = Signal(float)
+    layoutChanged = Signal(object, bool)
     #: ``(page, rect, text, fontsize, colour hex, PDF base font)``
     textCommitted = Signal(int, QRectF, str, float, str, str)
     highlightRequested = Signal(int, list)
     strikethroughRequested = Signal(int, list)
     underlineRequested = Signal(int, list)
     squigglyRequested = Signal(int, list)
+    redactionRequested = Signal(int, list)
     #: Escape pressed with no text box open: the window should disarm the active tool.
     toolCleared = Signal()
     #: ``(page, xref)``; ``(-1, -1)`` when the selection is cleared.
@@ -346,6 +411,13 @@ class PdfView(QGraphicsView):
         self.renderer: PageRenderer | None = None
         self._items: list[PageItem] = []
         self._offsets: list[float] = []
+        self._layout: PageLayout = PageLayout.CONTINUOUS
+        self._cover_page: bool = False
+        self._spread_rows: list[tuple[int, ...]] = []
+        self._page_row: dict[int, int] = {}
+        self._row_tops: list[float] = []
+        self._row_rects: list[QRectF] = []
+        self._programmatic_scroll: bool = False
         self._zoom = 1.0
         self._fit_mode = "none"
         self._current_page = 0
@@ -357,11 +429,14 @@ class PdfView(QGraphicsView):
         self.strikethrough_color = DEFAULT_STRIKETHROUGH_COLOR
         self.underline_color = DEFAULT_UNDERLINE_COLOR
         self.squiggly_color = DEFAULT_SQUIGGLY_COLOR
+        self.redact_color = DEFAULT_REDACT_COLOR
         self.strikeoutRequested = self.strikethroughRequested
         self._hl_page: int | None = None
         self._hl_start = QPointF()
+        self._hl_origin = QPoint()
         self._hl_rects: list[QRectF] = []
         self._hl_tool = Tool.HIGHLIGHT
+        self._redact_rect_mode = False
         self._text_sel_page: int | None = None
         self._text_sel_start = QPointF()
         self._text_sel_origin = QPoint()
@@ -384,7 +459,7 @@ class PdfView(QGraphicsView):
         #: Width over height of the picture the image tool is placing, to preview it.
         self.image_aspect = 1.0
         self._tool = Tool.SELECT
-        self._selected: TextAnnot | MarkupAnnot | None = None
+        self._selected: TextAnnot | RedactAnnot | MarkupAnnot | None = None
         self._drag_handle: Handle | None = None
         self._drag_origin = QPointF()
         self._drag_start_rect = QRectF()
@@ -448,6 +523,36 @@ class PdfView(QGraphicsView):
             renderer.pageReady.connect(self._on_page_ready)
         self.rebuild_scene()
 
+    @property
+    def page_layout(self) -> PageLayout:
+        return self._layout
+
+    @property
+    def cover_page(self) -> bool:
+        return self._cover_page
+
+    @property
+    def spread_rows(self) -> list[tuple[int, ...]]:
+        return list(self._spread_rows)
+
+    def set_page_layout(
+        self, layout: PageLayout | str, cover_page: bool | None = None
+    ) -> None:
+        """Switch between continuous, single-page, and two-page facing layouts."""
+        new_layout = parse_page_layout(layout)
+        new_cover = self._cover_page if cover_page is None else bool(cover_page)
+        if new_layout is self._layout and new_cover == self._cover_page:
+            return
+        self._layout = new_layout
+        self._cover_page = new_cover
+        if self._doc is not None:
+            self.relayout(target_page=self._current_page, keep_selection=True)
+        self.layoutChanged.emit(self._layout, self._cover_page)
+
+    def set_cover_page(self, enabled: bool) -> None:
+        """Toggle whether page 1 stands alone as a cover in facing layout."""
+        self.set_page_layout(self._layout, cover_page=bool(enabled))
+
     def rebuild_scene(self) -> None:
         self._stop_scroll_animation()
         self._set_hover_link(None)
@@ -460,22 +565,119 @@ class PdfView(QGraphicsView):
         scene.clear()
         self._items = []
         self._offsets = []
+        self._spread_rows = []
+        self._page_row = {}
+        self._row_tops = []
+        self._row_rects = []
         if self._doc is None:
             scene.setSceneRect(QRectF(0, 0, 1, 1))
             return
 
         sizes = self._doc.page_sizes()
-        content_width = max((w for w, _h in sizes), default=1.0)
-        y = MARGIN
+        if not sizes:
+            self._current_page = 0
+            scene.setSceneRect(QRectF(0, 0, 1, 1))
+            return
+        self._current_page = max(0, min(self._current_page, len(sizes) - 1))
+
         for pno, (width, height) in enumerate(sizes):
             item = PageItem(pno, width, height, self)
-            item.setPos(MARGIN + (content_width - width) / 2.0, y)
             scene.addItem(item)
             self._items.append(item)
-            self._offsets.append(y)
-            y += height + PAGE_GAP
-        total_height = y - PAGE_GAP + MARGIN
-        scene.setSceneRect(QRectF(0, 0, content_width + 2 * MARGIN, total_height))
+
+        if self._layout is PageLayout.SINGLE:
+            for pno, (width, height) in enumerate(sizes):
+                item = self._items[pno]
+                item.setPos(MARGIN, MARGIN)
+                item.setVisible(pno == self._current_page)
+                self._offsets.append(MARGIN)
+                self._spread_rows.append((pno,))
+                self._page_row[pno] = pno
+                self._row_tops.append(MARGIN)
+                self._row_rects.append(QRectF(MARGIN, MARGIN, width, height))
+            w, h = sizes[self._current_page]
+            scene.setSceneRect(QRectF(0, 0, w + 2 * MARGIN, h + 2 * MARGIN))
+        elif self._layout is PageLayout.FACING:
+            rows = compute_spread_rows(len(sizes), cover_page=self._cover_page)
+            self._spread_rows = rows
+            self._offsets = [0.0] * len(sizes)
+            has_pair = any(len(row) == 2 for row in rows)
+            if has_pair:
+                max_left_w = max(
+                    (sizes[row[0]][0] for row in rows if len(row) == 2), default=0.0
+                )
+                max_right_w = max(
+                    (sizes[row[1]][0] for row in rows if len(row) == 2), default=0.0
+                )
+                for row_idx, row in enumerate(rows):
+                    if len(row) == 1 and not (self._cover_page and row_idx == 0):
+                        max_left_w = max(max_left_w, sizes[row[0]][0])
+                spread_w = max_left_w + SPREAD_GAP + max_right_w
+                content_width = max(spread_w, max((w for w, _h in sizes), default=1.0))
+                spine_x = (
+                    MARGIN + (content_width - spread_w) / 2.0 + max_left_w + SPREAD_GAP / 2.0
+                )
+            else:
+                content_width = max((w for w, _h in sizes), default=1.0)
+                spine_x = MARGIN + content_width / 2.0
+
+            y = MARGIN
+            for row_idx, row in enumerate(rows):
+                row_h = max(sizes[pno][1] for pno in row)
+                row_rect = QRectF()
+                if len(row) == 2:
+                    p_left, p_right = row
+                    wl, hl = sizes[p_left]
+                    wr, hr = sizes[p_right]
+                    xl = spine_x - SPREAD_GAP / 2.0 - wl
+                    yl = y + (row_h - hl) / 2.0
+                    xr = spine_x + SPREAD_GAP / 2.0
+                    yr = y + (row_h - hr) / 2.0
+                    for pno, x, yp, w, h in (
+                        (p_left, xl, yl, wl, hl),
+                        (p_right, xr, yr, wr, hr),
+                    ):
+                        item = self._items[pno]
+                        item.setVisible(True)
+                        item.setPos(x, yp)
+                        self._offsets[pno] = yp
+                        self._page_row[pno] = row_idx
+                        row_rect = row_rect.united(QRectF(x, yp, w, h))
+                else:
+                    pno = row[0]
+                    w, h = sizes[pno]
+                    is_cover = self._cover_page and row_idx == 0
+                    if has_pair and not is_cover:
+                        x = spine_x - SPREAD_GAP / 2.0 - w
+                    else:
+                        x = MARGIN + (content_width - w) / 2.0
+                    item = self._items[pno]
+                    item.setVisible(True)
+                    item.setPos(x, y)
+                    self._offsets[pno] = y
+                    self._page_row[pno] = row_idx
+                    row_rect = QRectF(x, y, w, h)
+                self._row_tops.append(y)
+                self._row_rects.append(row_rect)
+                y += row_h + PAGE_GAP
+            total_height = max(1.0, y - PAGE_GAP + MARGIN)
+            scene.setSceneRect(QRectF(0, 0, content_width + 2 * MARGIN, total_height))
+        else:
+            content_width = max((w for w, _h in sizes), default=1.0)
+            y = MARGIN
+            for pno, (width, height) in enumerate(sizes):
+                item = self._items[pno]
+                item.setVisible(True)
+                x = MARGIN + (content_width - width) / 2.0
+                item.setPos(x, y)
+                self._offsets.append(y)
+                self._spread_rows.append((pno,))
+                self._page_row[pno] = pno
+                self._row_tops.append(y)
+                self._row_rects.append(QRectF(x, y, width, height))
+                y += height + PAGE_GAP
+            total_height = max(1.0, y - PAGE_GAP + MARGIN)
+            scene.setSceneRect(QRectF(0, 0, content_width + 2 * MARGIN, total_height))
         self._apply_transform()
         self._refresh_visible()
 
@@ -491,6 +693,7 @@ class PdfView(QGraphicsView):
         )
         if not keep_selection:
             self.clear_selection()
+        self._current_page = max(0, current)
         self.rebuild_scene()
         if not self._items:
             self._current_page = 0
@@ -594,15 +797,17 @@ class PdfView(QGraphicsView):
         if not self._items or not self._viewport_is_real():
             self._fit_mode = "page"
             return
-        item = self._items[min(self._current_page, len(self._items) - 1)]
-        # As seen, so a turned page is fitted the way round it is shown.
-        rect = item.mapRectToScene(item.boundingRect())
+        pno = min(self._current_page, len(self._items) - 1)
+        if self._layout is PageLayout.FACING and pno in self._page_row:
+            rect = self._row_rects[self._page_row[pno]]
+        else:
+            rect = self._items[pno].boundingRect()
         scale = min(
-            (self.viewport().width() - 2 * MARGIN) / rect.width(),
-            (self.viewport().height() - 2 * MARGIN) / rect.height(),
+            (self.viewport().width() - 2 * MARGIN) / max(rect.width(), 1.0),
+            (self.viewport().height() - 2 * MARGIN) / max(rect.height(), 1.0),
         )
         self.set_zoom(scale, fit_mode="page")
-        self.goto_page(item.pno)
+        self.goto_page(pno)
 
     def actual_size(self) -> None:
         """Reset zoom to 100% (1 PDF point = 1 logical pixel)."""
@@ -642,21 +847,50 @@ class PdfView(QGraphicsView):
         x_offset = (float(hbar.value()) / zoom) - item.pos().x()
         return NavLocation(pno=pno, x_offset=x_offset, y_offset=y_offset)
 
+    def _show_single_page(self, pno: int) -> None:
+        """Make ``pno`` the sole visible page in SINGLE layout and resize the scene."""
+        if self._layout is not PageLayout.SINGLE or not self._items:
+            return
+        pno = max(0, min(pno, len(self._items) - 1))
+        if pno != self._current_page:
+            self.put_down_text()
+        for idx, item in enumerate(self._items):
+            item.setVisible(idx == pno)
+        item = self._items[pno]
+        item.setPos(MARGIN, MARGIN)
+        rect = item.boundingRect()
+        new_scene_rect = QRectF(0, 0, rect.width() + 2 * MARGIN, rect.height() + 2 * MARGIN)
+        size_changed = new_scene_rect != self.sceneRect()
+        if size_changed:
+            self.scene().setSceneRect(new_scene_rect)
+        self._set_current_page(pno)
+        if size_changed:
+            if self._fit_mode == "width":
+                self.fit_width()
+            elif self._fit_mode == "page":
+                self.fit_page()
+
     def goto_nav_location(self, location: NavLocation) -> None:
         """Restore a recorded page and scroll position from navigation history."""
         if not self._items:
             return
         self._stop_scroll_animation()
         pno = max(0, min(location.pno, len(self._items) - 1))
-        zoom = max(self._zoom, 0.01)
-        item = self._items[pno]
-        vbar = self.verticalScrollBar()
-        hbar = self.horizontalScrollBar()
-        target_y = int(round((self._offsets[pno] + location.y_offset) * zoom))
-        target_x = int(round((item.pos().x() + location.x_offset) * zoom))
-        vbar.setValue(max(vbar.minimum(), min(vbar.maximum(), target_y)))
-        hbar.setValue(max(hbar.minimum(), min(hbar.maximum(), target_x)))
-        self._set_current_page(pno)
+        self._programmatic_scroll = True
+        try:
+            if self._layout is PageLayout.SINGLE:
+                self._show_single_page(pno)
+            zoom = max(self._zoom, 0.01)
+            item = self._items[pno]
+            vbar = self.verticalScrollBar()
+            hbar = self.horizontalScrollBar()
+            target_y = int(round((self._offsets[pno] + location.y_offset) * zoom))
+            target_x = int(round((item.pos().x() + location.x_offset) * zoom))
+            vbar.setValue(max(vbar.minimum(), min(vbar.maximum(), target_y)))
+            hbar.setValue(max(hbar.minimum(), min(hbar.maximum(), target_x)))
+            self._set_current_page(pno)
+        finally:
+            self._programmatic_scroll = False
         self._refresh_visible()
 
     def goto_page(self, pno: int) -> None:
@@ -664,9 +898,21 @@ class PdfView(QGraphicsView):
             return
         self._stop_scroll_animation()
         pno = max(0, min(pno, len(self._items) - 1))
-        top = self._offsets[pno] - MARGIN / 2
-        self.verticalScrollBar().setValue(int(round(top * self._zoom)))
-        self._set_current_page(pno)
+        self._programmatic_scroll = True
+        try:
+            if self._layout is PageLayout.SINGLE:
+                self._show_single_page(pno)
+                self.verticalScrollBar().setValue(self.verticalScrollBar().minimum())
+            else:
+                if self._layout is PageLayout.FACING and pno in self._page_row:
+                    top = self._row_tops[self._page_row[pno]] - MARGIN / 2
+                else:
+                    top = self._offsets[pno] - MARGIN / 2
+                self.verticalScrollBar().setValue(int(round(top * self._zoom)))
+                self._set_current_page(pno)
+        finally:
+            self._programmatic_scroll = False
+        self._refresh_visible()
 
     def goto_position(self, pno: int, y: float | None = None, *, smooth: bool = False) -> None:
         """Scroll to a point on a page - used by chapters and internal hyperlinks."""
@@ -675,12 +921,29 @@ class PdfView(QGraphicsView):
         self._stop_scroll_animation()
         pno = max(0, min(pno, len(self._items) - 1))
         offset = 0.0 if y is None or y < 0 else max(0.0, float(y) - 8.0)
-        top = self._offsets[pno] + offset - MARGIN / 2
         bar = self.verticalScrollBar()
+        if self._layout is PageLayout.SINGLE:
+            self._programmatic_scroll = True
+            try:
+                self._show_single_page(pno)
+                top = self._offsets[pno] + offset - MARGIN / 2
+                target = max(bar.minimum(), min(bar.maximum(), int(round(top * self._zoom))))
+                bar.setValue(target)
+                self._set_current_page(pno)
+            finally:
+                self._programmatic_scroll = False
+            self._refresh_visible()
+            return
+        top = self._offsets[pno] + offset - MARGIN / 2
         target = max(bar.minimum(), min(bar.maximum(), int(round(top * self._zoom))))
         if not smooth or bar.value() == target:
-            bar.setValue(target)
-            self._set_current_page(pno)
+            self._programmatic_scroll = True
+            try:
+                bar.setValue(target)
+                self._set_current_page(pno)
+            finally:
+                self._programmatic_scroll = False
+            self._refresh_visible()
             return
         anim = QPropertyAnimation(bar, b"value", self)
         anim.setDuration(SMOOTH_SCROLL_MS)
@@ -692,8 +955,12 @@ class PdfView(QGraphicsView):
             if self._scroll_anim is anim:
                 self._scroll_anim = None
                 self._scroll_target_page = None
-            bar.setValue(target)
-            self._set_current_page(pno)
+            self._programmatic_scroll = True
+            try:
+                bar.setValue(target)
+                self._set_current_page(pno)
+            finally:
+                self._programmatic_scroll = False
             self._refresh_visible()
             anim.deleteLater()
 
@@ -703,16 +970,43 @@ class PdfView(QGraphicsView):
         anim.start()
 
     def next_page(self) -> None:
+        if not self._items:
+            return
+        if self._layout is PageLayout.FACING and self._spread_rows:
+            row_idx = self._page_row.get(self._current_page, 0)
+            if row_idx + 1 < len(self._spread_rows):
+                self.goto_page(self._spread_rows[row_idx + 1][0])
+            return
         self.goto_page(self._current_page + 1)
 
     def prev_page(self) -> None:
+        if not self._items:
+            return
+        if self._layout is PageLayout.FACING and self._spread_rows:
+            row_idx = self._page_row.get(self._current_page, 0)
+            if row_idx > 0:
+                self.goto_page(self._spread_rows[row_idx - 1][0])
+            return
         self.goto_page(self._current_page - 1)
 
     def _page_at_viewport_top(self) -> int:
         """Page occupying the top third of the viewport - what the user is reading."""
         if not self._offsets:
             return 0
+        if self._layout is PageLayout.SINGLE:
+            return max(0, min(self._current_page, len(self._items) - 1))
         probe = self.mapToScene(0, int(self.viewport().height() * 0.33)).y()
+        if self._layout is PageLayout.FACING and self._spread_rows:
+            best_row = 0
+            for row_idx, top in enumerate(self._row_tops):
+                if top <= probe:
+                    best_row = row_idx
+                else:
+                    break
+            row = self._spread_rows[best_row]
+            if self._current_page in row:
+                return self._current_page
+            return row[0]
         best = 0
         for pno, offset in enumerate(self._offsets):
             if offset <= probe:
@@ -729,7 +1023,8 @@ class PdfView(QGraphicsView):
     # -- rendering ----------------------------------------------------------
 
     def _on_scrolled(self) -> None:
-        self._set_current_page(self._page_at_viewport_top())
+        if not self._programmatic_scroll:
+            self._set_current_page(self._page_at_viewport_top())
         self._reposition_form_editor()
         self._settle.start()
 
@@ -741,7 +1036,11 @@ class PdfView(QGraphicsView):
         if not self._items:
             return []
         area = self.mapToScene(self.viewport().rect()).boundingRect()
-        return [item.pno for item in self._items if item.sceneBoundingRect().intersects(area)]
+        return [
+            item.pno
+            for item in self._items
+            if item.isVisible() and item.sceneBoundingRect().intersects(area)
+        ]
 
     def _refresh_visible(self) -> None:
         if self.renderer is None or not self._items:
@@ -749,10 +1048,11 @@ class PdfView(QGraphicsView):
         visible = self.visible_pages() or [self._current_page]
         first, last = min(visible), max(visible)
         zoom = self.render_zoom()
+        prefetch = PREFETCH * 2 if self._layout is PageLayout.FACING else PREFETCH
         # Visible pages first, then the prefetch ring, so the queue is in priority order.
         for pno in visible:
             self.renderer.request(pno, zoom)
-        for pno in range(max(0, first - PREFETCH), min(len(self._items), last + PREFETCH + 1)):
+        for pno in range(max(0, first - prefetch), min(len(self._items), last + prefetch + 1)):
             self.renderer.request(pno, zoom)
 
     def invalidate_page(self, pno: int) -> None:
@@ -840,6 +1140,18 @@ class PdfView(QGraphicsView):
                     x = nx
                     up = not up
                 painter.drawPath(path)
+        elif self._tool is Tool.REDACT:
+            pen = QPen(QColor("#dc2626"))
+            pen.setWidthF(1.5)
+            painter.setPen(pen)
+            painter.setBrush(QColor(220, 38, 38, 45))
+            for preview in self._hl_rects:
+                box = preview.intersected(rect)
+                if box.isEmpty():
+                    continue
+                painter.drawRect(box)
+                painter.drawLine(box.topLeft(), box.bottomRight())
+                painter.drawLine(box.topRight(), box.bottomLeft())
         else:
             # Multiply is what makes the preview read like a marker pen: the paper takes
             # the colour while the text underneath stays legible.
@@ -869,6 +1181,8 @@ class PdfView(QGraphicsView):
         if not (0 <= match.pno < len(self._items)) or not match.rects:
             return
         self._stop_scroll_animation()
+        if self._layout is PageLayout.SINGLE and match.pno != self._current_page:
+            self._show_single_page(match.pno)
         item = self._items[match.pno]
         area = QRectF()
         for x0, y0, x1, y1 in match.rects:
@@ -876,7 +1190,11 @@ class PdfView(QGraphicsView):
         target = item.mapRectToScene(area)
         visible = self.mapToScene(self.viewport().rect()).boundingRect()
         if not visible.contains(target):
-            self.centerOn(target.center())
+            self._programmatic_scroll = True
+            try:
+                self.centerOn(target.center())
+            finally:
+                self._programmatic_scroll = False
         self._set_current_page(match.pno)
         self._settle.start()
 
@@ -1422,13 +1740,19 @@ class PdfView(QGraphicsView):
                 return False
             field = latest
 
+        if self._layout is PageLayout.SINGLE and field.pno != self._current_page:
+            self._show_single_page(field.pno)
         item = self._items[field.pno]
         target_scene = item.mapRectToScene(
             QRectF(field.rect.x0, field.rect.y0, field.rect.width, field.rect.height)
         )
         visible_scene = self.mapToScene(self.viewport().rect()).boundingRect()
         if not visible_scene.intersects(target_scene):
-            self.centerOn(target_scene.center())
+            self._programmatic_scroll = True
+            try:
+                self.centerOn(target_scene.center())
+            finally:
+                self._programmatic_scroll = False
             self._set_current_page(field.pno)
 
         editor = FormFieldEditor(field, self.colors["accent"], self.viewport())
@@ -1638,7 +1962,10 @@ class PdfView(QGraphicsView):
 
         if self._drag_rect is not None:
             # Ghost of where the box is heading; the real one stays put until commit.
-            self._paint_ghost(painter, selected, live)
+            if isinstance(selected, TextAnnot):
+                self._paint_ghost(painter, selected, live)
+            elif isinstance(selected, RedactAnnot):
+                self._paint_redact_ghost(painter, live)
 
         frame = QPen(accent)
         frame.setCosmetic(True)
@@ -1685,6 +2012,18 @@ class PdfView(QGraphicsView):
         )
         painter.restore()
 
+    def _paint_redact_ghost(self, painter: QPainter, live: QRectF) -> None:
+        """A translucent preview of a pending redaction box at the dragged position."""
+        painter.save()
+        pen = QPen(QColor("#dc2626"))
+        pen.setWidthF(1.25)
+        painter.setPen(pen)
+        painter.setBrush(QColor(220, 38, 38, 48))
+        painter.drawRect(live)
+        painter.drawLine(live.topLeft(), live.bottomRight())
+        painter.drawLine(live.topRight(), live.bottomLeft())
+        painter.restore()
+
     def _paint_text_selection(self, painter: QPainter, pno: int, rect: QRectF) -> None:
         if pno != self._text_sel_page or not self._text_sel_rects:
             return
@@ -1716,34 +2055,44 @@ class PdfView(QGraphicsView):
 
     def _rect_of(self, annot) -> QRectF:
         rect = annot.rect
-        if not isinstance(annot, (TextAnnot, MarkupAnnot)) and self._doc is not None:
+        if not isinstance(annot, (TextAnnot, RedactAnnot, MarkupAnnot)) and self._doc is not None:
             rect = self._doc.to_display_rect(annot.pno, rect)
         return QRectF(rect.x0, rect.y0, rect.width, rect.height)
 
     @property
-    def selected_annot(self) -> TextAnnot | MarkupAnnot | None:
-        """The selected text box or markup annotation, if one is selected."""
-        return self._selected if isinstance(self._selected, (TextAnnot, MarkupAnnot)) else None
+    def selected_annot(self) -> TextAnnot | RedactAnnot | MarkupAnnot | None:
+        return (
+            self._selected
+            if isinstance(self._selected, (TextAnnot, RedactAnnot, MarkupAnnot))
+            else None
+        )
 
     @property
-    def selected_any(self) -> "TextAnnot | MarkupAnnot | AnnotInfo | None":
-        """Whatever annotation is selected: a text box, markup, shape, stamp, note..."""
+    def selected_any(self) -> "TextAnnot | RedactAnnot | MarkupAnnot | AnnotInfo | None":
+        """Whatever annotation is selected: a text box, redaction, markup, shape, stamp, note..."""
         return self._selected
 
-    def _pick(self, pno: int, point: QPointF) -> "TextAnnot | MarkupAnnot | AnnotInfo | None":
-        """The annotation a click lands on: text box, then markup, then anything else."""
+    def _pick(
+        self, pno: int, point: QPointF
+    ) -> "TextAnnot | RedactAnnot | MarkupAnnot | AnnotInfo | None":
+        """The annotation a click lands on: text box, redaction, markup, then anything else."""
         if self._doc is None:
             return None
         pt = _to_point(point)
         annot = self._doc.text_annot_at(pno, pt)
         if annot is not None:
             return annot
+        redact = self._doc.redact_annot_at(pno, pt)
+        if redact is not None:
+            return redact
         markup = self._doc.markup_annot_at(pno, pt)
         if markup is not None:
             return markup
         return self._doc.annot_at(pno, self._doc.to_page_point(pno, pt))
 
-    def select_annot(self, annot: "TextAnnot | MarkupAnnot | AnnotInfo | None") -> None:
+    def select_annot(
+        self, annot: "TextAnnot | RedactAnnot | MarkupAnnot | AnnotInfo | None"
+    ) -> None:
         if annot is not None:
             self.clear_text_selection()
         previous = self._selected
@@ -1767,6 +2116,8 @@ class PdfView(QGraphicsView):
         previous = self._selected
         if isinstance(previous, TextAnnot):
             current = self._doc.find_text_annot(previous.pno, previous.xref)
+        elif isinstance(previous, RedactAnnot):
+            current = self._doc.find_redact_annot(previous.pno, previous.xref)
         elif isinstance(previous, MarkupAnnot):
             current = self._doc.find_markup_annot(previous.pno, previous.xref)
         else:
@@ -1786,27 +2137,41 @@ class PdfView(QGraphicsView):
             return
         annot = (
             self._doc.find_text_annot(pno, xref)
+            or self._doc.find_redact_annot(pno, xref)
             or self._doc.find_markup_annot(pno, xref)
             or self._doc.find_annot(pno, xref)
         )
         self.select_annot(annot)
 
-    def show_annot(self, pno: int, xref: int) -> TextAnnot | MarkupAnnot | None:
+    def show_annot(
+        self, pno: int, xref: int
+    ) -> "TextAnnot | RedactAnnot | MarkupAnnot | AnnotInfo | None":
         """Scroll an annotation into view and select it."""
         if self._doc is None or not (0 <= pno < len(self._items)):
             return None
-        annot = self._doc.find_annot(pno, xref)
+        annot = (
+            self._doc.find_text_annot(pno, xref)
+            or self._doc.find_redact_annot(pno, xref)
+            or self._doc.find_markup_annot(pno, xref)
+            or self._doc.find_annot(pno, xref)
+        )
         if annot is None:
             return None
         self._stop_scroll_animation()
+        if self._layout is PageLayout.SINGLE and pno != self._current_page:
+            self._show_single_page(pno)
         item = self._items[pno]
-        area = QRectF(annot.rect.x0, annot.rect.y0, annot.rect.width, annot.rect.height)
+        area = self._rect_of(annot)
         if area.isEmpty():
-            area = QRectF(annot.rect.x0, annot.rect.y0, 1.0, 1.0)
+            area = QRectF(area.x(), area.y(), 1.0, 1.0)
         target = item.mapRectToScene(area)
         visible = self.mapToScene(self.viewport().rect()).boundingRect()
         if pno != self._current_page or not visible.contains(target):
-            self.centerOn(target.center())
+            self._programmatic_scroll = True
+            try:
+                self.centerOn(target.center())
+            finally:
+                self._programmatic_scroll = False
         self._set_current_page(pno)
         self._settle.start()
         self.select_annot(annot)
@@ -1951,6 +2316,9 @@ class PdfView(QGraphicsView):
     def set_squiggly_color(self, color: str) -> None:
         self.squiggly_color = color
 
+    def set_redact_color(self, color: str) -> None:
+        self.redact_color = color
+
     @property
     def strikeout_color(self) -> str:
         return self.strikethrough_color
@@ -1966,12 +2334,16 @@ class PdfView(QGraphicsView):
             min(max(point.y(), page.top()), page.bottom()),
         )
 
-    def _update_highlight(self, viewport_pos) -> None:
-        """Recompute the snapped selection for the current drag."""
+    def _update_highlight(self, viewport_pos, *, force_rect: bool = False) -> None:
+        """Recompute the snapped selection (or rectangular region) for the current drag."""
         if self._hl_page is None or self._doc is None:
             return
         item = self._items[self._hl_page]
         end = self._clamp_to_page(item, item.mapFromScene(self.mapToScene(viewport_pos)))
+        if self._tool is Tool.REDACT and (self._redact_rect_mode or force_rect):
+            self._hl_rects = [QRectF(self._hl_start, end).normalized()]
+            item.update()
+            return
         rects = self._doc.snap_selection(
             self._hl_page,
             pymupdf.Point(self._hl_start.x(), self._hl_start.y()),
@@ -1988,6 +2360,7 @@ class PdfView(QGraphicsView):
         pno, rects = self._hl_page, list(self._hl_rects)
         self._hl_page = None
         self._hl_rects = []
+        self._redact_rect_mode = False
         if pno is not None and 0 <= pno < len(self._items):
             self._items[pno].update()
         if commit and pno is not None and rects:
@@ -1999,7 +2372,9 @@ class PdfView(QGraphicsView):
             elif tool is Tool.SQUIGGLY:
                 self.squigglyRequested.emit(pno, rects)
             elif tool is Tool.REDACT:
-                self.redactRequested.emit(pno, rects)
+                valid = [r for r in rects if r.width() >= 2.0 and r.height() >= 2.0]
+                if valid:
+                    self.redactionRequested.emit(pno, valid)
             else:
                 self.highlightRequested.emit(pno, rects)
 
@@ -2180,7 +2555,15 @@ class PdfView(QGraphicsView):
                 self._hl_start = self._clamp_to_page(
                     item, item.mapFromScene(self.mapToScene(position))
                 )
+                self._hl_origin = position
                 self._hl_rects = []
+                if self._tool is Tool.REDACT:
+                    shift = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+                    self._redact_rect_mode = (
+                        shift
+                        or self._doc is None
+                        or not self._doc.has_text_at(item.pno, _to_point(self._hl_start))
+                    )
                 event.accept()
                 return
         elif self._tool is Tool.HAND:
@@ -2296,7 +2679,10 @@ class PdfView(QGraphicsView):
             event.accept()
             return
         if self._hl_page is not None and event.buttons() & Qt.MouseButton.LeftButton:
-            self._update_highlight(position)
+            self._update_highlight(
+                position,
+                force_rect=bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier),
+            )
             event.accept()
             return
         if self._shape_page is not None and event.buttons() & Qt.MouseButton.LeftButton:
@@ -2365,7 +2751,25 @@ class PdfView(QGraphicsView):
             event.accept()
             return
         if self._hl_page is not None:
-            self._update_highlight(position)
+            if self._tool is Tool.REDACT:
+                travel = max(
+                    abs(position.x() - self._hl_origin.x()),
+                    abs(position.y() - self._hl_origin.y()),
+                )
+                if travel < DRAG_SLOP_PX:
+                    pno = self._hl_page
+                    self._end_highlight(commit=False)
+                    if self._doc is not None and 0 <= pno < len(self._items):
+                        page_point = self.to_page_point(self._items[pno], position)
+                        existing = self._doc.redact_annot_at(pno, _to_point(page_point))
+                        if existing is not None:
+                            self.select_annot(existing)
+                    event.accept()
+                    return
+            self._update_highlight(
+                position,
+                force_rect=bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier),
+            )
             self._end_highlight(commit=True)
             event.accept()
             return
@@ -2440,18 +2844,28 @@ class PdfView(QGraphicsView):
 
     def _update_box_drag(self, position) -> None:
         selected = self._selected
-        if not isinstance(selected, TextAnnot):
+        if selected is None or not _movable(selected):
             return
         item = self._items[selected.pno]
         current = item.mapFromScene(self.mapToScene(position))
         delta = current - self._drag_origin
-        rect = resize_rect(self._drag_start_rect, self._drag_handle, delta.x(), delta.y())
+        if isinstance(selected, RedactAnnot):
+            rect = resize_rect(
+                self._drag_start_rect,
+                self._drag_handle,
+                delta.x(),
+                delta.y(),
+                min_w=8.0,
+                min_h=6.0,
+            )
+        else:
+            rect = resize_rect(self._drag_start_rect, self._drag_handle, delta.x(), delta.y())
         self._drag_rect = _clamp_rect(rect, item.boundingRect())
         item.update()
 
     def _end_box_drag(self, position) -> None:
         selected = self._selected
-        if not isinstance(selected, TextAnnot):
+        if selected is None or not _movable(selected):
             self._drag_handle = None
             self._drag_rect = None
             return
@@ -2545,9 +2959,9 @@ class PdfView(QGraphicsView):
                 selection_rects=tuple(self._text_sel_rects),
                 selection_text=self._text_sel_text,
             )
-        annot: TextAnnot | MarkupAnnot | None = None
+        annot: TextAnnot | RedactAnnot | MarkupAnnot | None = None
         if (
-            isinstance(self._selected, TextAnnot)
+            isinstance(self._selected, (TextAnnot, RedactAnnot))
             and self._selected.pno == item.pno
             and self._handle_at(item.pno, page_point) is not None
         ):
@@ -2597,6 +3011,19 @@ class PdfView(QGraphicsView):
                 self.set_zoom(self._zoom * factor, anchor=QPointF(event.position()))
             event.accept()
             return
+        if self._layout is PageLayout.SINGLE and event.angleDelta().y() != 0 and self._items:
+            vbar = self.verticalScrollBar()
+            delta_y = event.angleDelta().y()
+            if delta_y < 0 and vbar.value() >= vbar.maximum():
+                if self._current_page + 1 < len(self._items):
+                    self.next_page()
+                event.accept()
+                return
+            if delta_y > 0 and vbar.value() <= vbar.minimum():
+                if self._current_page > 0:
+                    self.prev_page()
+                event.accept()
+                return
         super().wheelEvent(event)
 
     def resizeEvent(self, event) -> None:
@@ -2704,7 +3131,7 @@ def _cover(block: TextBlock, index: int) -> QRectF:
 
 def _movable(annot) -> bool:
     """Whether a selected annotation can be dragged and resized by its rectangle."""
-    return isinstance(annot, TextAnnot) or bool(getattr(annot, "movable", False))
+    return isinstance(annot, (TextAnnot, RedactAnnot)) or bool(getattr(annot, "movable", False))
 
 
 def _draw_squiggle(painter: QPainter, left: float, right: float, y: float) -> None:

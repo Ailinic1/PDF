@@ -38,6 +38,7 @@ from . import APP_NAME, APP_VERSION, x11
 from .commands import (
     AddFreeText,
     AddHighlight,
+    AddRedaction,
     AddSquiggly,
     AddStrikethrough,
     AddStrikeout,
@@ -45,12 +46,14 @@ from .commands import (
     AnnotRef,
     DeleteFreeText,
     DeleteMarkup,
+    DeleteRedaction,
     ReplacePageText,
     RotatePage,
     UndoStack,
     UpdateFormField,
     UpdateFreeText,
     UpdateMarkup,
+    UpdateRedaction,
 )
 from .annotations import AnnotationsPanel
 from .chapters import ChaptersPanel
@@ -66,6 +69,7 @@ from .document import (
     PdfError,
     PdfLink,
     PdfPasswordRequired,
+    RedactAnnot,
     TextAnnot,
     pymupdf,
 )
@@ -84,11 +88,13 @@ from .tabs import DocumentTab, DocumentTabs, Workspace
 from .textedit import EditFont
 from .theme import (
     DEFAULT_HIGHLIGHT_COLOR,
+    DEFAULT_REDACT_COLOR,
     DEFAULT_SQUIGGLY_COLOR,
     DEFAULT_STRIKETHROUGH_COLOR,
     DEFAULT_TEXT_COLOR,
     DEFAULT_UNDERLINE_COLOR,
     HIGHLIGHT_COLORS,
+    REDACT_COLORS,
     SQUIGGLY_COLORS,
     STRIKETHROUGH_COLORS,
     TEXT_COLORS,
@@ -97,7 +103,15 @@ from .theme import (
     palette,
     to_pdf_rgb,
 )
-from .viewer import MAX_ZOOM, MIN_ZOOM, CanvasContext, PdfView, Tool
+from .viewer import (
+    MAX_ZOOM,
+    MIN_ZOOM,
+    CanvasContext,
+    PageLayout,
+    PdfView,
+    Tool,
+    parse_page_layout,
+)
 from .widgets import ColorSwatchButton, PasswordDialog, swatch_icon
 
 log = logging.getLogger(__name__)
@@ -128,6 +142,10 @@ class MainWindow(QMainWindow):
         self._suppress_sync = False
         self._closing = False
         self._theme = "dark"
+        self._page_layout = parse_page_layout(
+            self.store.get_setting("page_layout", PageLayout.CONTINUOUS.value)
+        )
+        self._cover_page = self.store.get_setting("cover_page", "0") == "1"
         self._link_hover_preview: str | None = None
         self._status_before_link = ""
 
@@ -191,6 +209,7 @@ class MainWindow(QMainWindow):
         self._flush_timer.timeout.connect(self.persist_state)
         self._flush_timer.start()
 
+        self._sync_layout_actions()
         self._update_enabled()
 
     # -- the open documents -------------------------------------------------
@@ -237,6 +256,7 @@ class MainWindow(QMainWindow):
         active = self._when_active
         view.pageChanged.connect(active(tab, self._on_page_changed))
         view.zoomChanged.connect(active(tab, self._on_zoom_changed))
+        view.layoutChanged.connect(active(tab, self._on_layout_changed))
         view.textCommitted.connect(
             lambda pno, rect, text, fontsize, color, fontname, target=tab: self._on_text_committed(
                 pno, rect, text, fontsize, color, fontname, tab=target
@@ -246,6 +266,7 @@ class MainWindow(QMainWindow):
         view.strikethroughRequested.connect(active(tab, self._on_strikethrough_requested))
         view.underlineRequested.connect(active(tab, self._on_underline_requested))
         view.squigglyRequested.connect(active(tab, self._on_squiggly_requested))
+        view.redactionRequested.connect(active(tab, self._on_redaction_requested))
         view.toolCleared.connect(active(tab, self.clear_tool))
         view.selectionChanged.connect(active(tab, self._on_selection_changed))
         view.textSelectionChanged.connect(active(tab, self._on_text_selection_changed))
@@ -460,6 +481,23 @@ class MainWindow(QMainWindow):
         self.act_squiggly.setToolTip("Squiggly tool: drag across text for wavy underline (Q)")
         self.act_squiggly.toggled.connect(self._on_tool_toggled)
 
+        self.act_redact = QAction("Redact", self)
+        self.act_redact.setCheckable(True)
+        self.act_redact.setShortcut(QKeySequence("R"))
+        self.act_redact.setToolTip(
+            "Redaction tool: drag across text or drag a rectangle to mark for permanent removal (R)"
+        )
+        self.act_redact.toggled.connect(self._on_tool_toggled)
+
+        self.act_apply_redactions = QAction("Apply redactions", self)
+        self.act_apply_redactions.setToolTip(
+            "Permanently apply all pending redactions and strip underlying text and graphics"
+        )
+        self.act_apply_redactions.triggered.connect(
+            lambda _checked=False: self.apply_redactions()
+        )
+        self.act_apply_redactions.setEnabled(False)
+
         self.tool_group = QActionGroup(self)
         self.tool_group.setExclusionPolicy(
             QActionGroup.ExclusionPolicy.ExclusiveOptional
@@ -473,6 +511,7 @@ class MainWindow(QMainWindow):
         self.tool_group.addAction(self.act_strikethrough)
         self.tool_group.addAction(self.act_underline)
         self.tool_group.addAction(self.act_squiggly)
+        self.tool_group.addAction(self.act_redact)
 
         self.act_zoom_in = QAction("Zoom in", self)
         self.act_zoom_in.setShortcuts([QKeySequence.StandardKey.ZoomIn, QKeySequence("Ctrl+=")])
@@ -494,6 +533,40 @@ class MainWindow(QMainWindow):
         self.act_actual_size.setShortcut(QKeySequence("Ctrl+0"))
         self.act_actual_size.setToolTip("Reset zoom to 100% actual size (Ctrl+0)")
         self.act_actual_size.triggered.connect(self._forward("actual_size"))
+
+        self.act_layout_continuous = QAction("Continuous", self)
+        self.act_layout_continuous.setCheckable(True)
+        self.act_layout_continuous.setToolTip("Continuous vertical scroll layout")
+        self.act_layout_continuous.triggered.connect(
+            lambda _checked=False: self.set_page_layout(PageLayout.CONTINUOUS)
+        )
+
+        self.act_layout_single = QAction("Single page", self)
+        self.act_layout_single.setCheckable(True)
+        self.act_layout_single.setToolTip("Single-page view layout")
+        self.act_layout_single.triggered.connect(
+            lambda _checked=False: self.set_page_layout(PageLayout.SINGLE)
+        )
+
+        self.act_layout_facing = QAction("Two-page facing", self)
+        self.act_layout_facing.setCheckable(True)
+        self.act_layout_facing.setToolTip("Two-page facing spreads layout")
+        self.act_layout_facing.triggered.connect(
+            lambda _checked=False: self.set_page_layout(PageLayout.FACING)
+        )
+
+        self.layout_group = QActionGroup(self)
+        self.layout_group.setExclusionPolicy(QActionGroup.ExclusionPolicy.Exclusive)
+        self.layout_group.addAction(self.act_layout_continuous)
+        self.layout_group.addAction(self.act_layout_single)
+        self.layout_group.addAction(self.act_layout_facing)
+
+        self.act_cover_page = QAction("Show cover page", self)
+        self.act_cover_page.setCheckable(True)
+        self.act_cover_page.setToolTip(
+            "Show page 1 alone as a cover page in two-page facing layout"
+        )
+        self.act_cover_page.toggled.connect(self._on_cover_page_toggled)
 
         self.act_rotate_left = QAction("Rotate left", self)
         self.act_rotate_left.setShortcuts(
@@ -719,6 +792,18 @@ class MainWindow(QMainWindow):
             self.act_squiggly: ToolInfo(
                 "Squiggly", "Q", "Drag across text for a wavy underline", "squiggly"
             ),
+            self.act_redact: ToolInfo(
+                "Redact",
+                "R",
+                "Drag across text or drag an area (Shift for rectangle) to mark for redaction",
+                "redact",
+            ),
+            self.act_apply_redactions: ToolInfo(
+                "Apply Redactions",
+                "",
+                "Permanently strip marked text and graphics from the PDF",
+                "apply_redactions",
+            ),
             self.act_text: ToolInfo(
                 "Text Box", "T", "Click or drag to add a FreeText note", "text_box"
             ),
@@ -741,6 +826,18 @@ class MainWindow(QMainWindow):
             ),
             self.act_actual_size: ToolInfo(
                 "Actual Size", "Ctrl+0", "Reset zoom to 100%", "actual_size"
+            ),
+            self.act_layout_continuous: ToolInfo(
+                "Continuous", "", "Scroll pages in a single vertical column", "layout_continuous"
+            ),
+            self.act_layout_single: ToolInfo(
+                "Single Page", "", "Display one page at a time", "layout_single"
+            ),
+            self.act_layout_facing: ToolInfo(
+                "Two-Page Facing", "", "Display two pages side by side as spreads", "layout_facing"
+            ),
+            self.act_cover_page: ToolInfo(
+                "Show Cover Page", "", "Show page 1 alone before facing spreads", "layout_cover"
             ),
             self.act_rotate_left: ToolInfo(
                 "Rotate Left", "Ctrl+Shift+R", "Rotate current page 90° counterclockwise", "rotate_left"
@@ -802,6 +899,11 @@ class MainWindow(QMainWindow):
         self.view_menu.addAction(self.act_fit_width)
         self.view_menu.addAction(self.act_fit_page)
         self.view_menu.addAction(self.act_actual_size)
+        self.view_menu.addSeparator()
+        self.view_menu.addAction(self.act_layout_continuous)
+        self.view_menu.addAction(self.act_layout_single)
+        self.view_menu.addAction(self.act_layout_facing)
+        self.view_menu.addAction(self.act_cover_page)
         self.view_menu.addSeparator()
         self.view_menu.addAction(self.act_rotate_left)
         self.view_menu.addAction(self.act_rotate_right)
@@ -996,6 +1098,23 @@ class MainWindow(QMainWindow):
             ToolInfo("Squiggly Colour", "", "Choose wavy underline colour", "squiggly"),
         )
 
+        self.redact_color_button = ColorSwatchButton(
+            self.store.get_setting("redact_color", DEFAULT_REDACT_COLOR)
+            or DEFAULT_REDACT_COLOR,
+            REDACT_COLORS,
+            "Redaction fill colour",
+            self,
+        )
+        self.redact_color_button.setFixedSize(20, 28)
+        self.redact_color_button.colorChanged.connect(self._push_redact_style)
+        self.ribbon.register_shared_widget(
+            "redact_color",
+            self.redact_color_button,
+            ToolInfo(
+                "Redaction Fill", "", "Fill colour applied when redactions are committed", "redact"
+            ),
+        )
+
         def btn(action: QAction) -> QToolButton:
             return self.ribbon.make_tool_button(action, self._tool_infos[action])
 
@@ -1022,6 +1141,10 @@ class MainWindow(QMainWindow):
         g_text.add_slot("text_color", 22)
         g_text.add_widget(btn(self.act_edit_box))
         g_text.add_widget(btn(self.act_delete))
+
+        g_redact = home.add_group("REDACT")
+        g_redact.add_pair(btn(self.act_redact), g_redact.add_slot("redact_color", 20))
+        g_redact.add_widget(btn(self.act_apply_redactions))
 
         g_page = home.add_group("PAGE")
         g_page.add_widget(btn(self.act_nav_back))
@@ -1065,6 +1188,10 @@ class MainWindow(QMainWindow):
         ga_text.add_widget(btn(self.act_edit_box))
         ga_text.add_widget(btn(self.act_delete))
 
+        ga_redact = annotate.add_group("REDACT")
+        ga_redact.add_pair(btn(self.act_redact), ga_redact.add_slot("redact_color", 20))
+        ga_redact.add_widget(btn(self.act_apply_redactions))
+
         ga_hist = annotate.add_group("HISTORY")
         ga_hist.add_widget(btn(self.act_undo))
         ga_hist.add_widget(btn(self.act_redo))
@@ -1092,6 +1219,12 @@ class MainWindow(QMainWindow):
         gv_zoom.add_widget(btn(self.act_fit_width))
         gv_zoom.add_widget(btn(self.act_fit_page))
         gv_zoom.add_widget(btn(self.act_actual_size))
+
+        gv_layout = view_tab.add_group("LAYOUT")
+        gv_layout.add_widget(btn(self.act_layout_continuous))
+        gv_layout.add_widget(btn(self.act_layout_single))
+        gv_layout.add_widget(btn(self.act_layout_facing))
+        gv_layout.add_widget(btn(self.act_cover_page))
 
         gv_page = view_tab.add_group("ROTATE")
         gv_page.add_widget(btn(self.act_rotate_left))
@@ -1146,6 +1279,10 @@ class MainWindow(QMainWindow):
                 self.act_fit_width,
                 self.act_fit_page,
                 self.act_actual_size,
+                self.act_layout_continuous,
+                self.act_layout_single,
+                self.act_layout_facing,
+                self.act_cover_page,
                 self.act_rotate_left,
                 self.act_rotate_right,
                 self.act_nav_back,
@@ -1233,6 +1370,7 @@ class MainWindow(QMainWindow):
 
         tab = DocumentTab(doc, self)
         tab.view.apply_colors(palette(self._theme))
+        tab.view.set_page_layout(self._page_layout, cover_page=self._cover_page)
         self._connect_tab(tab)
         index = self.tabs.add_document(tab)
         self.workspace.refresh()
@@ -1413,6 +1551,7 @@ class MainWindow(QMainWindow):
         tab.view.set_strikethrough_color(self.strikethrough_color_button.color())
         tab.view.set_underline_color(self.underline_color_button.color())
         tab.view.set_squiggly_color(self.squiggly_color_button.color())
+        tab.view.set_redact_color(self.redact_color_button.color())
         self._on_tool_toggled(True)
         selected = tab.view.selected_annot
         if selected is not None:
@@ -1423,6 +1562,8 @@ class MainWindow(QMainWindow):
             tab.view.has_text_selection and not tab.view.text_editor_active
         )
         self._on_zoom_changed(tab.view.zoom)
+        self._sync_layout_actions(tab.view.page_layout, tab.view.cover_page)
+        self._update_enabled()
         self.status_file.setText(str(tab.doc.path or tab.doc.display_name))
         self._link_hover_preview = None
         self._status_before_link = ""
@@ -2423,6 +2564,35 @@ class MainWindow(QMainWindow):
         self.store.set_setting("squiggly_color", color)
         self._recolor_selection("Squiggly", color)
 
+    @Slot()
+    def _push_redact_style(self) -> None:
+        if self._suppress_sync:
+            return
+        color = self.redact_color_button.color()
+        view = self.view
+        if view is not None:
+            view.set_redact_color(color)
+        self.store.set_setting("redact_color", color)
+        if view is None or self.doc is None or self.undo_stack is None:
+            return
+        annot = view.selected_annot
+        if not isinstance(annot, RedactAnnot):
+            return
+        rgb = to_pdf_rgb(color)
+        if max(abs(a - b) for a, b in zip(annot.fill_color, rgb)) < 0.004:
+            return
+        self.undo_stack.push(
+            UpdateRedaction(
+                doc=self.doc,
+                ref=self.undo_stack.refs.ref_for(annot.pno, annot.xref),
+                before={"fill_color": annot.fill_color},
+                after={"fill_color": rgb},
+                label="Recolor redaction",
+            )
+        )
+        view.select_xref(annot.pno, annot.xref)
+        self.status_right.setText("Redaction fill colour updated")
+
     def _recolor_selection(self, kind: str, color: str) -> None:
         """Apply a toolbar swatch change to a selected text-markup annotation."""
         if self.view is None or self.doc is None or self.undo_stack is None:
@@ -2495,6 +2665,11 @@ class MainWindow(QMainWindow):
         elif checked is self.act_squiggly:
             view.set_tool(Tool.SQUIGGLY)
             self.status_right.setText("Squiggly tool: drag across text for a wavy underline")
+        elif checked is self.act_redact:
+            view.set_tool(Tool.REDACT)
+            self.status_right.setText(
+                "Redaction tool: drag across text or drag an area (Shift for rectangle) to mark for removal"
+            )
         else:
             view.set_tool(Tool.SELECT)
             self.status_right.setText("")
@@ -2626,6 +2801,111 @@ class MainWindow(QMainWindow):
         lines = "line" if len(boxes) == 1 else "lines"
         self.status_right.setText(f"Squiggly-underlined {len(boxes)} {lines} on page {pno + 1}")
 
+    @Slot(int, list)
+    def _on_redaction_requested(self, pno: int, rects: list) -> None:
+        if self.doc is None or self.undo_stack is None or not rects:
+            return
+        boxes = [
+            pymupdf.Rect(r.left(), r.top(), r.right(), r.bottom())
+            for r in rects
+            if r.width() >= 2.0 and r.height() >= 2.0
+        ]
+        if not boxes:
+            return
+        refs = [AnnotRef(pno) for _ in boxes]
+        self.undo_stack.push(
+            AddRedaction(
+                doc=self.doc,
+                pno=pno,
+                refs=refs,
+                rects=boxes,
+                fill_color=to_pdf_rgb(self.redact_color_button.color()),
+            )
+        )
+        pending = self.doc.pending_redaction_count()
+        noun = "area" if len(boxes) == 1 else "areas"
+        total_noun = "mark" if pending == 1 else "marks"
+        self.status_right.setText(
+            f"Marked {len(boxes)} {noun} for redaction on page {pno + 1} "
+            f"({pending} pending {total_noun} - click Apply Redactions to commit permanently)"
+        )
+
+    def _confirm_apply_redactions(self, count: int, pages: list[int]) -> bool:
+        """Ask the user to confirm permanent, irreversible redaction."""
+        mark_noun = "redaction" if count == 1 else "redactions"
+        page_noun = "page" if len(pages) == 1 else "pages"
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle(f"{APP_NAME} - Apply Redactions")
+        box.setText(
+            f"Permanently apply {count} {mark_noun} on {len(pages)} {page_noun}?"
+        )
+        box.setInformativeText(
+            "Applying redactions permanently strips the underlying PDF text, images, "
+            "and graphics from the marked regions. This operation cannot be undone "
+            "and clears the undo history."
+        )
+        apply_btn = box.addButton(
+            "Apply redactions", QMessageBox.ButtonRole.DestructiveRole
+        )
+        cancel_btn = box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(cancel_btn)
+        box.exec()
+        return box.clickedButton() is apply_btn
+
+    def apply_redactions(
+        self,
+        *,
+        confirm: bool = True,
+        tab: DocumentTab | None = None,
+    ) -> bool:
+        """Permanently apply all pending redaction marks in ``tab`` after confirmation."""
+        tab = tab or self.tab
+        if tab is None or tab.doc is None:
+            return False
+        self._commit_tab_editor(tab)
+        pages = tab.doc.pages_with_redactions()
+        count = tab.doc.pending_redaction_count()
+        if count == 0 or not pages:
+            if tab is self.tab:
+                self.status_right.setText("No pending redactions to apply")
+            return False
+        if confirm and not self._confirm_apply_redactions(count, pages):
+            if tab is self.tab:
+                self.status_right.setText("Redaction cancelled - pending marks kept")
+            return False
+
+        applied, affected_pages = tab.doc.apply_redactions(pages)
+        if applied == 0:
+            return False
+
+        # Permanent redaction cannot be undone; discard any pre-redaction history.
+        tab.undo_stack.clear()
+        tab.view.clear_selection()
+        tab.view.clear_text_selection()
+        tab.renderer.invalidate()
+        for pno in affected_pages:
+            tab.view.invalidate_page(pno)
+        self._refresh_tab_title(tab)
+
+        if tab is self.tab:
+            for pno in affected_pages:
+                self.annotations.refresh_page(tab.doc, pno)
+                self.thumbnails.refresh_page(tab.doc, pno)
+            self.annotations.select_annotation(-1, -1)
+            if self.find_bar.isVisible() and self._find_tab is tab:
+                for pno in affected_pages:
+                    self.search.refresh_page(pno)
+            self._update_title()
+            self._update_enabled()
+            mark_noun = "redaction" if applied == 1 else "redactions"
+            page_noun = "page" if len(affected_pages) == 1 else "pages"
+            self.status_right.setText(
+                f"Applied {applied} {mark_noun} permanently across {len(affected_pages)} "
+                f"{page_noun} - save the document to write changes"
+            )
+        return True
+
     @Slot()
     def copy_selection(self) -> None:
         """Copy the selected page text (or focused input text) to the clipboard."""
@@ -2657,6 +2937,7 @@ class MainWindow(QMainWindow):
         selected = pno >= 0 and xref >= 0
         annot = self.view.selected_annot if selected and self.view is not None else None
         is_text = isinstance(annot, TextAnnot)
+        is_redact = isinstance(annot, RedactAnnot)
         is_markup = isinstance(annot, MarkupAnnot)
         self.act_delete.setEnabled(annot is not None)
         self.act_edit_box.setEnabled(is_text)
@@ -2673,6 +2954,13 @@ class MainWindow(QMainWindow):
             self._suppress_sync = False
             self.status_right.setText(
                 "Text box selected - drag to move, handles to resize, double-click to edit"
+            )
+            return
+        if is_redact:
+            self.redact_color_button.set_color(QColor.fromRgbF(*annot.fill_color).name())
+            self._suppress_sync = False
+            self.status_right.setText(
+                "Pending redaction selected - drag to adjust, pick a fill colour, or press Del to remove"
             )
             return
         if is_markup:
@@ -2797,7 +3085,28 @@ class MainWindow(QMainWindow):
     def _on_annot_geometry_changed(
         self, pno: int, xref: int, old: QRectF, new: QRectF
     ) -> None:
-        if self.doc is None:
+        if self.doc is None or self.undo_stack is None:
+            return
+        redact = self.doc.find_redact_annot(pno, xref)
+        if redact is not None:
+            target = pymupdf.Rect(new.left(), new.top(), new.right(), new.bottom())
+            moved = (
+                abs(new.width() - old.width()) < 0.01
+                and abs(new.height() - old.height()) < 0.01
+            )
+            self.undo_stack.push(
+                UpdateRedaction(
+                    doc=self.doc,
+                    ref=self.undo_stack.refs.ref_for(pno, xref),
+                    before={
+                        "rect": pymupdf.Rect(
+                            old.left(), old.top(), old.right(), old.bottom()
+                        )
+                    },
+                    after={"rect": target},
+                    label="Move redaction" if moved else "Resize redaction",
+                )
+            )
             return
         annot = self.doc.find_text_annot(pno, xref)
         if annot is None:
@@ -2863,6 +3172,18 @@ class MainWindow(QMainWindow):
             )
             self.status_right.setText("Text box deleted")
             return
+        redact_snapshot = self.doc.find_redact_annot(pno, xref)
+        if redact_snapshot is not None:
+            self.view.clear_selection()
+            self.undo_stack.push(
+                DeleteRedaction(
+                    doc=self.doc,
+                    ref=self.undo_stack.refs.ref_for(pno, xref),
+                    snapshot=redact_snapshot,
+                )
+            )
+            self.status_right.setText("Pending redaction deleted")
+            return
         markup_snapshot = self.doc.find_markup_annot(pno, xref)
         if markup_snapshot is None:
             return
@@ -2917,6 +3238,22 @@ class MainWindow(QMainWindow):
             self.view.select_xref(annot.pno, annot.xref)
             self.status_right.setText("Text box colour updated")
             return True
+        if isinstance(annot, RedactAnnot):
+            self.undo_stack.push(
+                UpdateRedaction(
+                    doc=self.doc,
+                    ref=self.undo_stack.refs.ref_for(annot.pno, annot.xref),
+                    before={"fill_color": annot.fill_color},
+                    after={"fill_color": rgb},
+                    label="Recolor redaction",
+                )
+            )
+            self._suppress_sync = True
+            self.redact_color_button.set_color(hex_color)
+            self._suppress_sync = False
+            self.view.select_xref(annot.pno, annot.xref)
+            self.status_right.setText("Redaction fill colour updated")
+            return True
         if isinstance(annot, MarkupAnnot):
             names = {
                 "StrikeOut": ("Recolor strikethrough", "Strikethrough", self.strikethrough_color_button),
@@ -2956,6 +3293,7 @@ class MainWindow(QMainWindow):
             "Underline": self._on_underline_requested,
             "StrikeOut": self._on_strikethrough_requested,
             "Squiggly": self._on_squiggly_requested,
+            "Redact": self._on_redaction_requested,
         }
         handler = handlers.get(kind)
         if handler is None or not rects:
@@ -3016,6 +3354,13 @@ class MainWindow(QMainWindow):
                     "Squiggly", p, r
                 )
             )
+            menu.addAction(
+                swatch_icon(self.redact_color_button.color(), 14), "Mark for redaction"
+            ).triggered.connect(
+                lambda _checked=False, p=ctx.pno, r=rects: self._apply_text_selection_markup(
+                    "Redact", p, r
+                )
+            )
             menu.addSeparator()
             menu.addAction("Clear selection").triggered.connect(view.clear_text_selection)
             return menu
@@ -3031,6 +3376,11 @@ class MainWindow(QMainWindow):
                     )
                 )
                 presets = TEXT_COLORS
+            elif isinstance(annot, RedactAnnot):
+                menu.addAction("Apply all redactions...").triggered.connect(
+                    lambda _checked=False: self.apply_redactions()
+                )
+                presets = REDACT_COLORS
             else:
                 presets = {
                     "StrikeOut": STRIKETHROUGH_COLORS,
@@ -3038,7 +3388,8 @@ class MainWindow(QMainWindow):
                     "Squiggly": SQUIGGLY_COLORS,
                 }.get(annot.kind, HIGHLIGHT_COLORS)
 
-            recolor_menu = menu.addMenu("Recolor")
+            recolor_label = "Fill colour" if isinstance(annot, RedactAnnot) else "Recolor"
+            recolor_menu = menu.addMenu(recolor_label)
             current_rgb = annot.color
             current_hex = QColor.fromRgbF(*current_rgb).name()
             for preset in presets:
@@ -3059,7 +3410,10 @@ class MainWindow(QMainWindow):
                 )
             )
             menu.addSeparator()
-            menu.addAction("Delete annotation").triggered.connect(
+            delete_label = (
+                "Delete redaction" if isinstance(annot, RedactAnnot) else "Delete annotation"
+            )
+            menu.addAction(delete_label).triggered.connect(
                 lambda _checked=False, p=annot.pno, x=annot.xref: (
                     self._on_annot_delete_requested(p, x)
                 )
@@ -3487,6 +3841,19 @@ class MainWindow(QMainWindow):
         self.underline_color_button.setEnabled(has_doc)
         self.act_squiggly.setEnabled(has_doc)
         self.squiggly_color_button.setEnabled(has_doc)
+        self.act_redact.setEnabled(has_doc)
+        self.redact_color_button.setEnabled(has_doc)
+        pending_redactions = doc.pending_redaction_count() if doc is not None else 0
+        self.act_apply_redactions.setEnabled(has_doc and pending_redactions > 0)
+        if pending_redactions > 0:
+            noun = "redaction" if pending_redactions == 1 else "redactions"
+            self.act_apply_redactions.setToolTip(
+                f"Permanently apply {pending_redactions} pending {noun} and strip underlying text and graphics"
+            )
+        else:
+            self.act_apply_redactions.setToolTip(
+                "Permanently apply all pending redactions and strip underlying text and graphics"
+            )
         self.font_box.setEnabled(has_doc)
         self.size_spin.setEnabled(has_doc)
         self.text_color_button.setEnabled(has_doc)
@@ -3498,15 +3865,72 @@ class MainWindow(QMainWindow):
             self.act_fit_width,
             self.act_fit_page,
             self.act_actual_size,
+            self.act_layout_continuous,
+            self.act_layout_single,
+            self.act_layout_facing,
             self.act_rotate_left,
             self.act_rotate_right,
             self.act_prev,
             self.act_next,
         ):
             action.setEnabled(has_doc)
+        active_layout = view.page_layout if view is not None else self._page_layout
+        self.act_cover_page.setEnabled(has_doc and active_layout is PageLayout.FACING)
         self.zoom_box.setEnabled(has_doc)
         self.page_spin.setEnabled(has_doc)
         self.suite.update_enabled(has_doc)
+
+    # -- page layout --------------------------------------------------------
+
+    def set_page_layout(
+        self, layout: PageLayout | str, cover_page: bool | None = None
+    ) -> None:
+        """Change the active page layout mode and persist it as the user preference."""
+        target = parse_page_layout(layout)
+        self._page_layout = target
+        self.store.set_setting("page_layout", target.value)
+        if cover_page is not None:
+            self._cover_page = bool(cover_page)
+            self.store.set_setting("cover_page", "1" if self._cover_page else "0")
+        view = self.view
+        if view is not None:
+            view.set_page_layout(self._page_layout, cover_page=self._cover_page)
+        self._sync_layout_actions()
+        self._update_enabled()
+
+    def set_cover_page(self, enabled: bool) -> None:
+        """Toggle the standalone cover page option for two-page facing layout."""
+        self._cover_page = bool(enabled)
+        self.store.set_setting("cover_page", "1" if self._cover_page else "0")
+        view = self.view
+        if view is not None:
+            view.set_cover_page(self._cover_page)
+        self._sync_layout_actions()
+
+    def _on_cover_page_toggled(self, checked: bool) -> None:
+        if self._suppress_sync:
+            return
+        self.set_cover_page(checked)
+
+    def _on_layout_changed(self, layout: PageLayout, cover_page: bool) -> None:
+        self._page_layout = layout
+        self._cover_page = bool(cover_page)
+        self.store.set_setting("page_layout", layout.value)
+        self.store.set_setting("cover_page", "1" if self._cover_page else "0")
+        self._sync_layout_actions(layout, cover_page)
+        self._update_enabled()
+
+    def _sync_layout_actions(
+        self, layout: PageLayout | None = None, cover_page: bool | None = None
+    ) -> None:
+        active_layout = self._page_layout if layout is None else layout
+        active_cover = self._cover_page if cover_page is None else bool(cover_page)
+        self._suppress_sync = True
+        self.act_layout_continuous.setChecked(active_layout is PageLayout.CONTINUOUS)
+        self.act_layout_single.setChecked(active_layout is PageLayout.SINGLE)
+        self.act_layout_facing.setChecked(active_layout is PageLayout.FACING)
+        self.act_cover_page.setChecked(active_cover)
+        self._suppress_sync = False
 
     def _sync_page_widgets(self, pno: int) -> None:
         self._suppress_sync = True

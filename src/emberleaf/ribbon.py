@@ -331,7 +331,7 @@ class AppBar(QWidget):
         self.view_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         tracker.register(
             self.view_button,
-            ToolInfo("View menu", "", "Panels, zoom presets, rotation, and theme", "view"),
+            ToolInfo("View menu", "", "Panels, layout, zoom presets, rotation, and theme", "view"),
         )
         layout.addWidget(self.view_button)
 

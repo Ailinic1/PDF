@@ -72,12 +72,14 @@ HIGHLIGHT_COLORS = ["#ffd54f", "#ff8f00", "#aed581", "#4fc3f7", "#f48fb1", "#fff
 STRIKETHROUGH_COLORS = ["#d32f2f", "#ff6f00", "#ffd54f", "#2b1a10", "#1565c0", "#388e3c"]
 UNDERLINE_COLORS = ["#2e7d32", "#1565c0", "#d32f2f", "#ff6f00", "#6a1b9a", "#2b1a10"]
 SQUIGGLY_COLORS = ["#ef6c00", "#d32f2f", "#1565c0", "#2e7d32", "#6a1b9a", "#2b1a10"]
+REDACT_COLORS = ["#000000", "#1f2937", "#ffffff", "#b91c1c", "#1d4ed8", "#475569"]
 
 DEFAULT_TEXT_COLOR = "#ff6f00"
 DEFAULT_HIGHLIGHT_COLOR = "#ffd54f"
 DEFAULT_STRIKETHROUGH_COLOR = "#d32f2f"
 DEFAULT_UNDERLINE_COLOR = "#2e7d32"
 DEFAULT_SQUIGGLY_COLOR = "#ef6c00"
+DEFAULT_REDACT_COLOR = "#000000"
 
 
 def palette(name: str) -> dict[str, str]:

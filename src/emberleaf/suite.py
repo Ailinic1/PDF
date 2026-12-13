@@ -68,7 +68,7 @@ PICTURE_FILTER = "Pictures (*.png *.jpg *.jpeg *.bmp *.gif *.tif *.tiff *.webp)"
 TOOLS = (
     ("act_underline", "Underline", "", Tool.UNDERLINE, "Underline tool: drag across text to underline it"),
     ("act_squiggly", "Squiggly", "", Tool.SQUIGGLY, "Squiggly tool: drag across text to give it a wavy underline"),
-    ("act_rect", "Rectangle", "R", Tool.RECT, "Rectangle tool: drag a box on the page"),
+    ("act_rect", "Rectangle", "", Tool.RECT, "Rectangle tool: drag a box on the page"),
     ("act_ellipse", "Ellipse", "O", Tool.ELLIPSE, "Ellipse tool: drag an ellipse on the page"),
     ("act_line", "Line", "L", Tool.LINE, "Line tool: drag a straight line"),
     ("act_arrow", "Arrow", "A", Tool.ARROW, "Arrow tool: drag from the tail to the point"),
@@ -849,6 +849,7 @@ class EditingSuite(QObject):
         if (
             doc is None
             or doc.find_text_annot(pno, xref) is not None
+            or doc.find_redact_annot(pno, xref) is not None
             or doc.find_markup_annot(pno, xref) is not None
         ):
             return  # text boxes are the window's own business
@@ -875,6 +876,7 @@ class EditingSuite(QObject):
         if (
             doc is None
             or doc.find_text_annot(pno, xref) is not None
+            or doc.find_redact_annot(pno, xref) is not None
             or doc.find_markup_annot(pno, xref) is not None
         ):
             return

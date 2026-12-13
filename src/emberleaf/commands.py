@@ -24,7 +24,7 @@ if TYPE_CHECKING:  # pragma: no cover
 
     import pymupdf
 
-    from .document import MarkupAnnot, PdfDocument, TextAnnot
+    from .document import MarkupAnnot, PdfDocument, RedactAnnot, TextAnnot
     from .textedit import PageState, Run, TextBlock
 
 log = logging.getLogger(__name__)
@@ -312,6 +312,85 @@ class DeleteMarkup:
 
 
 @dataclass
+class AddRedaction:
+    """Insert one or more pending Redact annotations as a single undoable step."""
+
+    doc: "PdfDocument"
+    pno: int
+    refs: list[AnnotRef]
+    rects: list["pymupdf.Rect"]
+    fill_color: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    overlay_text: str = ""
+    label: str = "Mark for redaction"
+
+    def do(self) -> None:
+        for ref, rect in zip(self.refs, self.rects):
+            ref.xref = self.doc.add_redaction(
+                self.pno, rect, self.fill_color, self.overlay_text
+            )
+
+    def undo(self) -> None:
+        for ref in self.refs:
+            if ref.xref is not None:
+                self.doc.delete_annot(ref.pno, ref.xref)
+                ref.xref = None
+
+
+@dataclass
+class UpdateRedaction:
+    """Change a pending Redact annotation's geometry, fill colour, or overlay text."""
+
+    doc: "PdfDocument"
+    ref: AnnotRef
+    before: dict
+    after: dict
+    label: str = "Edit redaction"
+
+    @property
+    def pno(self) -> int:
+        return self.ref.pno
+
+    def _apply(self, values: dict) -> None:
+        if self.ref.xref is None:
+            return
+        self.doc.update_redaction(self.ref.pno, self.ref.xref, **values)
+
+    def do(self) -> None:
+        self._apply(self.after)
+
+    def undo(self) -> None:
+        self._apply(self.before)
+
+
+@dataclass
+class DeleteRedaction:
+    """Remove a pending Redact annotation, remembering enough to put it back."""
+
+    doc: "PdfDocument"
+    ref: AnnotRef
+    snapshot: "RedactAnnot"
+    label: str = "Delete redaction"
+
+    @property
+    def pno(self) -> int:
+        return self.ref.pno
+
+    def do(self) -> None:
+        if self.ref.xref is not None:
+            self.doc.delete_annot(self.ref.pno, self.ref.xref)
+            self.ref.xref = None
+
+    def undo(self) -> None:
+        snap = self.snapshot
+        self.ref.xref = self.doc.add_redaction(
+            self.ref.pno,
+            snap.rect,
+            snap.fill_color,
+            snap.overlay_text,
+        )
+
+
+@dataclass
 class ReplacePageText:
     """Rewrite a paragraph of the page's own text.
 
@@ -527,6 +606,8 @@ class UndoStack(QObject):
         ref = getattr(command, "ref", None)
         if ref is not None:  # page-text edits are not tied to an annotation
             self.refs.track(ref)
+        for extra_ref in getattr(command, "refs", ()):
+            self.refs.track(extra_ref)
         self._undo.append(command)
         del self._redo[:]
         if len(self._undo) > self._limit:

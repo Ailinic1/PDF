@@ -202,6 +202,23 @@ class MarkupAnnot:
 
 
 @dataclass(frozen=True)
+class RedactAnnot:
+    """A pending PDF Redact annotation in display space."""
+
+    xref: int
+    pno: int
+    rect: "pymupdf.Rect"
+    fill_color: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    overlay_text: str = ""
+    content: str = ""
+
+    @property
+    def color(self) -> tuple[float, float, float]:
+        """Alias for ``fill_color`` so generic annotation code can inspect colour."""
+        return self.fill_color
+
+
+@dataclass(frozen=True)
 class LineSpan:
     """One highlightable run of text, already merged to a single line rectangle."""
 
@@ -482,6 +499,7 @@ class PdfDocument:
         self._annots: dict[int, list[AnnotInfo]] = {}
         self._fields: dict[int, list[FormField]] = {}
         self._markup_annots: dict[int, list[MarkupAnnot]] = {}
+        self._redact_annots: dict[int, list[RedactAnnot]] = {}
         self._links: dict[int, list[PdfLink]] = {}
         self._form_fields: dict[int, list[FormField]] = {}
         self._blocks: dict[int, list[TextBlock]] = {}
@@ -818,6 +836,18 @@ class PdfDocument:
         u_point = self.to_page_point(pno, point)
         return _nearest_word(reading.words, u_point, reading.columns, reading.upright) is not None
 
+    def has_text_at(self, pno: int, point: "pymupdf.Point", pad: float = 6.0) -> bool:
+        """Whether ``point`` (in display space) lies on or closely adjacent to a word."""
+        reading = self.reading(pno)
+        if not reading.words:
+            return False
+        u_point = self.to_page_point(pno, point)
+        px, py = float(u_point.x), float(u_point.y)
+        for x0, y0, x1, y1, *_rest in reading.words:
+            if (x0 - pad) <= px <= (x1 + pad) and (y0 - pad) <= py <= (y1 + pad):
+                return True
+        return False
+
     def snap_selection_with_text(
         self, pno: int, start: "pymupdf.Point", end: "pymupdf.Point"
     ) -> tuple[list["pymupdf.Rect"], str]:
@@ -1094,6 +1124,166 @@ class PdfDocument:
             annot.update()
             self._touch(pno)
             return annot.xref
+
+    def add_redaction(
+        self,
+        pno: int,
+        rect: "pymupdf.Rect",
+        fill_color: tuple[float, float, float] = (0.0, 0.0, 0.0),
+        overlay_text: str = "",
+    ) -> int:
+        """Insert a pending PDF Redact annotation covering ``rect`` (display space)."""
+        with self.lock:
+            page = self.doc[pno]
+            page_rot = int(page.rotation) % 360
+            page_rect = (
+                pymupdf.Rect(rect) * page.derotation_matrix
+                if page_rot
+                else pymupdf.Rect(rect)
+            )
+            annot = page.add_redact_annot(
+                page_rect,
+                text=overlay_text or None,
+                fill=fill_color,
+                cross_out=True,
+            )
+            annot.set_info(title="Emberleaf")
+            annot.update()
+            self._touch(pno)
+            return annot.xref
+
+    def update_redaction(
+        self,
+        pno: int,
+        xref: int,
+        *,
+        rect: "pymupdf.Rect | None" = None,
+        fill_color: tuple[float, float, float] | None = None,
+        overlay_text: str | None = None,
+    ) -> bool:
+        """Update geometry or fill colour of a pending Redact annotation."""
+        with self.lock:
+            page = self.doc[pno]
+            page_rot = int(page.rotation) % 360
+            for annot in page.annots():
+                if annot.xref != xref or annot.type[1] != "Redact":
+                    continue
+                if rect is not None:
+                    page_rect = (
+                        pymupdf.Rect(rect) * page.derotation_matrix
+                        if page_rot
+                        else pymupdf.Rect(rect)
+                    )
+                    annot.set_rect(page_rect)
+                if fill_color is not None:
+                    annot.set_colors(fill=fill_color)
+                if overlay_text is not None:
+                    if overlay_text:
+                        self.doc.xref_set_key(
+                            annot.xref,
+                            "OverlayText",
+                            pymupdf.get_pdf_str(overlay_text),
+                        )
+                    else:
+                        self.doc.xref_set_key(annot.xref, "OverlayText", "null")
+                annot.update()
+                self._touch(pno)
+                return True
+        return False
+
+    def redact_annots(self, pno: int) -> list[RedactAnnot]:
+        """Every pending Redact annotation on ``pno``, newest last. Cached per page."""
+        cached = self._redact_annots.get(pno)
+        if cached is not None:
+            return cached
+        found: list[RedactAnnot] = []
+        with self.lock:
+            if not (0 <= pno < self.doc.page_count):
+                return []
+            page = self.doc[pno]
+            page_rot = int(page.rotation) % 360
+            rm = page.rotation_matrix
+            for annot in page.annots():
+                if annot.type[1] != "Redact":
+                    continue
+                rect = pymupdf.Rect(annot.rect) * rm if page_rot else pymupdf.Rect(annot.rect)
+                overlay_entry = self.doc.xref_get_key(annot.xref, "OverlayText")
+                overlay_text = (
+                    overlay_entry[1]
+                    if overlay_entry and overlay_entry[0] == "string"
+                    else ""
+                )
+                found.append(
+                    RedactAnnot(
+                        xref=annot.xref,
+                        pno=pno,
+                        rect=rect,
+                        fill_color=_fill_rgb(annot.colors),
+                        overlay_text=overlay_text,
+                        content=annot.info.get("content", ""),
+                    )
+                )
+        self._redact_annots[pno] = found
+        return found
+
+    def redact_annot_at(self, pno: int, point: "pymupdf.Point") -> RedactAnnot | None:
+        """Topmost pending Redact annotation containing ``point``; later marks win."""
+        for annot in reversed(self.redact_annots(pno)):
+            if _rect_hits(annot.rect, point):
+                return annot
+        return None
+
+    def find_redact_annot(self, pno: int, xref: int) -> RedactAnnot | None:
+        return next((a for a in self.redact_annots(pno) if a.xref == xref), None)
+
+    def pending_redaction_count(self, pno: int | None = None) -> int:
+        """Count pending Redact annotations on ``pno`` or across the whole document."""
+        if self.closed:
+            return 0
+        if pno is not None:
+            return len(self.redact_annots(pno))
+        return sum(len(self.redact_annots(index)) for index in range(self.page_count))
+
+    def pages_with_redactions(self) -> list[int]:
+        """Sorted list of 0-based page numbers that have pending Redact annotations."""
+        if self.closed:
+            return []
+        return [index for index in range(self.page_count) if self.redact_annots(index)]
+
+    def apply_redactions(self, pages: Sequence[int] | None = None) -> tuple[int, list[int]]:
+        """Permanently apply pending Redact annotations, stripping underlying content.
+
+        Strips underlying text, overlapping image pixels, covered vector graphics,
+        links, and annotations inside each redaction area. Forces a full PDF rewrite
+        with garbage collection on save so removed content cannot be recovered from
+        previous incremental revisions.
+
+        Returns ``(applied_count, affected_pages)``.
+        """
+        applied_total = 0
+        affected_pages: list[int] = []
+        with self.lock:
+            targets = (
+                list(range(self.doc.page_count))
+                if pages is None
+                else sorted({int(p) for p in pages if 0 <= int(p) < self.doc.page_count})
+            )
+            for pno in targets:
+                page = self.doc[pno]
+                pending = sum(1 for annot in page.annots() if annot.type[1] == "Redact")
+                if pending == 0:
+                    continue
+                page.apply_redactions(
+                    images=pymupdf.PDF_REDACT_IMAGE_PIXELS,
+                    graphics=pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_COVERED,
+                    text=pymupdf.PDF_REDACT_TEXT_REMOVE,
+                )
+                applied_total += pending
+                affected_pages.append(pno)
+                self._touch(pno)
+            if applied_total > 0:
+                self._needs_full_rewrite = True
+        return applied_total, affected_pages
 
     def delete_annot(self, pno: int, xref: int) -> bool:
         """Remove the annotation with ``xref`` from ``pno``; report whether it was there."""
@@ -2011,6 +2201,7 @@ class PdfDocument:
         self._annots.pop(pno, None)
         self._fields.pop(pno, None)
         self._markup_annots.pop(pno, None)
+        self._redact_annots.pop(pno, None)
         self._links.pop(pno, None)
         self._form_fields.pop(pno, None)
         self._blocks.pop(pno, None)
@@ -2025,6 +2216,7 @@ class PdfDocument:
         self._annots.clear()
         self._fields.clear()
         self._markup_annots.clear()
+        self._redact_annots.clear()
         self._links.clear()
         self._form_fields.clear()
         self._blocks.clear()
@@ -2548,6 +2740,7 @@ class PdfDocument:
         self._annots.clear()
         self._fields.clear()
         self._markup_annots.clear()
+        self._redact_annots.clear()
         self._links.clear()
         self._form_fields.clear()
         self._blocks.clear()
@@ -2643,6 +2836,20 @@ def _stroke_rgb(colors: dict | None, kind: str) -> tuple[float, float, float]:
     if kind == "Squiggly":
         return (0.937, 0.424, 0.0)
     return (1.0, 0.835, 0.31)
+
+
+def _fill_rgb(colors: dict | None) -> tuple[float, float, float]:
+    """Extract an RGB 0..1 fill colour from PyMuPDF's annotation ``colors`` dict."""
+    fill = (colors or {}).get("fill") or ()
+    if len(fill) == 3:
+        return (float(fill[0]), float(fill[1]), float(fill[2]))
+    if len(fill) == 1:
+        grey = float(fill[0])
+        return (grey, grey, grey)
+    if len(fill) == 4:
+        c, m, y, k = (float(v) for v in fill)
+        return ((1.0 - c) * (1.0 - k), (1.0 - m) * (1.0 - k), (1.0 - y) * (1.0 - k))
+    return (0.0, 0.0, 0.0)
 
 
 def _rect_hits(rect: "pymupdf.Rect", point: "pymupdf.Point") -> bool:

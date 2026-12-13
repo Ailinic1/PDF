@@ -63,6 +63,9 @@ ICON_CATEGORY: dict[str, str] = {
     "strikethrough": "strikethrough",
     "underline": "underline",
     "squiggly": "squiggly",
+    # Redaction tools
+    "redact": "danger",
+    "apply_redactions": "danger",
     # Text authoring / editing tools
     "text_box": "text_box",
     "edit_text": "edit_text",
@@ -82,6 +85,10 @@ ICON_CATEGORY: dict[str, str] = {
     "fit_width": "view",
     "fit_page": "view",
     "actual_size": "view",
+    "layout_continuous": "view",
+    "layout_single": "view",
+    "layout_facing": "view",
+    "layout_cover": "view",
     "chapters": "view",
     "annotations": "view",
     "thumbnails": "view",
@@ -203,6 +210,17 @@ GLYPHS: dict[str, list[GlyphPart]] = {
         "M7 4.5v6.5a5 5 0 0 0 10 0V4.5",
         "M4 19l2-1.8 2 1.8 2-1.8 2 1.8 2-1.8 2 1.8 2-1.8 2 1.8",
     ],
+    # ---- Redaction ---------------------------------------------------------
+    "redact": [
+        ("M4 6.5h16v11H4z", True),
+        "M4 6.5h16v11H4z",
+        "M4 6.5l16 11M20 6.5l-16 11",
+    ],
+    "apply_redactions": [
+        ("M4 5.5h16v6.5H4z", True),
+        "M4 5.5h16v6.5H4z",
+        "M6 16.5l3.5 3.5L18 11.5",
+    ],
     # ---- Text authoring / editing ------------------------------------------
     "text_box": [
         ("M4 4.5h16v15H4z", True),
@@ -280,6 +298,31 @@ GLYPHS: dict[str, list[GlyphPart]] = {
     "actual_size": [
         "M3.5 5.5h17v13h-17z",
         "M7.5 9v6M12 10.5h.01M12 13.5h.01M16.5 9v6",
+    ],
+    "layout_continuous": [
+        ("M6.5 3h11v7.5h-11z", True),
+        "M6.5 3h11v7.5h-11z",
+        ("M6.5 13.5h11V21h-11z", True),
+        "M6.5 13.5h11V21h-11z",
+    ],
+    "layout_single": [
+        ("M6 3.5h12v17H6z", True),
+        "M6 3.5h12v17H6z",
+        "M9 8h6M9 12h6M9 16h4",
+    ],
+    "layout_facing": [
+        ("M3 4.5h8v15H3z", True),
+        "M3 4.5h8v15H3z",
+        ("M13 4.5h8v15h-8z", True),
+        "M13 4.5h8v15h-8z",
+    ],
+    "layout_cover": [
+        ("M8.5 3h7v6.5h-7z", True),
+        "M8.5 3h7v6.5h-7z",
+        ("M3.5 12.5h7.5V21H3.5z", True),
+        "M3.5 12.5h7.5V21H3.5z",
+        ("M13 12.5h7.5V21H13z", True),
+        "M13 12.5h7.5V21H13z",
     ],
     "chapters": [
         "M4 5.5h16v13H4z",

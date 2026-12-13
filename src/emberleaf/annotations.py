@@ -35,6 +35,7 @@ KIND_LABELS: dict[str, str] = {
     "StrikeOut": "Strikethrough",
     "Underline": "Underline",
     "Squiggly": "Squiggly",
+    "Redact": "Redaction",
 }
 
 #: Filter dropdown options as ``(label, kind)``; empty kind matches every type.
@@ -45,6 +46,7 @@ KIND_FILTERS: tuple[tuple[str, str], ...] = (
     ("Strikethroughs", "StrikeOut"),
     ("Underlines", "Underline"),
     ("Squigglies", "Squiggly"),
+    ("Redactions", "Redact"),
 )
 
 #: Maximum preview length shown inline in the tree row; full text stays searchable.
@@ -113,6 +115,26 @@ def collect_page_annotations(doc: PdfDocument | None, pno: int) -> list[AnnotEnt
                 label=KIND_LABELS.get(annot.kind, annot.kind),
                 text=text,
                 color=annot.color,
+                y=float(annot.rect.y0),
+                x=float(annot.rect.x0),
+            )
+        )
+
+    for annot in doc.redact_annots(pno):
+        covered = doc.text_in_rects(pno, (annot.rect,))
+        note = annot.overlay_text.strip() or annot.content.strip()
+        if covered and note and note.lower() != covered.lower():
+            text = f"{covered} - {note}"
+        else:
+            text = covered or note or "Area redaction"
+        entries.append(
+            AnnotEntry(
+                pno=pno,
+                xref=annot.xref,
+                kind="Redact",
+                label=KIND_LABELS["Redact"],
+                text=text,
+                color=annot.fill_color,
                 y=float(annot.rect.y0),
                 x=float(annot.rect.x0),
             )
