@@ -799,12 +799,15 @@ class EditingSuite(QObject):
             elif field.kind == "radio":
                 value = True
             elif field.kind in ("combobox", "listbox") and field.choices:
-                current = field.choices.index(field.value) if field.value in field.choices else 0
-                value, ok = QInputDialog.getItem(
-                    self.w, "Fill in", field.name or "Choose", list(field.choices), current, False
+                labels = [c[1] if isinstance(c, tuple) else c for c in field.choices]
+                exports = [c[0] if isinstance(c, tuple) else c for c in field.choices]
+                current = exports.index(field.value) if field.value in exports else 0
+                choice, ok = QInputDialog.getItem(
+                    self.w, "Fill in", field.name or "Choose", labels, current, False
                 )
                 if not ok:
                     return
+                value = exports[labels.index(choice)] if choice in labels else choice
             elif field.kind == "text":
                 if field.multiline:
                     value, ok = QInputDialog.getMultiLineText(

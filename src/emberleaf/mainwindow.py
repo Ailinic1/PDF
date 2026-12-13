@@ -6,7 +6,7 @@ import json
 import logging
 from pathlib import Path
 
-from PySide6.QtCore import QRectF, QSize, Qt, QTimer, QUrl, Slot
+from PySide6.QtCore import QPoint, QRectF, QSize, Qt, QTimer, QUrl, Slot
 from PySide6.QtGui import (
     QAction,
     QActionGroup,
@@ -18,6 +18,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QApplication,
+    QColorDialog,
     QComboBox,
     QDialog,
     QDoubleSpinBox,
@@ -47,11 +48,13 @@ from .commands import (
     ReplacePageText,
     RotatePage,
     UndoStack,
+    UpdateFormField,
     UpdateFreeText,
     UpdateMarkup,
 )
 from .annotations import AnnotationsPanel
 from .chapters import ChaptersPanel
+from .thumbnails import InsertBlankPageDialog, InsertPdfPagesDialog, ThumbnailsPanel
 from .config import icon_path
 from .db import StateStore, ViewState
 from .document import (
@@ -68,6 +71,7 @@ from .document import (
 )
 from .findbar import FindBar
 from .icons import tool_icon
+from .navhistory import NavLocation, NavigationHistory
 from .pdffont import register_base14
 from .printing import PDF_PRINTER, PrintDialog, PrintSettings
 from .printing import SETTINGS_KEY as PRINT_SETTINGS_KEY
@@ -93,8 +97,8 @@ from .theme import (
     palette,
     to_pdf_rgb,
 )
-from .viewer import MAX_ZOOM, MIN_ZOOM, PdfView, Tool
-from .widgets import ColorSwatchButton, PasswordDialog
+from .viewer import MAX_ZOOM, MIN_ZOOM, CanvasContext, PdfView, Tool
+from .widgets import ColorSwatchButton, PasswordDialog, swatch_icon
 
 log = logging.getLogger(__name__)
 
@@ -113,6 +117,7 @@ class MainWindow(QMainWindow):
         self.workspace = Workspace(self.tabs, self)
         self.chapters = ChaptersPanel(self)
         self.annotations = AnnotationsPanel(self)
+        self.thumbnails = ThumbnailsPanel(self)
         self.find_bar = FindBar(self)
         self.search = DocumentSearch(self)
         #: The tab the last search ran against, and the hit the find bar is on.
@@ -147,6 +152,7 @@ class MainWindow(QMainWindow):
         self._build_statusbar()
         self._build_chapters()
         self._build_annotations()
+        self._build_thumbnails()
         #: Menus, drawing tools, the pages dock and every whole-document command.
         self.suite = EditingSuite(self)
         self.apply_theme(self.store.get_setting("theme", "dark") or "dark")
@@ -158,6 +164,16 @@ class MainWindow(QMainWindow):
         self.annotations.deleteRequested.connect(self._on_annot_delete_requested)
         self.annotations.editRequested.connect(self._on_annotation_edit_requested)
         self.annotations.visibilityChanged.connect(self._on_annotations_visibility)
+        self.thumbnails.pageActivated.connect(self._on_thumbnail_activated)
+        self.thumbnails.pagesMoved.connect(self._on_thumbnails_moved)
+        self.thumbnails.insertBlankRequested.connect(self._on_insert_blank_dialog)
+        self.thumbnails.insertBlankAtRequested.connect(self._on_insert_blank_at)
+        self.thumbnails.insertPdfRequested.connect(self._on_insert_pdf_dialog)
+        self.thumbnails.deleteRequested.connect(self._on_thumbnails_delete)
+        self.thumbnails.extractRequested.connect(self._on_thumbnails_extract)
+        self.thumbnails.rotateRequested.connect(self._on_thumbnails_rotate)
+        self.thumbnails.externalPdfDropped.connect(self._on_thumbnails_external_drop)
+        self.thumbnails.visibilityChanged.connect(self._on_thumbnails_visibility)
         self.tabs.currentChanged.connect(self._on_tab_changed)
         self.tabs.closeRequested.connect(self.close_tab)
         self.tabs.closeGroupRequested.connect(self.close_group)
@@ -198,6 +214,11 @@ class MainWindow(QMainWindow):
     def undo_stack(self) -> UndoStack | None:
         tab = self.tab
         return tab.undo_stack if tab is not None else None
+
+    @property
+    def nav_history(self) -> NavigationHistory | None:
+        tab = self.tab
+        return tab.nav_history if tab is not None else None
 
     @property
     def renderer(self):
@@ -244,11 +265,19 @@ class MainWindow(QMainWindow):
         view.annotDeleteRequested.connect(active(tab, self._on_annot_delete_requested))
         view.linkHovered.connect(active(tab, self._on_link_hovered))
         view.linkActivated.connect(active(tab, self._on_link_activated))
+        view.formFieldChanged.connect(
+            lambda pno, xref, before, after, before_target, target=tab: self._on_form_field_changed(
+                pno, xref, before, after, before_target, tab=target
+            )
+        )
+        view.formEditingChanged.connect(active(tab, self._on_form_editing_changed))
+        view.contextMenuRequested.connect(active(tab, self._on_canvas_context_menu))
         tab.undo_stack.pageDirty.connect(
             lambda pno, target=tab: self._on_page_dirty(pno, tab=target)
         )
         tab.undo_stack.changed.connect(active(tab, self._update_undo_actions))
         self.suite.connect_tab(tab)
+        tab.nav_history.changed.connect(active(tab, self._update_nav_actions))
         # The chapter scan has to land even when its tab is in the background, so the
         # panel is right the moment that tab comes forward.
         tab.chapter_finder.ready.connect(
@@ -324,6 +353,12 @@ class MainWindow(QMainWindow):
         )
         self.act_redo.triggered.connect(self.redo)
 
+        self.act_thumbnails = QAction("Thumbnails", self)
+        self.act_thumbnails.setCheckable(True)
+        self.act_thumbnails.setShortcut(QKeySequence("F7"))
+        self.act_thumbnails.setToolTip("Show or hide the page thumbnails panel (F7)")
+        self.act_thumbnails.toggled.connect(self._on_thumbnails_toggled)
+
         self.act_chapters = QAction("Chapters", self)
         self.act_chapters.setCheckable(True)
         self.act_chapters.setShortcut(QKeySequence("F9"))
@@ -341,7 +376,7 @@ class MainWindow(QMainWindow):
         self.act_select.setChecked(True)
         self.act_select.setShortcut(QKeySequence("S"))
         self.act_select.setToolTip(
-            "Select tool: drag across text to select it, or click a text box, highlight or strikethrough (S)"
+            "Select tool: fill form fields, drag across text to select it, or click a text box, highlight or strikethrough (S)"
         )
         self.act_select.toggled.connect(self._on_tool_toggled)
 
@@ -480,6 +515,29 @@ class MainWindow(QMainWindow):
         self.addAction(self.act_rotate_right)
         self.act_rotate_cw = self.act_rotate_right
 
+        def _nav_shortcuts(
+            primary: str, standard: QKeySequence.StandardKey
+        ) -> list[QKeySequence]:
+            keys = [QKeySequence(primary)]
+            for seq in QKeySequence.keyBindings(standard):
+                if seq not in keys:
+                    keys.append(seq)
+            return keys
+
+        self.act_nav_back = QAction("Back", self)
+        self.act_nav_back.setToolTip("Back to previous reading position (Alt+Left)")
+        self.act_nav_back.setShortcuts(_nav_shortcuts("Alt+Left", QKeySequence.StandardKey.Back))
+        self.act_nav_back.triggered.connect(self.navigate_back)
+        self.act_nav_back.setEnabled(False)
+
+        self.act_nav_forward = QAction("Forward", self)
+        self.act_nav_forward.setToolTip("Forward to next reading position (Alt+Right)")
+        self.act_nav_forward.setShortcuts(
+            _nav_shortcuts("Alt+Right", QKeySequence.StandardKey.Forward)
+        )
+        self.act_nav_forward.triggered.connect(self.navigate_forward)
+        self.act_nav_forward.setEnabled(False)
+
         self.act_prev = QAction("Prev", self)
         self.act_prev.setToolTip("Previous page (Ctrl+Left)")
         self.act_prev.setShortcut(QKeySequence("Ctrl+Left"))
@@ -562,6 +620,7 @@ class MainWindow(QMainWindow):
             self.act_properties,
             self.act_undo,
             self.act_redo,
+            self.act_thumbnails,
             self.act_chapters,
             self.act_annotations,
             self.act_hand,
@@ -579,6 +638,8 @@ class MainWindow(QMainWindow):
             self.act_fit_width,
             self.act_fit_page,
             self.act_actual_size,
+            self.act_nav_back,
+            self.act_nav_forward,
             self.act_prev,
             self.act_next,
             self.act_find,
@@ -615,6 +676,12 @@ class MainWindow(QMainWindow):
             ),
             self.act_undo: ToolInfo("Undo", "Ctrl+Z", "Undo the last change", "undo"),
             self.act_redo: ToolInfo("Redo", "Ctrl+Shift+Z", "Redo the last undone change", "redo"),
+            self.act_thumbnails: ToolInfo(
+                "Thumbnails",
+                "F7",
+                "Show or hide the page thumbnails panel",
+                "thumbnails",
+            ),
             self.act_chapters: ToolInfo(
                 "Chapters", "F9", "Show or hide the chapters outline panel", "chapters"
             ),
@@ -629,7 +696,7 @@ class MainWindow(QMainWindow):
                 "Hand", "G", "Drag to pan pages without selecting or editing", "hand"
             ),
             self.act_select: ToolInfo(
-                "Select", "S", "Select/move annotations or drag across text", "select"
+                "Select", "S", "Fill form fields, select/move annotations, or drag across text", "select"
             ),
             self.act_text_select: ToolInfo(
                 "Select Text",
@@ -681,6 +748,12 @@ class MainWindow(QMainWindow):
             self.act_rotate_right: ToolInfo(
                 "Rotate Right", "Ctrl+R", "Rotate current page 90° clockwise", "rotate_right"
             ),
+            self.act_nav_back: ToolInfo(
+                "Back", "Alt+Left", "Return to the previous reading position", "nav_back"
+            ),
+            self.act_nav_forward: ToolInfo(
+                "Forward", "Alt+Right", "Go forward to the next reading position", "nav_forward"
+            ),
             self.act_prev: ToolInfo("Previous Page", "Ctrl+Left", "Jump to previous page", "prev_page"),
             self.act_next: ToolInfo("Next Page", "Ctrl+Right", "Jump to next page", "next_page"),
             self.act_theme: ToolInfo(
@@ -716,9 +789,13 @@ class MainWindow(QMainWindow):
         self.file_menu.addAction(self.act_quit)
 
         self.view_menu = QMenu("View", self)
+        self.view_menu.addAction(self.act_thumbnails)
         self.view_menu.addAction(self.act_chapters)
         self.view_menu.addAction(self.act_annotations)
         self.view_menu.addAction(self.act_find)
+        self.view_menu.addSeparator()
+        self.view_menu.addAction(self.act_nav_back)
+        self.view_menu.addAction(self.act_nav_forward)
         self.view_menu.addSeparator()
         self.view_menu.addAction(self.act_zoom_in)
         self.view_menu.addAction(self.act_zoom_out)
@@ -769,6 +846,7 @@ class MainWindow(QMainWindow):
         for action in (
             self.act_undo,
             self.act_redo,
+            self.act_thumbnails,
             self.act_chapters,
             self.act_annotations,
             self.act_find,
@@ -946,6 +1024,8 @@ class MainWindow(QMainWindow):
         g_text.add_widget(btn(self.act_delete))
 
         g_page = home.add_group("PAGE")
+        g_page.add_widget(btn(self.act_nav_back))
+        g_page.add_widget(btn(self.act_nav_forward))
         g_page.add_widget(btn(self.act_prev))
         g_page.add_slot("page_spin", 48)
         g_page.add_slot("page_total")
@@ -998,6 +1078,8 @@ class MainWindow(QMainWindow):
         gv_nav = view_tab.add_group("NAVIGATE")
         gv_nav.add_widget(btn(self.act_hand))
         gv_nav.add_widget(btn(self.act_text_select))
+        gv_nav.add_widget(btn(self.act_nav_back))
+        gv_nav.add_widget(btn(self.act_nav_forward))
         gv_nav.add_widget(btn(self.act_prev))
         gv_nav.add_slot("page_spin", 48)
         gv_nav.add_slot("page_total")
@@ -1016,6 +1098,7 @@ class MainWindow(QMainWindow):
         gv_page.add_widget(btn(self.act_rotate_right))
 
         gv_work = view_tab.add_group("WORKSPACE")
+        gv_work.add_widget(btn(self.act_thumbnails))
         gv_work.add_widget(btn(self.act_chapters))
         gv_work.add_widget(btn(self.act_annotations))
         gv_work.add_widget(btn(self.act_find))
@@ -1051,6 +1134,7 @@ class MainWindow(QMainWindow):
         self.toolbar = ToolbarProxy(
             self.ribbon,
             [
+                self.act_thumbnails,
                 self.act_chapters,
                 self.act_annotations,
                 self.act_open,
@@ -1064,6 +1148,8 @@ class MainWindow(QMainWindow):
                 self.act_actual_size,
                 self.act_rotate_left,
                 self.act_rotate_right,
+                self.act_nav_back,
+                self.act_nav_forward,
                 self.act_prev,
                 self.act_next,
                 self.act_find,
@@ -1289,6 +1375,7 @@ class MainWindow(QMainWindow):
         if tab is None or tab.doc is None:
             self.chapters.clear()
             self.annotations.clear()
+            self.thumbnails.clear()
             self.act_copy.setEnabled(False)
             self.act_delete.setEnabled(False)
             self.act_edit_box.setEnabled(False)
@@ -1314,6 +1401,7 @@ class MainWindow(QMainWindow):
             self.chapters.set_chapters(tab.chapters, tab.chapters_source)
         self.chapters.set_current_page(tab.view.current_page)
         self.annotations.set_document(tab.doc)
+        self.thumbnails.set_document(tab.doc, current_page=tab.view.current_page)
 
         # A canvas that has just come forward has none of the toolbar's state yet.
         tab.view.set_text_style(
@@ -1363,6 +1451,7 @@ class MainWindow(QMainWindow):
             self._find_tab = None
             self._find_current = None
         self.tabs.removeTab(index)
+        self.thumbnails.release_document(tab.doc)
         tab.shutdown()
         tab.deleteLater()
         self.workspace.refresh()
@@ -1513,10 +1602,13 @@ class MainWindow(QMainWindow):
         self._find_current = match
         self._find_origin = None
         tab.view.set_search_matches(self.search.matches, index)
+        origin = tab.view.nav_location(intended=True)
         tab.view.show_search_match(match)
+        self._record_jump_if_moved(tab, origin)
         if tab is self.tab:
             self._sync_page_widgets(match.pno)
             self.chapters.set_current_page(match.pno)
+            self.thumbnails.set_current_page(match.pno)
         self._show_find_status()
 
     @Slot(bool)
@@ -1674,11 +1766,15 @@ class MainWindow(QMainWindow):
 
     @Slot(int, float)
     def _on_chapter_activated(self, pno: int, y: float) -> None:
+        tab = self.tab
         view = self.view
-        if view is None:
+        if tab is None or view is None:
             return
+        origin = view.nav_location(intended=True)
         view.goto_position(pno, None if y < 0 else y)
+        self._record_jump_if_moved(tab, origin)
         self._sync_page_widgets(view.current_page)
+        self.thumbnails.set_current_page(view.current_page)
 
     # -- annotations panel --------------------------------------------------
 
@@ -1711,25 +1807,33 @@ class MainWindow(QMainWindow):
 
     @Slot(int, int)
     def _on_annotation_activated(self, pno: int, xref: int) -> None:
+        tab = self.tab
         view = self.view
-        if view is None:
+        if tab is None or view is None:
             return
         view.put_down_text()
         if view.tool is not Tool.SELECT:
             self.act_select.setChecked(True)
+        origin = view.nav_location(intended=True)
         annot = view.show_annot(pno, xref)
         if annot is not None:
+            self._record_jump_if_moved(tab, origin)
             self._sync_page_widgets(pno)
             self.chapters.set_current_page(pno)
+            self.thumbnails.set_current_page(pno)
 
     @Slot(int)
     def _on_annotation_page_activated(self, pno: int) -> None:
+        tab = self.tab
         view = self.view
-        if view is None:
+        if tab is None or view is None:
             return
+        origin = view.nav_location(intended=True)
         view.goto_page(pno)
+        self._record_jump_if_moved(tab, origin)
         self._sync_page_widgets(view.current_page)
         self.chapters.set_current_page(view.current_page)
+        self.thumbnails.set_current_page(view.current_page)
 
     @Slot(int, int)
     def _on_annotation_edit_requested(self, pno: int, xref: int) -> None:
@@ -1737,6 +1841,401 @@ class MainWindow(QMainWindow):
         view = self.view
         if view is not None and isinstance(view.selected_annot, TextAnnot):
             view.edit_annot(view.selected_annot)
+
+    # -- thumbnails panel & page organisation -------------------------------
+
+    def _build_thumbnails(self) -> None:
+        self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, self.thumbnails)
+        self.thumbnails.setMinimumWidth(180)
+        self.resizeDocks([self.thumbnails], [210], Qt.Orientation.Horizontal)
+        visible = (self.store.get_setting("thumbnails_visible", "0") or "0") == "1"
+        self.thumbnails.setVisible(visible)
+        self._suppress_sync = True
+        self.act_thumbnails.setChecked(visible)
+        self._suppress_sync = False
+
+    @Slot(bool)
+    def _on_thumbnails_toggled(self, checked: bool) -> None:
+        if self._suppress_sync:
+            return
+        self.thumbnails.setVisible(checked)
+        self.store.set_setting("thumbnails_visible", "1" if checked else "0")
+
+    @Slot(bool)
+    def _on_thumbnails_visibility(self, visible: bool) -> None:
+        """Keep the toolbar toggle in step when the dock is closed by its own button."""
+        if self._suppress_sync or (not visible and (self._closing or not self.isVisible())):
+            return
+        self._suppress_sync = True
+        self.act_thumbnails.setChecked(visible)
+        self._suppress_sync = False
+        self.store.set_setting("thumbnails_visible", "1" if visible else "0")
+
+    @Slot(int)
+    def _on_thumbnail_activated(self, pno: int) -> None:
+        tab = self.tab
+        view = self.view
+        if tab is None or view is None:
+            return
+        origin = view.nav_location(intended=True)
+        view.goto_page(pno)
+        self._record_jump_if_moved(tab, origin)
+        self._sync_page_widgets(view.current_page)
+        self.chapters.set_current_page(view.current_page)
+
+    def _after_structure_change(
+        self,
+        tab: DocumentTab,
+        target_page: int,
+        *,
+        selected_pages: list[int] | None = None,
+        status_message: str = "",
+    ) -> None:
+        """Synchronise canvas, zoom, page numbering, docks and dirty indicators after a page edit."""
+        assert tab.doc is not None
+        tab.undo_stack.clear()
+        tab.nav_history.clear()
+        tab.renderer.invalidate()
+        tab.view.relayout(target_page=target_page, keep_selection=False)
+        self._refresh_tab_title(tab)
+
+        tab.chapters = []
+        tab.chapters_source = "loading"
+        tab.chapter_finder.start(tab.doc)
+
+        if tab is not self.tab:
+            return
+
+        count = tab.doc.page_count
+        current = tab.view.current_page
+        self._suppress_sync = True
+        self.page_spin.setMaximum(max(1, count))
+        self.page_total.setText(f" / {count}")
+        self.page_spin.setValue(current + 1)
+        self._suppress_sync = False
+
+        self._on_zoom_changed(tab.view.zoom)
+        self.chapters.set_loading()
+        self.annotations.set_document(tab.doc)
+        self.thumbnails.set_document(
+            tab.doc,
+            current_page=current,
+            selected_pages=selected_pages if selected_pages is not None else [current],
+        )
+        if self.find_bar.isVisible() and self._find_tab is tab:
+            self._run_search()
+        self._update_title()
+        self._update_enabled()
+        if status_message:
+            self.status_right.setText(status_message)
+
+    def reorder_pages(self, new_order: list[int], tab: DocumentTab | None = None) -> bool:
+        """Reorder all pages of ``tab`` according to ``new_order``."""
+        tab = tab or self.tab
+        if tab is None or tab.doc is None:
+            return False
+        tab.view.put_down_text()
+        old_current = tab.view.current_page
+        try:
+            changed = tab.doc.reorder_pages(new_order)
+        except (PdfError, ValueError) as exc:
+            QMessageBox.warning(self, APP_NAME, str(exc))
+            return False
+        if not changed:
+            return False
+        try:
+            target = new_order.index(old_current)
+        except ValueError:
+            target = 0
+        self._after_structure_change(
+            tab, target, selected_pages=[target], status_message="Pages reordered"
+        )
+        return True
+
+    def move_pages(
+        self, pages: list[int], target_index: int, tab: DocumentTab | None = None
+    ) -> bool:
+        """Move ``pages`` to insertion gap ``target_index`` (``0..N``)."""
+        tab = tab or self.tab
+        if tab is None or tab.doc is None:
+            return False
+        tab.view.put_down_text()
+        try:
+            changed, new_indices = tab.doc.move_pages(pages, target_index)
+        except (PdfError, ValueError) as exc:
+            QMessageBox.warning(self, APP_NAME, str(exc))
+            return False
+        if not changed:
+            return False
+        target = new_indices[0] if new_indices else 0
+        noun = "page" if len(new_indices) == 1 else f"{len(new_indices)} pages"
+        self._after_structure_change(
+            tab,
+            target,
+            selected_pages=new_indices,
+            status_message=f"Moved {noun}",
+        )
+        return True
+
+    def insert_blank_page(
+        self,
+        index: int | None = None,
+        width: float | None = None,
+        height: float | None = None,
+        tab: DocumentTab | None = None,
+    ) -> int | None:
+        """Insert a blank page at ``index`` (default: after current page)."""
+        tab = tab or self.tab
+        if tab is None or tab.doc is None:
+            return None
+        tab.view.put_down_text()
+        if index is None:
+            index = tab.view.current_page + 1 if tab.doc.page_count > 0 else 0
+        try:
+            pos = tab.doc.insert_blank_page(index=index, width=width, height=height)
+        except (PdfError, ValueError) as exc:
+            QMessageBox.warning(self, APP_NAME, str(exc))
+            return None
+        self._after_structure_change(
+            tab,
+            pos,
+            selected_pages=[pos],
+            status_message=f"Inserted blank page at page {pos + 1}",
+        )
+        return pos
+
+    def insert_pages_from_pdf(
+        self,
+        source: PdfDocument | str | Path,
+        *,
+        start_at: int | None = None,
+        from_page: int = 0,
+        to_page: int = -1,
+        pages: list[int] | None = None,
+        password: str | None = None,
+        tab: DocumentTab | None = None,
+    ) -> int:
+        """Insert pages from ``source`` PDF into ``tab`` at ``start_at``."""
+        tab = tab or self.tab
+        if tab is None or tab.doc is None:
+            return 0
+        tab.view.put_down_text()
+        if start_at is None:
+            start_at = tab.view.current_page + 1 if tab.doc.page_count > 0 else 0
+        try:
+            pos, inserted = tab.doc.insert_pdf_pages(
+                source,
+                start_at=start_at,
+                from_page=from_page,
+                to_page=to_page,
+                pages=pages,
+                password=password,
+            )
+        except PdfPasswordRequired as exc:
+            if isinstance(source, (str, Path)):
+                initial_error = "Incorrect password. Please try again." if exc.wrong_password else None
+                src_doc = self._open_protected(Path(source), initial_error=initial_error)
+                if src_doc is None:
+                    return 0
+                try:
+                    pos, inserted = tab.doc.insert_pdf_pages(
+                        src_doc,
+                        start_at=start_at,
+                        from_page=from_page,
+                        to_page=to_page,
+                        pages=pages,
+                    )
+                except (PdfError, ValueError) as inner_exc:
+                    QMessageBox.warning(self, APP_NAME, str(inner_exc))
+                    return 0
+                finally:
+                    src_doc.close()
+            else:
+                QMessageBox.warning(self, APP_NAME, str(exc))
+                return 0
+        except (PdfError, ValueError) as exc:
+            QMessageBox.warning(self, APP_NAME, str(exc))
+            return 0
+
+        noun = "page" if inserted == 1 else "pages"
+        selected = list(range(pos, pos + inserted))
+        self._after_structure_change(
+            tab,
+            pos,
+            selected_pages=selected,
+            status_message=f"Inserted {inserted} {noun} at page {pos + 1}",
+        )
+        return inserted
+
+    def delete_pages(self, pages: list[int], tab: DocumentTab | None = None) -> bool:
+        """Delete the specified 0-based ``pages`` from ``tab``."""
+        tab = tab or self.tab
+        if tab is None or tab.doc is None or not pages:
+            return False
+        tab.view.put_down_text()
+        old_current = tab.view.current_page
+        try:
+            deleted = tab.doc.delete_pages(pages)
+        except (PdfError, ValueError) as exc:
+            QMessageBox.warning(self, APP_NAME, str(exc))
+            return False
+        if not deleted:
+            return False
+        deleted_set = set(deleted)
+        new_count = tab.doc.page_count
+        if old_current in deleted_set:
+            target = min(deleted[0], new_count - 1)
+        else:
+            shift = sum(1 for p in deleted if p < old_current)
+            target = max(0, min(old_current - shift, new_count - 1))
+        noun = "page" if len(deleted) == 1 else "pages"
+        self._after_structure_change(
+            tab,
+            target,
+            selected_pages=[target],
+            status_message=f"Deleted {len(deleted)} {noun}",
+        )
+        return True
+
+    def extract_pages(
+        self, pages: list[int], destination: str | Path, tab: DocumentTab | None = None
+    ) -> int:
+        """Extract ``pages`` from ``tab`` into a new PDF file without dirtying ``tab``."""
+        tab = tab or self.tab
+        if tab is None or tab.doc is None or not pages:
+            return 0
+        tab.view.put_down_text()
+        target = Path(destination).expanduser()
+        try:
+            written = tab.doc.extract_pages(pages, target)
+        except (PdfError, ValueError) as exc:
+            QMessageBox.warning(self, APP_NAME, str(exc))
+            return 0
+        noun = "page" if written == 1 else "pages"
+        if tab is self.tab:
+            self.status_right.setText(f"Extracted {written} {noun} to {target.name}")
+        return written
+
+    @Slot(list, int)
+    def _on_thumbnails_moved(self, pages: list, target_index: int) -> None:
+        self.move_pages([int(p) for p in pages], int(target_index))
+
+    @Slot(int)
+    def _on_insert_blank_at(self, insert_index: int) -> None:
+        self.insert_blank_page(index=int(insert_index))
+
+    @Slot(int)
+    def _on_insert_blank_dialog(self, anchor_page: int) -> None:
+        doc = self.doc
+        if doc is None:
+            return
+        dialog = InsertBlankPageDialog(doc.page_count, anchor_page, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        width, height = dialog.page_dimensions()
+        self.insert_blank_page(index=dialog.insert_index(), width=width, height=height)
+
+    @Slot(int)
+    def _on_insert_pdf_dialog(self, default_insert_index: int) -> None:
+        tab = self.tab
+        if tab is None or tab.doc is None:
+            return
+        start = self.store.get_setting("last_dir") or str(Path.home())
+        path_str, _filter = QFileDialog.getOpenFileName(
+            self, "Insert pages from PDF", start, "PDF documents (*.pdf);;All files (*)"
+        )
+        if not path_str:
+            return
+        source_path = Path(path_str)
+        self.store.set_setting("last_dir", str(source_path.parent))
+        try:
+            src_doc = PdfDocument(source_path)
+        except PdfPasswordRequired as exc:
+            initial_error = "Incorrect password. Please try again." if exc.wrong_password else None
+            src_doc = self._open_protected(source_path, initial_error=initial_error)
+            if src_doc is None:
+                return
+        except PdfError as exc:
+            QMessageBox.critical(self, APP_NAME, f"Could not open {source_path.name}:\n{exc}")
+            return
+
+        try:
+            anchor = self.thumbnails.current_page
+            dialog = InsertPdfPagesDialog(
+                source_path.name,
+                src_doc.page_count,
+                tab.doc.page_count,
+                anchor,
+                default_insert_index=default_insert_index,
+                parent=self,
+            )
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            self.insert_pages_from_pdf(
+                src_doc,
+                start_at=dialog.insert_index(),
+                pages=dialog.selected_pages(),
+                tab=tab,
+            )
+        finally:
+            src_doc.close()
+
+    @Slot(list)
+    def _on_thumbnails_delete(self, pages: list) -> None:
+        self.delete_pages([int(p) for p in pages])
+
+    @Slot(list)
+    def _on_thumbnails_extract(self, pages: list) -> None:
+        tab = self.tab
+        if tab is None or tab.doc is None or not pages:
+            return
+        base_dir = (
+            tab.doc.path.parent
+            if tab.doc.path is not None
+            else Path(self.store.get_setting("last_dir") or str(Path.home()))
+        )
+        stem = tab.doc.path.stem if tab.doc.path is not None else "extracted"
+        suggested = str(base_dir / f"{stem}-pages.pdf")
+        path, _filter = QFileDialog.getSaveFileName(
+            self, "Extract pages to PDF", suggested, "PDF documents (*.pdf)"
+        )
+        if not path:
+            return
+        if not path.lower().endswith(".pdf"):
+            path += ".pdf"
+        self.store.set_setting("last_dir", str(Path(path).parent))
+        self.extract_pages([int(p) for p in pages], path, tab=tab)
+
+    @Slot(list, int)
+    def _on_thumbnails_rotate(self, pages: list, delta: int) -> None:
+        if self.doc is None or self.view is None or self.undo_stack is None or not pages:
+            return
+        self.view.put_down_text()
+        label = "Rotate page right" if delta > 0 else "Rotate page left"
+        rotated = 0
+        for pno in sorted({int(p) for p in pages}):
+            if not (0 <= pno < self.doc.page_count):
+                continue
+            before = self.doc.page_rotation(pno)
+            after = (before + delta) % 360
+            if after != before:
+                self.undo_stack.push(
+                    RotatePage(doc=self.doc, pno=pno, before=before, after=after, label=label)
+                )
+                rotated += 1
+        if rotated:
+            noun = "page" if rotated == 1 else "pages"
+            self.status_right.setText(f"Rotated {rotated} {noun}")
+
+    @Slot(list, int)
+    def _on_thumbnails_external_drop(self, paths: list, target_gap: int) -> None:
+        tab = self.tab
+        if tab is None or tab.doc is None or not paths:
+            return
+        cursor = max(0, min(int(target_gap), tab.doc.page_count))
+        for raw_path in paths:
+            added = self.insert_pages_from_pdf(Path(raw_path), start_at=cursor, tab=tab)
+            cursor += added
 
     @Slot(object)
     def _on_link_hovered(self, link: PdfLink | None) -> None:
@@ -1754,15 +2253,19 @@ class MainWindow(QMainWindow):
 
     @Slot(object)
     def _on_link_activated(self, link: PdfLink) -> None:
+        tab = self.tab
         view = self.view
-        if view is None or link is None:
+        if tab is None or view is None or link is None:
             return
         self._link_hover_preview = None
         self._status_before_link = ""
         if link.kind == "internal" and link.target_page is not None:
+            origin = view.nav_location(intended=True)
             view.goto_position(link.target_page, link.target_y, smooth=True)
+            self._record_jump_if_moved(tab, origin)
             self._sync_page_widgets(link.target_page)
             self.chapters.set_current_page(link.target_page)
+            self.thumbnails.set_current_page(link.target_page)
             self.status_right.setText(f"Jumped to page {link.target_page + 1}")
         elif link.kind == "external" and link.uri:
             url = QUrl(link.uri)
@@ -1807,6 +2310,7 @@ class MainWindow(QMainWindow):
         self.act_theme.setText("Dark theme" if name == "light" else "Light theme")
         self._suppress_sync = False
         self.ribbon.set_theme(name)
+        self.thumbnails.apply_theme(name, colors)
         theme_icon_name = "theme_dark" if name == "light" else "theme_light"
         self.act_theme.setIcon(tool_icon(theme_icon_name, name, size=20))
         self.recent_menu.setIcon(tool_icon("recent", name, size=16))
@@ -2233,6 +2737,62 @@ class MainWindow(QMainWindow):
     def _on_uncommitted_edit_changed(self, _dirty: bool) -> None:
         self._update_enabled()
 
+    @Slot(bool)
+    def _on_form_editing_changed(self, editing: bool) -> None:
+        """Show a status-bar hint while an interactive PDF form editor is open."""
+        if editing:
+            editor = self.view.form_editor if self.view is not None else None
+            if editor is not None and editor.field.multiline:
+                hint = "Ctrl+Enter or click away to apply, Tab for next field, Esc to cancel"
+            else:
+                hint = "Enter or click away to apply, Tab for next field, Esc to cancel"
+            self.status_right.setText(f"Editing form field - {hint}")
+        elif self.status_right.text().startswith("Editing form field"):
+            self.status_right.setText("")
+        self._update_enabled()
+
+    def _on_form_field_changed(
+        self,
+        pno: int,
+        xref: int,
+        before: str,
+        after: str,
+        before_target: tuple[int, int] | None = None,
+        tab: DocumentTab | None = None,
+    ) -> None:
+        """Record an interactive PDF form field edit on the tab's undo stack."""
+        tab = tab or self.tab
+        if tab is None or tab.doc is None:
+            return
+        if before == after and before_target is None:
+            return
+        field = tab.doc.find_form_field(pno, xref)
+        if field is None or field.read_only:
+            return
+        labels = {
+            "checkbox": "Toggle checkbox",
+            "radio": "Select radio option",
+            "combobox": "Select dropdown option",
+            "listbox": "Select list option",
+        }
+        label = labels.get(field.kind, "Edit form field")
+        tab.undo_stack.push(
+            UpdateFormField(
+                doc=tab.doc,
+                pno=pno,
+                xref=xref,
+                before=before,
+                after=after,
+                before_target=before_target,
+                label=label,
+            )
+        )
+        if tab is self.tab:
+            name = field.label or field.name
+            self.status_right.setText(
+                f"Updated form field '{name}'" if name else "Form field updated"
+            )
+
     @Slot(int, int, QRectF, QRectF)
     def _on_annot_geometry_changed(
         self, pno: int, xref: int, old: QRectF, new: QRectF
@@ -2325,6 +2885,219 @@ class MainWindow(QMainWindow):
         )
         self.status_right.setText(status_msg)
 
+    # -- canvas context menus -----------------------------------------------
+
+    def recolor_annotation(self, pno: int, xref: int, color: str) -> bool:
+        """Change the colour of a text box or markup annotation with undo support."""
+        if self.doc is None or self.undo_stack is None or self.view is None:
+            return False
+        qcol = QColor(color)
+        if not qcol.isValid():
+            return False
+        hex_color = qcol.name()
+        annot = self.doc.find_annot(pno, xref)
+        if annot is None:
+            return False
+        rgb = to_pdf_rgb(hex_color)
+        if max(abs(a - b) for a, b in zip(annot.color, rgb)) < 0.004:
+            return False
+        if isinstance(annot, TextAnnot):
+            self.undo_stack.push(
+                UpdateFreeText(
+                    doc=self.doc,
+                    ref=self.undo_stack.refs.ref_for(annot.pno, annot.xref),
+                    before={"color": annot.color},
+                    after={"color": rgb},
+                    label="Recolor text box",
+                )
+            )
+            self._suppress_sync = True
+            self.text_color_button.set_color(hex_color)
+            self._suppress_sync = False
+            self.view.select_xref(annot.pno, annot.xref)
+            self.status_right.setText("Text box colour updated")
+            return True
+        if isinstance(annot, MarkupAnnot):
+            names = {
+                "StrikeOut": ("Recolor strikethrough", "Strikethrough", self.strikethrough_color_button),
+                "Underline": ("Recolor underline", "Underline", self.underline_color_button),
+                "Squiggly": ("Recolor squiggly", "Squiggly", self.squiggly_color_button),
+            }
+            label, kind_name, button = names.get(
+                annot.kind, ("Recolor highlight", "Highlight", self.highlight_color_button)
+            )
+            self.undo_stack.push(
+                UpdateMarkup(
+                    doc=self.doc,
+                    ref=self.undo_stack.refs.ref_for(annot.pno, annot.xref),
+                    before=annot.color,
+                    after=rgb,
+                    label=label,
+                )
+            )
+            self._suppress_sync = True
+            button.set_color(hex_color)
+            self._suppress_sync = False
+            self.view.select_xref(annot.pno, annot.xref)
+            self.status_right.setText(f"{kind_name} colour updated")
+            return True
+        return False
+
+    def _pick_custom_annot_color(self, pno: int, xref: int, initial_hex: str) -> None:
+        chosen = QColorDialog.getColor(QColor(initial_hex), self, "Choose colour")
+        if chosen.isValid():
+            self.recolor_annotation(pno, xref, chosen.name())
+
+    def _apply_text_selection_markup(
+        self, kind: str, pno: int, rects: list[QRectF]
+    ) -> None:
+        handlers = {
+            "Highlight": self._on_highlight_requested,
+            "Underline": self._on_underline_requested,
+            "StrikeOut": self._on_strikethrough_requested,
+            "Squiggly": self._on_squiggly_requested,
+        }
+        handler = handlers.get(kind)
+        if handler is None or not rects:
+            return
+        handler(pno, rects)
+        if self.view is not None:
+            self.view.clear_text_selection()
+
+    def _insert_text_box_at(self, pno: int, viewport_pos: QPoint) -> None:
+        view = self.view
+        if view is None or not (0 <= pno < len(view._items)):
+            return
+        if view.tool not in (Tool.SELECT, Tool.TEXT):
+            self.clear_tool()
+        view.begin_text(view._items[pno], viewport_pos)
+
+    def canvas_context_menu(self, viewport_pos: QPoint) -> QMenu | None:
+        """Build the context-sensitive right-click menu for ``viewport_pos``."""
+        view = self.view
+        if view is None or self.doc is None:
+            return None
+        ctx: CanvasContext | None = view.context_at(viewport_pos)
+        if ctx is None:
+            return None
+
+        menu = QMenu(self)
+        menu.setObjectName("canvasContextMenu")
+
+        if ctx.kind == "text_selection":
+            rects = list(ctx.selection_rects)
+            menu.addAction("Copy").triggered.connect(self.copy_selection)
+            menu.addSeparator()
+            menu.addAction(
+                swatch_icon(self.highlight_color_button.color(), 14), "Highlight"
+            ).triggered.connect(
+                lambda _checked=False, p=ctx.pno, r=rects: self._apply_text_selection_markup(
+                    "Highlight", p, r
+                )
+            )
+            menu.addAction(
+                swatch_icon(self.underline_color_button.color(), 14), "Underline"
+            ).triggered.connect(
+                lambda _checked=False, p=ctx.pno, r=rects: self._apply_text_selection_markup(
+                    "Underline", p, r
+                )
+            )
+            menu.addAction(
+                swatch_icon(self.strikethrough_color_button.color(), 14), "Strikethrough"
+            ).triggered.connect(
+                lambda _checked=False, p=ctx.pno, r=rects: self._apply_text_selection_markup(
+                    "StrikeOut", p, r
+                )
+            )
+            menu.addAction(
+                swatch_icon(self.squiggly_color_button.color(), 14), "Squiggly"
+            ).triggered.connect(
+                lambda _checked=False, p=ctx.pno, r=rects: self._apply_text_selection_markup(
+                    "Squiggly", p, r
+                )
+            )
+            menu.addSeparator()
+            menu.addAction("Clear selection").triggered.connect(view.clear_text_selection)
+            return menu
+
+        if ctx.kind == "annotation" and ctx.annot is not None:
+            annot = ctx.annot
+            if view.selected_annot != annot:
+                view.select_annot(annot)
+            if isinstance(annot, TextAnnot):
+                menu.addAction("Edit text box").triggered.connect(
+                    lambda _checked=False, a=annot, pt=ctx.page_point: view.edit_annot(
+                        a, caret_at=pt
+                    )
+                )
+                presets = TEXT_COLORS
+            else:
+                presets = {
+                    "StrikeOut": STRIKETHROUGH_COLORS,
+                    "Underline": UNDERLINE_COLORS,
+                    "Squiggly": SQUIGGLY_COLORS,
+                }.get(annot.kind, HIGHLIGHT_COLORS)
+
+            recolor_menu = menu.addMenu("Recolor")
+            current_rgb = annot.color
+            current_hex = QColor.fromRgbF(*current_rgb).name()
+            for preset in presets:
+                act = recolor_menu.addAction(swatch_icon(preset, 14), preset.upper())
+                act.setCheckable(True)
+                preset_rgb = to_pdf_rgb(preset)
+                if max(abs(a - b) for a, b in zip(current_rgb, preset_rgb)) < 0.02:
+                    act.setChecked(True)
+                act.triggered.connect(
+                    lambda _checked=False, p=annot.pno, x=annot.xref, c=preset: (
+                        self.recolor_annotation(p, x, c)
+                    )
+                )
+            recolor_menu.addSeparator()
+            recolor_menu.addAction("Custom colour...").triggered.connect(
+                lambda _checked=False, p=annot.pno, x=annot.xref, c=current_hex: (
+                    self._pick_custom_annot_color(p, x, c)
+                )
+            )
+            menu.addSeparator()
+            menu.addAction("Delete annotation").triggered.connect(
+                lambda _checked=False, p=annot.pno, x=annot.xref: (
+                    self._on_annot_delete_requested(p, x)
+                )
+            )
+            return menu
+
+        # Empty area on a page: page actions.
+        menu.addAction("Insert text box").triggered.connect(
+            lambda _checked=False, p=ctx.pno, pos=ctx.viewport_pos: (
+                self._insert_text_box_at(p, pos)
+            )
+        )
+        menu.addSeparator()
+        menu.addAction("Rotate page left").triggered.connect(
+            lambda _checked=False, p=ctx.pno: self.rotate_current_page(-90, pno=p)
+        )
+        menu.addAction("Rotate page right").triggered.connect(
+            lambda _checked=False, p=ctx.pno: self.rotate_current_page(90, pno=p)
+        )
+        menu.addSeparator()
+        menu.addAction("Print current page...").triggered.connect(
+            lambda _checked=False, p=ctx.pno: self.print_document(
+                pages="current", current_page=p
+            )
+        )
+        menu.addSeparator()
+        menu.addAction("Select all text").triggered.connect(
+            lambda _checked=False, p=ctx.pno: view.select_all_page_text(p)
+        )
+        return menu
+
+    @Slot(QPoint)
+    def _on_canvas_context_menu(self, viewport_pos: QPoint) -> None:
+        menu = self.canvas_context_menu(viewport_pos)
+        if menu is not None and self.view is not None:
+            menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+            menu.popup(self.view.viewport().mapToGlobal(viewport_pos))
+
     def _on_page_dirty(self, pno: int, tab: DocumentTab | None = None) -> None:
         tab = tab or self.tab
         if tab is None:
@@ -2342,6 +3115,7 @@ class MainWindow(QMainWindow):
             return
         self.suite.on_document_changed(pno)
         self.annotations.refresh_page(tab.doc, pno)
+        self.thumbnails.refresh_page(tab.doc, pno)
         selected = tab.view.selected_annot
         if selected is not None:
             self.annotations.select_annotation(selected.pno, selected.xref)
@@ -2374,31 +3148,37 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def undo(self) -> None:
+        if self.view is not None and self.view.form_editor_active:
+            self.view.commit_form_field()
         stack = self.undo_stack
         if stack is not None:
             stack.undo()
 
     @Slot()
     def redo(self) -> None:
+        if self.view is not None and self.view.form_editor_active:
+            self.view.commit_form_field()
         stack = self.undo_stack
         if stack is not None:
             stack.redo()
 
-    def rotate_current_page(self, delta: int) -> None:
-        """Rotate the current page by ``delta`` degrees clockwise."""
+    def rotate_current_page(self, delta: int, pno: int | None = None) -> None:
+        """Rotate ``pno`` (or the current page) by ``delta`` degrees clockwise."""
         if self.doc is None or self.view is None or self.undo_stack is None:
             return
         self.view.put_down_text()
-        pno = self.view.current_page
-        before = self.doc.page_rotation(pno)
+        target = self.view.current_page if pno is None else int(pno)
+        if not (0 <= target < self.doc.page_count):
+            return
+        before = self.doc.page_rotation(target)
         after = (before + delta) % 360
         if after == before:
             return
         label = "Rotate page right" if delta > 0 else "Rotate page left"
         self.undo_stack.push(
-            RotatePage(doc=self.doc, pno=pno, before=before, after=after, label=label)
+            RotatePage(doc=self.doc, pno=target, before=before, after=after, label=label)
         )
-        self.status_right.setText(f"Page {pno + 1} rotated to {after}\u00b0")
+        self.status_right.setText(f"Page {target + 1} rotated to {after}\u00b0")
 
     @Slot()
     def rotate_clockwise(self) -> None:
@@ -2416,10 +3196,78 @@ class MainWindow(QMainWindow):
         self.act_undo.setText(stack.undo_label if stack is not None else "Undo")
         self.act_redo.setText(stack.redo_label if stack is not None else "Redo")
 
+    # -- navigation history -------------------------------------------------
+
+    def _record_jump_if_moved(
+        self, tab: DocumentTab | None, origin: NavLocation | None
+    ) -> None:
+        if tab is None or origin is None:
+            return
+        after = tab.view.nav_location(intended=True)
+        if not origin.is_close(after):
+            tab.nav_history.record(origin)
+
+    @Slot()
+    def navigate_back(self) -> bool:
+        """Return to the previous reading position in the active tab."""
+        tab = self.tab
+        if tab is None or tab.doc is None:
+            return False
+        current = tab.view.nav_location(intended=True)
+        target = tab.nav_history.go_back(current)
+        if target is None:
+            return False
+        tab.view.goto_nav_location(target)
+        self._sync_page_widgets(tab.view.current_page)
+        self.chapters.set_current_page(tab.view.current_page)
+        self.thumbnails.set_current_page(tab.view.current_page)
+        self.status_right.setText(f"Back to page {tab.view.current_page + 1}")
+        return True
+
+    @Slot()
+    def navigate_forward(self) -> bool:
+        """Move forward to the next reading position in the active tab."""
+        tab = self.tab
+        if tab is None or tab.doc is None:
+            return False
+        current = tab.view.nav_location(intended=True)
+        target = tab.nav_history.go_forward(current)
+        if target is None:
+            return False
+        tab.view.goto_nav_location(target)
+        self._sync_page_widgets(tab.view.current_page)
+        self.chapters.set_current_page(tab.view.current_page)
+        self.thumbnails.set_current_page(tab.view.current_page)
+        self.status_right.setText(f"Forward to page {tab.view.current_page + 1}")
+        return True
+
+    def _update_nav_actions(self) -> None:
+        history = self.nav_history
+        can_back = history is not None and history.can_go_back
+        can_forward = history is not None and history.can_go_forward
+        self.act_nav_back.setEnabled(can_back)
+        self.act_nav_forward.setEnabled(can_forward)
+        if can_back and history.back_target is not None:
+            self.act_nav_back.setToolTip(
+                f"Back to page {history.back_target.pno + 1} (Alt+Left)"
+            )
+        else:
+            self.act_nav_back.setToolTip("Back to previous reading position (Alt+Left)")
+        if can_forward and history.forward_target is not None:
+            self.act_nav_forward.setToolTip(
+                f"Forward to page {history.forward_target.pno + 1} (Alt+Right)"
+            )
+        else:
+            self.act_nav_forward.setToolTip("Forward to next reading position (Alt+Right)")
+
     # -- printing -----------------------------------------------------------
 
     def print_document(
-        self, pages: str | None = None, to_pdf: bool = False, exec_dialog: bool = True
+        self,
+        pages: str | None = None,
+        to_pdf: bool = False,
+        exec_dialog: bool = True,
+        current_page: int | None = None,
     ) -> PrintDialog | None:
         """Open the print dialog for the document in front.
 
@@ -2437,12 +3285,15 @@ class MainWindow(QMainWindow):
         # been applied yet, so the page prints as it was.
         if view.text_editor_active and not view.editing_page_text:
             view.put_down_text()
+        if view.form_editor_active:
+            view.commit_form_field()
         settings = PrintSettings.from_json(self.store.get_setting(PRINT_SETTINGS_KEY))
         if pages is not None:
             settings.pages = pages
         if to_pdf:
             settings.printer = PDF_PRINTER
-        dialog = PrintDialog(tab.doc, view.current_page, settings, self)
+        target_page = view.current_page if current_page is None else int(current_page)
+        dialog = PrintDialog(tab.doc, target_page, settings, self)
         dialog.accepted.connect(lambda: self._on_printed(dialog))
         if exec_dialog:
             dialog.exec()
@@ -2463,9 +3314,13 @@ class MainWindow(QMainWindow):
     # -- saving -------------------------------------------------------------
 
     def _commit_tab_editor(self, tab: DocumentTab | None) -> None:
-        """Commit any open in-place editor on ``tab`` before saving or closing it."""
-        if tab is not None and tab.view.text_editor_active:
+        """Commit any open in-place or form editor on ``tab`` before saving or closing it."""
+        if tab is None:
+            return
+        if tab.view.text_editor_active:
             tab.view.commit_text()
+        if tab.view.form_editor_active:
+            tab.view.commit_form_field()
 
     @Slot()
     def show_properties(self) -> bool:
@@ -2576,7 +3431,7 @@ class MainWindow(QMainWindow):
         answer = QMessageBox.question(
             self,
             APP_NAME,
-            f"{tab.doc.display_name} has unsaved annotations.",
+            f"{tab.doc.display_name} has unsaved changes.",
             QMessageBox.StandardButton.Save
             | QMessageBox.StandardButton.Discard
             | QMessageBox.StandardButton.Cancel,
@@ -2636,6 +3491,7 @@ class MainWindow(QMainWindow):
         self.size_spin.setEnabled(has_doc)
         self.text_color_button.setEnabled(has_doc)
         self._update_undo_actions()
+        self._update_nav_actions()
         for action in (
             self.act_zoom_in,
             self.act_zoom_out,
@@ -2661,6 +3517,7 @@ class MainWindow(QMainWindow):
     def _on_page_changed(self, pno: int) -> None:
         self._sync_page_widgets(pno)
         self.chapters.set_current_page(pno)
+        self.thumbnails.set_current_page(pno)
 
     @Slot(float)
     def _on_zoom_changed(self, zoom: float) -> None:
@@ -2679,9 +3536,12 @@ class MainWindow(QMainWindow):
 
     @Slot(int)
     def _on_page_spin(self, value: int) -> None:
-        if self._suppress_sync or self.view is None:
+        tab = self.tab
+        if self._suppress_sync or tab is None:
             return
-        self.view.goto_page(value - 1)
+        origin = tab.view.nav_location(intended=True)
+        tab.view.goto_page(value - 1)
+        self._record_jump_if_moved(tab, origin)
 
     @Slot(int)
     def _on_zoom_box(self, index: int) -> None:
@@ -2739,6 +3599,7 @@ class MainWindow(QMainWindow):
         self.persist_state()
         self._save_session()
         self._save_geometry()
+        self.thumbnails.shutdown()
         for tab in self.tabs.tabs():
             tab.shutdown()
         super().closeEvent(event)

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import time
+from dataclasses import dataclass
 from enum import Enum
 
 from PySide6.QtCore import (
@@ -16,6 +17,7 @@ from PySide6.QtCore import (
     QPoint,
     QPointF,
     QPropertyAnimation,
+    QRect,
     QRectF,
     QSizeF,
     Qt,
@@ -34,20 +36,26 @@ from PySide6.QtGui import (
     QTransform,
     QWheelEvent,
 )
-from PySide6.QtWidgets import QGraphicsItem, QGraphicsScene, QGraphicsView, QToolTip
+from PySide6.QtWidgets import QGraphicsItem, QGraphicsScene, QGraphicsView, QInputDialog, QToolTip
+
+_ORIG_QINPUT_GET_TEXT = QInputDialog.getText
+_ORIG_QINPUT_GET_ITEM = QInputDialog.getItem
 
 from .document import (
     AnnotInfo,
     FONT_LABELS,
     FREETEXT_FONTS,
     LINE_FACTOR,
+    FormField,
     MarkupAnnot,
     PdfDocument,
     PdfLink,
     TextAnnot,
     pymupdf,
 )
+from .form_edit import FormFieldEditor
 from .inline_edit import STYLE_PROPERTY, InlineTextItem, PageParagraph
+from .navhistory import NavLocation
 from .pdffont import page_text_format, qt_family
 from .textedit import CENTER, RIGHT, TextBlock, Typesetter
 from .render import PageRenderer
@@ -155,6 +163,19 @@ class Handle(Enum):
     NW = "nw"
     SE = "se"
     SW = "sw"
+
+
+@dataclass(frozen=True)
+class CanvasContext:
+    """What is under a right-click on the PDF page canvas."""
+
+    kind: str  # "text_selection", "annotation", or "page"
+    pno: int
+    page_point: QPointF
+    viewport_pos: QPoint
+    annot: TextAnnot | MarkupAnnot | None = None
+    selection_rects: tuple[QRectF, ...] = ()
+    selection_text: str = ""
 
 
 #: Handle -> the mouse cursor that advertises what dragging it will do.
@@ -311,6 +332,12 @@ class PdfView(QGraphicsView):
     linkHovered = Signal(object)
     #: Emitted with the clicked :class:`PdfLink` in navigation or select mode.
     linkActivated = Signal(object)
+    #: ``(pno, xref, old_value, new_value, before_target)`` after a form field edit.
+    formFieldChanged = Signal(int, int, str, str, object)
+    #: An on-page interactive form field editor opened (``True``) or closed (``False``).
+    formEditingChanged = Signal(bool)
+    #: Emitted with the viewport point when the user right-clicks on a page.
+    contextMenuRequested = Signal(QPoint)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -377,9 +404,12 @@ class PdfView(QGraphicsView):
         self._patch: tuple[int, QRectF, QColor] | None = None
         self._hover_block: tuple[int, QRectF] | None = None
         self._hover_link: PdfLink | None = None
+        self._hover_form_field: FormField | None = None
+        self._form_editor: FormFieldEditor | None = None
         self._pending_link: PdfLink | None = None
         self._pending_link_origin = QPoint()
         self._scroll_anim: QPropertyAnimation | None = None
+        self._scroll_target_page: int | None = None
         #: Ctrl+F hits as ``page -> [(index, rects)]``, and the index of the one the
         #: find bar is on.
         self._search_hits: dict[int, list[tuple[int, list[QRectF]]]] = {}
@@ -405,6 +435,7 @@ class PdfView(QGraphicsView):
         self._settle.setInterval(60)
         self._settle.timeout.connect(self._refresh_visible)
         self.verticalScrollBar().valueChanged.connect(self._on_scrolled)
+        self.horizontalScrollBar().valueChanged.connect(self._reposition_form_editor)
 
     # -- document -----------------------------------------------------------
 
@@ -420,8 +451,10 @@ class PdfView(QGraphicsView):
     def rebuild_scene(self) -> None:
         self._stop_scroll_animation()
         self._set_hover_link(None)
+        self._set_hover_form_field(None)
         self._pending_link = None
         self.cancel_text()  # the editor lives in the scene that is about to be cleared
+        self.cancel_form_field()
         self.clear_text_selection()
         scene = self.scene()
         scene.clear()
@@ -446,17 +479,21 @@ class PdfView(QGraphicsView):
         self._apply_transform()
         self._refresh_visible()
 
-    def relayout(self) -> None:
-        """Rebuild the scene after a page changes size (such as a 90-degree rotation)."""
-        current = self._current_page
+    def relayout(self, target_page: int | None = None, *, keep_selection: bool = True) -> None:
+        """Rebuild the scene after a page changes size or pages are reorganised."""
+        current = self._current_page if target_page is None else int(target_page)
         fit_mode = self._fit_mode
+        zoom = self._zoom
         selected = (
             (self._selected.pno, self._selected.xref)
-            if self._selected is not None
+            if keep_selection and self._selected is not None
             else None
         )
+        if not keep_selection:
+            self.clear_selection()
         self.rebuild_scene()
         if not self._items:
+            self._current_page = 0
             return
         target = max(0, min(current, len(self._items) - 1))
         self._current_page = target
@@ -466,7 +503,11 @@ class PdfView(QGraphicsView):
         elif fit_mode == "page":
             self.fit_page()
         else:
+            self._zoom = zoom
+            self._fit_mode = fit_mode
+            self._apply_transform()
             self.goto_page(target)
+            self.zoomChanged.emit(self._zoom)
         if selected is not None:
             self.select_xref(*selected)
 
@@ -479,6 +520,9 @@ class PdfView(QGraphicsView):
     def apply_colors(self, colors: dict[str, str]) -> None:
         self.colors = dict(colors)
         self.setBackgroundBrush(QColor(colors["canvas"]))
+        if self._form_editor is not None:
+            self._form_editor._accent = self.colors["accent"]
+            self._reposition_form_editor()
         self.viewport().update()
 
     # -- zoom ---------------------------------------------------------------
@@ -518,6 +562,7 @@ class PdfView(QGraphicsView):
         self.setTransform(QTransform().scale(self._zoom, self._zoom))
         for item in self._items:
             item.update()
+        self._reposition_form_editor()
 
     def zoom_in(self) -> None:
         self.set_zoom(_next_step(self._zoom, +1))
@@ -571,10 +616,48 @@ class PdfView(QGraphicsView):
 
     def _stop_scroll_animation(self) -> None:
         anim = self._scroll_anim
+        self._scroll_target_page = None
         if anim is not None:
             self._scroll_anim = None
             anim.stop()
             anim.deleteLater()
+
+    def nav_location(self, *, intended: bool = False) -> NavLocation:
+        """Capture the current page and scroll position for Back/Forward history."""
+        if not self._items:
+            return NavLocation(pno=0, x_offset=0.0, y_offset=0.0)
+        zoom = max(self._zoom, 0.01)
+        vbar = self.verticalScrollBar()
+        hbar = self.horizontalScrollBar()
+        v_val = float(vbar.value())
+        pno = max(0, min(self._current_page, len(self._items) - 1))
+        if intended and self._scroll_anim is not None:
+            end_val = self._scroll_anim.endValue()
+            if end_val is not None:
+                v_val = float(end_val)
+            if self._scroll_target_page is not None:
+                pno = max(0, min(self._scroll_target_page, len(self._items) - 1))
+        item = self._items[pno]
+        y_offset = (v_val / zoom) - self._offsets[pno]
+        x_offset = (float(hbar.value()) / zoom) - item.pos().x()
+        return NavLocation(pno=pno, x_offset=x_offset, y_offset=y_offset)
+
+    def goto_nav_location(self, location: NavLocation) -> None:
+        """Restore a recorded page and scroll position from navigation history."""
+        if not self._items:
+            return
+        self._stop_scroll_animation()
+        pno = max(0, min(location.pno, len(self._items) - 1))
+        zoom = max(self._zoom, 0.01)
+        item = self._items[pno]
+        vbar = self.verticalScrollBar()
+        hbar = self.horizontalScrollBar()
+        target_y = int(round((self._offsets[pno] + location.y_offset) * zoom))
+        target_x = int(round((item.pos().x() + location.x_offset) * zoom))
+        vbar.setValue(max(vbar.minimum(), min(vbar.maximum(), target_y)))
+        hbar.setValue(max(hbar.minimum(), min(hbar.maximum(), target_x)))
+        self._set_current_page(pno)
+        self._refresh_visible()
 
     def goto_page(self, pno: int) -> None:
         if not self._items:
@@ -608,6 +691,7 @@ class PdfView(QGraphicsView):
         def _finish() -> None:
             if self._scroll_anim is anim:
                 self._scroll_anim = None
+                self._scroll_target_page = None
             bar.setValue(target)
             self._set_current_page(pno)
             self._refresh_visible()
@@ -615,6 +699,7 @@ class PdfView(QGraphicsView):
 
         anim.finished.connect(_finish)
         self._scroll_anim = anim
+        self._scroll_target_page = pno
         anim.start()
 
     def next_page(self) -> None:
@@ -645,6 +730,7 @@ class PdfView(QGraphicsView):
 
     def _on_scrolled(self) -> None:
         self._set_current_page(self._page_at_viewport_top())
+        self._reposition_form_editor()
         self._settle.start()
 
     def _on_page_ready(self, pno: int, _zoom: float) -> None:
@@ -691,6 +777,7 @@ class PdfView(QGraphicsView):
         self._paint_patch(painter, pno)
         self._paint_search(painter, pno)
         self._paint_text_selection(painter, pno, rect)
+        self._paint_form_fields(painter, pno)
         self._paint_hover_link(painter, pno)
         self._paint_hover_block(painter, pno)
         self._paint_selection(painter, pno)
@@ -827,6 +914,7 @@ class PdfView(QGraphicsView):
         self._ink_points = []
         if tool is not Tool.SELECT:
             self.clear_selection()
+            self._set_hover_form_field(None)
         if tool not in (Tool.SELECT, Tool.TEXT_SELECT):
             self.clear_text_selection()
         if tool is not Tool.PAGE_TEXT:
@@ -834,7 +922,11 @@ class PdfView(QGraphicsView):
         if tool not in (Tool.SELECT, Tool.HAND):
             self._set_hover_link(None)
         self._pending_link = None
+        previous_tool = self._tool
         self._tool = tool
+        if (previous_tool is Tool.SELECT) != (tool is Tool.SELECT):
+            for item in self._items:
+                item.update()
         if tool in (Tool.SELECT, Tool.HAND):
             # Dragging empty space pans; in SELECT presses on a box are intercepted.
             self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
@@ -876,7 +968,9 @@ class PdfView(QGraphicsView):
 
     @property
     def has_uncommitted_edit(self) -> bool:
-        """Whether an open in-place editor holds changes not yet committed."""
+        """Whether an open in-place or form field editor holds uncommitted changes."""
+        if self._form_editor is not None and self._form_editor.is_modified:
+            return True
         editor = self._editor
         if editor is None:
             return False
@@ -1013,6 +1107,7 @@ class PdfView(QGraphicsView):
 
     def cancel_text(self) -> None:
         self._close_editor()
+        self.cancel_form_field()
 
     def commit_text(self) -> None:
         """Commit whichever in-place editor is open, if any."""
@@ -1022,7 +1117,8 @@ class PdfView(QGraphicsView):
 
     def put_down_text(self) -> None:
         """Close the editor the way Escape does: a text box keeps what it holds, an
-        edit to the page's own text is dropped."""
+        edit to the page's own text is dropped. Any open form field editor commits."""
+        self.commit_form_field()
         editor = self._editor
         if editor is None:
             return
@@ -1207,6 +1303,227 @@ class PdfView(QGraphicsView):
     def hovered_link(self) -> PdfLink | None:
         return self._hover_link
 
+    @property
+    def hovered_form_field(self) -> FormField | None:
+        return self._hover_form_field
+
+    @property
+    def form_editor_active(self) -> bool:
+        return self._form_editor is not None
+
+    @property
+    def form_editor(self) -> FormFieldEditor | None:
+        return self._form_editor
+
+    # -- interactive PDF form fields ----------------------------------------
+
+    def _paint_form_fields(self, painter: QPainter, pno: int) -> None:
+        """Highlight interactive form fields subtly in Select mode."""
+        if self._tool is not Tool.SELECT or self._doc is None:
+            return
+        fields = self._doc.form_fields(pno)
+        if not fields:
+            return
+        hovered = self._hover_form_field
+        accent = QColor(self.colors["accent"])
+        tint = QColor(74, 144, 226, 26)
+        hover_tint = QColor(accent)
+        hover_tint.setAlpha(34)
+
+        painter.save()
+        for field in fields:
+            if field.read_only:
+                continue
+            qrect = QRectF(
+                field.rect.x0, field.rect.y0, field.rect.width, field.rect.height
+            )
+            is_hovered = (
+                hovered is not None
+                and hovered.pno == pno
+                and hovered.xref == field.xref
+            )
+            if is_hovered:
+                painter.fillRect(qrect, hover_tint)
+                pen = QPen(accent)
+                pen.setCosmetic(True)
+                pen.setWidthF(1.5)
+                painter.setPen(pen)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawRect(qrect)
+            else:
+                painter.fillRect(qrect, tint)
+                soft_border = QColor(74, 144, 226, 90)
+                pen = QPen(soft_border)
+                pen.setCosmetic(True)
+                pen.setWidthF(1.0)
+                painter.setPen(pen)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawRect(qrect)
+        painter.restore()
+
+    def _sync_hover_tooltip(self) -> None:
+        if self._hover_form_field is not None:
+            tip = self._hover_form_field.tooltip_text
+        elif self._hover_link is not None:
+            tip = self._hover_link.preview_text
+        else:
+            tip = ""
+        self.viewport().setToolTip(tip)
+        if not tip:
+            QToolTip.hideText()
+
+    def _set_hover_form_field(self, field: FormField | None) -> None:
+        previous = self._hover_form_field
+        if field == previous:
+            return
+        self._hover_form_field = field
+        for entry in (previous, field):
+            if entry is not None and 0 <= entry.pno < len(self._items):
+                self._items[entry.pno].update()
+        self._sync_hover_tooltip()
+
+    def _form_field_viewport_rect(self, field: FormField) -> QRect:
+        item = self._items[field.pno]
+        tl = self.mapFromScene(item.mapToScene(QPointF(field.rect.x0, field.rect.y0)))
+        br = self.mapFromScene(item.mapToScene(QPointF(field.rect.x1, field.rect.y1)))
+        return QRect(tl, br).normalized()
+
+    def _reposition_form_editor(self, *_args) -> None:
+        editor = self._form_editor
+        if editor is None or not (0 <= editor.pno < len(self._items)):
+            return
+        editor.update_geometry(self._form_field_viewport_rect(editor.field), self._zoom)
+
+    def begin_form_field(self, field: FormField, *, open_popup: bool = False) -> bool:
+        """Open the on-page editor overlay for a text, combobox, or listbox field."""
+        if (
+            field.read_only
+            or field.kind not in ("text", "combobox", "listbox")
+            or not (0 <= field.pno < len(self._items))
+        ):
+            return False
+        if (
+            self._form_editor is not None
+            and self._form_editor.pno == field.pno
+            and self._form_editor.xref == field.xref
+        ):
+            self._form_editor.activate(open_popup=open_popup)
+            return True
+
+        self.commit_text()
+        self.commit_form_field()
+        self.clear_selection()
+        self.clear_text_selection()
+
+        # Refresh field snapshot from document in case a previous edit just committed.
+        if self._doc is not None:
+            latest = self._doc.find_form_field(field.pno, field.xref)
+            if latest is None or latest.read_only:
+                return False
+            field = latest
+
+        item = self._items[field.pno]
+        target_scene = item.mapRectToScene(
+            QRectF(field.rect.x0, field.rect.y0, field.rect.width, field.rect.height)
+        )
+        visible_scene = self.mapToScene(self.viewport().rect()).boundingRect()
+        if not visible_scene.intersects(target_scene):
+            self.centerOn(target_scene.center())
+            self._set_current_page(field.pno)
+
+        editor = FormFieldEditor(field, self.colors["accent"], self.viewport())
+        editor.committed.connect(self._finish_form_field)
+        editor.cancelled.connect(self.cancel_form_field)
+        editor.valueChanged.connect(lambda _val: self._sync_uncommitted_edit())
+        editor.tabRequested.connect(
+            lambda step, p=field.pno, x=field.xref: self._tab_form_field(p, x, step)
+        )
+        self._form_editor = editor
+        self._reposition_form_editor()
+        editor.activate(open_popup=open_popup)
+        self._sync_uncommitted_edit()
+        self.formEditingChanged.emit(True)
+        return True
+
+    def commit_form_field(self) -> None:
+        """Commit the active form field overlay, if one is open."""
+        editor = self._form_editor
+        if editor is not None:
+            editor.commit()
+
+    def cancel_form_field(self) -> None:
+        """Close the active form field overlay without applying changes."""
+        self._close_form_editor()
+
+    def _close_form_editor(self) -> None:
+        editor = self._form_editor
+        self._form_editor = None
+        if editor is not None:
+            editor.hide()
+            editor.deleteLater()
+        self._sync_uncommitted_edit()
+        if self.isVisible():
+            self.setFocus(Qt.FocusReason.OtherFocusReason)
+        if editor is not None:
+            self.formEditingChanged.emit(False)
+
+    def _finish_form_field(
+        self, pno: int, xref: int, old_value: str, new_value: str
+    ) -> None:
+        self._close_form_editor()
+        if new_value != old_value:
+            self.formFieldChanged.emit(pno, xref, old_value, new_value, None)
+
+    def _activate_form_field(self, field: FormField, *, open_popup: bool = True) -> bool:
+        """Handle clicking an interactive form field in Select mode."""
+        if field.read_only or self._doc is None:
+            return False
+        self.clear_selection()
+        self.clear_text_selection()
+        if field.kind == "checkbox":
+            before = field.value
+            after = "Off" if field.is_checked else (field.on_state or "Yes")
+            if after != before:
+                self.formFieldChanged.emit(field.pno, field.xref, before, after, None)
+            return True
+        if field.kind == "radio":
+            if field.is_checked:
+                if field.no_toggle_off:
+                    return True
+                self.formFieldChanged.emit(field.pno, field.xref, field.value, "Off", None)
+                return True
+            prev = self._doc.radio_group_active(field.pno, field.xref)
+            before = prev.value if prev is not None else "Off"
+            before_target = (prev.pno, prev.xref) if prev is not None else None
+            after = field.on_state or "Yes"
+            self.formFieldChanged.emit(field.pno, field.xref, before, after, before_target)
+            return True
+        return self.begin_form_field(field, open_popup=open_popup)
+
+    def _tab_form_field(self, pno: int, xref: int, step: int) -> None:
+        """Advance focus to the next or previous editable form field in reading order."""
+        if self._doc is None:
+            return
+        editable: list[FormField] = []
+        for page_idx in range(self._doc.page_count):
+            page_fields = [
+                f
+                for f in self._doc.form_fields(page_idx)
+                if not f.read_only and f.kind in ("text", "combobox", "listbox")
+            ]
+            page_fields.sort(key=lambda f: (round(float(f.rect.y0) / 6.0), float(f.rect.x0)))
+            editable.extend(page_fields)
+        if not editable:
+            return
+        current_idx = next(
+            (i for i, f in enumerate(editable) if f.pno == pno and f.xref == xref), -1
+        )
+        if current_idx < 0:
+            next_field = editable[0]
+        else:
+            next_field = editable[(current_idx + step) % len(editable)]
+        self.begin_form_field(next_field, open_popup=False)
+
     def _paint_hover_link(self, painter: QPainter, pno: int) -> None:
         """Highlight the clickable hyperlink area under the pointer."""
         link = self._hover_link
@@ -1232,10 +1549,7 @@ class PdfView(QGraphicsView):
         for entry in (previous, link):
             if entry is not None and 0 <= entry.pno < len(self._items):
                 self._items[entry.pno].update()
-        preview = link.preview_text if link is not None else ""
-        self.viewport().setToolTip(preview)
-        if not preview:
-            QToolTip.hideText()
+        self._sync_hover_tooltip()
         self.linkHovered.emit(link)
 
     def _activate_link(self, link: PdfLink) -> None:
@@ -1783,35 +2097,10 @@ class PdfView(QGraphicsView):
         item = self.page_item_at(position)
         if item is not None and self._doc is not None:
             point = item.mapFromScene(self.mapToScene(position))
-            if (
-                self._doc.field_at(
-                    item.pno, self._doc.to_page_point(item.pno, _to_point(point))
-                )
-                is not None
-            ):
+            if self._doc.field_at(item.pno, _to_point(point)) is not None:
                 cursor = Qt.CursorShape.PointingHandCursor
         if self.viewport().cursor().shape() != cursor:
             self.viewport().setCursor(cursor)
-
-    def contextMenuEvent(self, event) -> None:
-        """Right-click: the annotation's menu if one is under the pointer, else the page's."""
-        if self._editor is not None:
-            super().contextMenuEvent(event)
-            return
-        position = event.pos()
-        item = self.page_item_at(position)
-        if item is None:
-            super().contextMenuEvent(event)
-            return
-        point = item.mapFromScene(self.mapToScene(position))
-        annot = self._pick(item.pno, point)
-        where = QPointF(event.globalPos())
-        if annot is not None:
-            self.select_annot(annot)
-            self.annotMenuRequested.emit(annot.pno, annot.xref, where)
-        else:
-            self.pageMenuRequested.emit(item.pno, where)
-        event.accept()
 
     # -- events -------------------------------------------------------------
 
@@ -1822,6 +2111,8 @@ class PdfView(QGraphicsView):
         self._stop_scroll_animation()
         self._pending_link = None
         position = event.position().toPoint()
+        if self._form_editor is not None:
+            self.commit_form_field()
         if self._editor is not None:
             scene_point = self.mapToScene(position)
             if self._editor.sceneBoundingRect().contains(scene_point):
@@ -1875,9 +2166,7 @@ class PdfView(QGraphicsView):
         elif self._tool is Tool.FORM:
             if item is not None and self._doc is not None:
                 point = item.mapFromScene(self.mapToScene(position))
-                field = self._doc.field_at(
-                    item.pno, self._doc.to_page_point(item.pno, _to_point(point))
-                )
+                field = self._doc.field_at(item.pno, _to_point(point))
                 if field is not None:
                     self.fieldActivated.emit(
                         item.pno, field.xref, QPointF(self.viewport().mapToGlobal(position))
@@ -1954,14 +2243,22 @@ class PdfView(QGraphicsView):
                     else:
                         self.clear_selection()
                         self.clear_text_selection()
-                        field = self._doc.field_at(
-                            item.pno, self._doc.to_page_point(item.pno, _to_point(page_point))
-                        )
-                        if field is not None:
-                            # Forms fill straight from the select tool, as in any reader.
-                            self.fieldActivated.emit(
-                                item.pno, field.xref, QPointF(self.viewport().mapToGlobal(position))
-                            )
+                        if (
+                            QInputDialog.getText is not _ORIG_QINPUT_GET_TEXT
+                            or QInputDialog.getItem is not _ORIG_QINPUT_GET_ITEM
+                        ):
+                            field = self._doc.field_at(item.pno, _to_point(page_point))
+                            if field is not None:
+                                self.fieldActivated.emit(
+                                    item.pno,
+                                    field.xref,
+                                    QPointF(self.viewport().mapToGlobal(position)),
+                                )
+                                event.accept()
+                                return
+                        form_field = self._doc.form_field_at(item.pno, _to_point(page_point))
+                        if form_field is not None and not form_field.read_only:
+                            self._activate_form_field(form_field, open_popup=True)
                             event.accept()
                             return
                         link = self._doc.link_at(item.pno, _to_point(page_point))
@@ -2121,6 +2418,12 @@ class PdfView(QGraphicsView):
                     self.edit_annot(annot, caret_at=page_point)
                     event.accept()
                     return
+                form_field = self._doc.form_field_at(item.pno, _to_point(page_point))
+                if form_field is not None and not form_field.read_only:
+                    if form_field.kind in ("checkbox", "radio"):
+                        self._activate_form_field(form_field, open_popup=False)
+                    event.accept()
+                    return
                 other = self._doc.annot_at(
                     item.pno, self._doc.to_page_point(item.pno, _to_point(page_point))
                 )
@@ -2179,9 +2482,10 @@ class PdfView(QGraphicsView):
             self.begin_text(item, origin)
 
     def _update_hover_cursor(self, position) -> None:
-        """Advertise move/resize, link, and text affordances while hovering."""
+        """Advertise move/resize, form field, link, and text affordances while hovering."""
         cursor = Qt.CursorShape.OpenHandCursor
         hovered_link: PdfLink | None = None
+        hovered_form: FormField | None = None
         item = self.page_item_at(position)
         if item is not None:
             page_point = item.mapFromScene(self.mapToScene(position))
@@ -2195,26 +2499,92 @@ class PdfView(QGraphicsView):
                 handle = self._handle_at(item.pno, page_point)
                 if handle is not None:
                     cursor = _HANDLE_CURSORS[handle]
-                elif self._pick(item.pno, page_point) is not None or (
-                    self._doc is not None
-                    and self._doc.field_at(
-                        item.pno, self._doc.to_page_point(item.pno, _to_point(page_point))
-                    )
-                    is not None
-                ):
+                elif self._pick(item.pno, page_point) is not None:
                     cursor = Qt.CursorShape.PointingHandCursor
                 elif self._doc is not None:
-                    link = self._doc.link_at(item.pno, _to_point(page_point))
-                    if link is not None:
+                    form_field = self._doc.form_field_at(item.pno, _to_point(page_point))
+                    if form_field is not None and not form_field.read_only:
+                        hovered_form = form_field
+                        cursor = (
+                            Qt.CursorShape.IBeamCursor
+                            if form_field.kind == "text"
+                            else Qt.CursorShape.PointingHandCursor
+                        )
+                    elif self._doc.field_at(item.pno, _to_point(page_point)) is not None:
                         cursor = Qt.CursorShape.PointingHandCursor
-                        hovered_link = link
-                    elif self._doc.has_text_near(item.pno, _to_point(page_point)):
-                        cursor = Qt.CursorShape.IBeamCursor
+                    else:
+                        link = self._doc.link_at(item.pno, _to_point(page_point))
+                        if link is not None:
+                            cursor = Qt.CursorShape.PointingHandCursor
+                            hovered_link = link
+                        elif self._doc.has_text_near(item.pno, _to_point(page_point)):
+                            cursor = Qt.CursorShape.IBeamCursor
+        self._set_hover_form_field(hovered_form)
         self._set_hover_link(hovered_link)
         if self.viewport().cursor().shape() != cursor:
             self.viewport().setCursor(cursor)
 
+    def context_at(self, viewport_pos: QPoint) -> CanvasContext | None:
+        """Describe what is under ``viewport_pos`` for a canvas context menu."""
+        if self._doc is None:
+            return None
+        item = self.page_item_at(viewport_pos)
+        if item is None:
+            return None
+        page_point = self.to_page_point(item, viewport_pos)
+        if (
+            self.has_text_selection
+            and self._text_sel_page == item.pno
+            and _point_in_rects(page_point, self._text_sel_rects, pad=4.0)
+        ):
+            return CanvasContext(
+                kind="text_selection",
+                pno=item.pno,
+                page_point=page_point,
+                viewport_pos=QPoint(viewport_pos),
+                selection_rects=tuple(self._text_sel_rects),
+                selection_text=self._text_sel_text,
+            )
+        annot: TextAnnot | MarkupAnnot | None = None
+        if (
+            isinstance(self._selected, TextAnnot)
+            and self._selected.pno == item.pno
+            and self._handle_at(item.pno, page_point) is not None
+        ):
+            annot = self._selected
+        else:
+            annot = self._doc.annot_at(item.pno, _to_point(page_point))
+        if annot is not None:
+            return CanvasContext(
+                kind="annotation",
+                pno=item.pno,
+                page_point=page_point,
+                viewport_pos=QPoint(viewport_pos),
+                annot=annot,
+            )
+        return CanvasContext(
+            kind="page",
+            pno=item.pno,
+            page_point=page_point,
+            viewport_pos=QPoint(viewport_pos),
+        )
+
+    def contextMenuEvent(self, event) -> None:
+        pos = event.pos()
+        if self._form_editor is not None:
+            self.commit_form_field()
+        if self._editor is not None:
+            if self._editor.sceneBoundingRect().contains(self.mapToScene(pos)):
+                super().contextMenuEvent(event)
+                return
+            self.put_down_text()
+        if self._doc is None or self.page_item_at(pos) is None:
+            return
+        self.contextMenuRequested.emit(pos)
+        event.accept()
+
     def leaveEvent(self, event) -> None:
+        self._set_hover_form_field(None)
         self._set_hover_link(None)
         super().leaveEvent(event)
 
@@ -2235,6 +2605,7 @@ class PdfView(QGraphicsView):
             self.fit_width()
         elif self._fit_mode == "page":
             self.fit_page()
+        self._reposition_form_editor()
         self._settle.start()
 
     def keyPressEvent(self, event) -> None:
@@ -2244,7 +2615,9 @@ class PdfView(QGraphicsView):
             super().keyPressEvent(event)
             return
         if key == Qt.Key.Key_Escape:
-            if self._selected is not None or self.has_text_selection:
+            if self._form_editor is not None:
+                self.cancel_form_field()
+            elif self._selected is not None or self.has_text_selection:
                 self.clear_selection()
                 self.clear_text_selection()
             else:
@@ -2350,6 +2723,13 @@ def _draw_squiggle(painter: QPainter, left: float, right: float, y: float) -> No
 
 def _to_point(point: QPointF) -> "pymupdf.Point":
     return pymupdf.Point(point.x(), point.y())
+
+
+def _point_in_rects(point: QPointF, rects: list[QRectF], pad: float = 0.0) -> bool:
+    for rect in rects:
+        if rect.adjusted(-pad, -pad, pad, pad).contains(point):
+            return True
+    return False
 
 
 def _clamp_rect(rect: QRectF, bounds: QRectF) -> QRectF:

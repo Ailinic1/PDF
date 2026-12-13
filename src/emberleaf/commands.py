@@ -468,6 +468,39 @@ class RotatePage:
         self.doc.set_page_rotation(self.pno, self.before)
 
 
+@dataclass
+class UpdateFormField:
+    """Change the value of an interactive PDF form field, with undo/redo support.
+
+    For radio button groups, ``before_target`` records the previously selected
+    button ``(pno, xref)`` so undoing restores that exact button even across pages.
+    """
+
+    doc: "PdfDocument"
+    pno: int
+    xref: int
+    before: str
+    after: str
+    before_target: tuple[int, int] | None = None
+    label: str = "Edit form field"
+    affected_pages: tuple[int, ...] = ()
+
+    def _apply(self, target_pno: int, target_xref: int, value: str) -> None:
+        pages = self.doc.set_form_field_value(target_pno, target_xref, value)
+        combined = set(self.affected_pages) | set(pages) | {self.pno, target_pno}
+        self.affected_pages = tuple(sorted(combined))
+
+    def do(self) -> None:
+        self._apply(self.pno, self.xref, self.after)
+
+    def undo(self) -> None:
+        if self.before_target is not None:
+            prev_pno, prev_xref = self.before_target
+            self._apply(prev_pno, prev_xref, self.before)
+        else:
+            self._apply(self.pno, self.xref, self.before)
+
+
 class UndoStack(QObject):
     """A plain two-list undo stack; emits which page needs re-rendering."""
 
@@ -481,6 +514,14 @@ class UndoStack(QObject):
         self._redo: list = []
         self.refs = RefRegistry()
 
+    def _emit_dirty(self, command) -> None:
+        pages = getattr(command, "affected_pages", None)
+        if pages:
+            for pno in pages:
+                self.pageDirty.emit(pno)
+        else:
+            self.pageDirty.emit(command.pno)
+
     def push(self, command) -> None:
         command.do()
         ref = getattr(command, "ref", None)
@@ -491,7 +532,7 @@ class UndoStack(QObject):
         if len(self._undo) > self._limit:
             del self._undo[0 : len(self._undo) - self._limit]
         self._trim_snapshots()
-        self.pageDirty.emit(command.pno)
+        self._emit_dirty(command)
         self.changed.emit()
 
     def undo(self) -> None:
@@ -500,7 +541,7 @@ class UndoStack(QObject):
         command = self._undo.pop()
         command.undo()
         self._redo.append(command)
-        self.pageDirty.emit(command.pno)
+        self._emit_dirty(command)
         self.changed.emit()
 
     def redo(self) -> None:
@@ -509,7 +550,7 @@ class UndoStack(QObject):
         command = self._redo.pop()
         command.do()
         self._undo.append(command)
-        self.pageDirty.emit(command.pno)
+        self._emit_dirty(command)
         self.changed.emit()
 
     def _trim_snapshots(self) -> None:

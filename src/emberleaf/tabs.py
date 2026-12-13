@@ -33,6 +33,7 @@ from PySide6.QtWidgets import (
 from .commands import UndoStack
 from .document import PdfDocument
 from .groups import GROUP_COLORS, GroupChip, GroupEditor, TabGroup
+from .navhistory import NavigationHistory
 from .outline import Chapter, ChapterFinder
 from .render import PageRenderer
 from .viewer import PdfView
@@ -78,6 +79,7 @@ class DocumentTab(QWidget):
         self.renderer = PageRenderer(self, cache_bytes=BACKGROUND_CACHE_BYTES)
         self.view = PdfView(self)
         self.undo_stack = UndoStack(self)
+        self.nav_history = NavigationHistory(self)
         self.chapter_finder = ChapterFinder(self)
         self.chapters: list[Chapter] = []
         self.chapters_source = "loading"

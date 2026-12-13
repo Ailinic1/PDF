@@ -77,8 +77,76 @@ _LEVEL = 0.1
 #: PDF annotation subtypes Emberleaf handles as text-markup annotations.
 MARKUP_KINDS = ("Highlight", "StrikeOut", "Underline", "Squiggly")
 
+#: Interactive PDF AcroForm widget kinds Emberleaf supports in Select mode.
+FORM_FIELD_KINDS = ("text", "checkbox", "radio", "combobox", "listbox")
+
+#: PyMuPDF widget field_type constants mapped to canonical Emberleaf form kinds.
+_FORM_WIDGET_TYPES = {
+    pymupdf.PDF_WIDGET_TYPE_TEXT: "text",
+    pymupdf.PDF_WIDGET_TYPE_CHECKBOX: "checkbox",
+    pymupdf.PDF_WIDGET_TYPE_RADIOBUTTON: "radio",
+    pymupdf.PDF_WIDGET_TYPE_COMBOBOX: "combobox",
+    pymupdf.PDF_WIDGET_TYPE_LISTBOX: "listbox",
+}
+
 #: Allowed URI schemes for external PDF hyperlinks opened via the desktop handler.
 ALLOWED_LINK_SCHEMES = ("http", "https", "mailto", "ftp")
+
+
+@dataclass(frozen=True)
+class FormField:
+    """An interactive PDF AcroForm widget on a page, in rotated display space."""
+
+    xref: int
+    pno: int
+    kind: str  # "text", "checkbox", "radio", "combobox", "listbox"
+    name: str
+    rect: "pymupdf.Rect"
+    value: str
+    label: str = ""
+    on_state: str = ""
+    choices: tuple[tuple[str, str], ...] = ()
+    flags: int = 0
+    fontsize: float = 0.0
+    fontname: str = "helv"
+    color: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    fill_color: tuple[float, float, float] | None = None
+    maxlen: int = 0
+    rb_parent: int | None = None
+    read_only: bool = False
+    multiline: bool = False
+    password: bool = False
+    editable: bool = False
+    no_toggle_off: bool = False
+
+    @property
+    def is_checked(self) -> bool:
+        """Whether a checkbox or radio button is currently selected."""
+        if self.kind not in ("checkbox", "radio"):
+            return False
+        return bool(self.value) and self.value != "Off"
+
+    @property
+    def checked(self) -> bool:
+        return self.is_checked
+
+    @property
+    def readonly(self) -> bool:
+        return self.read_only
+
+    @property
+    def display_value(self) -> str:
+        """Human-readable label for choice fields, falling back to the raw value."""
+        if self.choices:
+            for export, display in self.choices:
+                if self.value == export:
+                    return display
+        return self.value
+
+    @property
+    def tooltip_text(self) -> str:
+        """Short label shown on hover for this interactive form field."""
+        return self.label or self.name
 
 
 @dataclass(frozen=True)
@@ -199,26 +267,6 @@ FIELD_KINDS = {
     pymupdf.PDF_WIDGET_TYPE_SIGNATURE: "signature",
     pymupdf.PDF_WIDGET_TYPE_TEXT: "text",
 }
-
-
-@dataclass(frozen=True)
-class FormField:
-    """One fillable form field (one widget of it, where a field has several)."""
-
-    xref: int
-    pno: int
-    name: str
-    kind: str
-    rect: "pymupdf.Rect"
-    value: str
-    choices: tuple[str, ...] = ()
-    on_state: str = ""
-    readonly: bool = False
-    multiline: bool = False
-
-    @property
-    def checked(self) -> bool:
-        return self.kind in ("checkbox", "radio") and self.value not in ("", "Off", "False", False)
 
 
 def _clear_field_value(doc, widget) -> None:
@@ -435,12 +483,15 @@ class PdfDocument:
         self._fields: dict[int, list[FormField]] = {}
         self._markup_annots: dict[int, list[MarkupAnnot]] = {}
         self._links: dict[int, list[PdfLink]] = {}
+        self._form_fields: dict[int, list[FormField]] = {}
         self._blocks: dict[int, list[TextBlock]] = {}
         #: Per-page search text, owned by :mod:`emberleaf.search`.
         self.search_cache: dict[int, object] = {}
         #: Whether an edit has embedded a whole font program, which is worth cutting
         #: down to the glyphs used before the file is written.
         self.embedded_fonts = False
+        #: Whether structural page edits require a full rewrite with garbage collection.
+        self._needs_full_rewrite = False
         self.dirty = False
         #: The password the file was unlocked with, needed again whenever the
         #: document is re-read from memory (see :meth:`restore`).
@@ -1234,6 +1285,255 @@ class PdfDocument:
                 return link
         return None
 
+    # -- interactive form fields --------------------------------------------
+
+    def form_fields(self, pno: int) -> list[FormField]:
+        """Every visible interactive AcroForm widget on ``pno``, in display space."""
+        cached = self._form_fields.get(pno)
+        if cached is not None:
+            return cached
+        found: list[FormField] = []
+        with self.lock:
+            page_count = self.doc.page_count
+            if not (0 <= pno < page_count):
+                return []
+            page = self.doc[pno]  # keep the page alive: widgets are bound to it
+            page_rot = int(page.rotation) % 360
+            rm = page.rotation_matrix
+            try:
+                raw_widgets = list(page.widgets() or ())
+            except Exception as exc:  # pragma: no cover - malformed AcroForm
+                log.debug("could not read form widgets on page %s: %s", pno, exc)
+                raw_widgets = []
+            for widget in raw_widgets:
+                kind = _FORM_WIDGET_TYPES.get(widget.field_type)
+                if kind is None:
+                    continue
+                if widget.field_display in (1, 3):
+                    continue
+                raw_rect = pymupdf.Rect(widget.rect)
+                if raw_rect.is_empty:
+                    continue
+                rect = raw_rect * rm if page_rot else raw_rect
+                flags = int(widget.field_flags or 0)
+                on_state = _widget_on_state(widget) if kind in ("checkbox", "radio") else ""
+                raw_val = widget.field_value
+                if kind in ("checkbox", "radio"):
+                    if raw_val in (None, False, "", "Off"):
+                        value = "Off"
+                    elif raw_val is True:
+                        value = on_state
+                    else:
+                        value = str(raw_val)
+                elif kind == "text":
+                    value = (
+                        ""
+                        if raw_val is None
+                        else str(raw_val).replace("\r\n", "\n").replace("\r", "\n")
+                    )
+                else:
+                    if isinstance(raw_val, list):
+                        value = str(raw_val[0]) if raw_val else ""
+                    else:
+                        value = "" if raw_val is None else str(raw_val)
+                choices = (
+                    _widget_choices(widget.choice_values)
+                    if kind in ("combobox", "listbox")
+                    else ()
+                )
+                color = _widget_rgb(widget.text_color, default=(0.0, 0.0, 0.0)) or (
+                    0.0,
+                    0.0,
+                    0.0,
+                )
+                fill_color = _widget_rgb(widget.fill_color, default=None)
+                rb_parent = int(widget.rb_parent) if widget.rb_parent else None
+                found.append(
+                    FormField(
+                        xref=int(widget.xref),
+                        pno=pno,
+                        kind=kind,
+                        name=str(widget.field_name or ""),
+                        rect=rect,
+                        value=value,
+                        label=str(widget.field_label or "").strip(),
+                        on_state=on_state,
+                        choices=choices,
+                        flags=flags,
+                        fontsize=float(widget.text_fontsize or 0.0),
+                        fontname=_widget_fontname(widget.text_font),
+                        color=color,
+                        fill_color=fill_color,
+                        maxlen=max(int(widget.text_maxlen or 0), 0),
+                        rb_parent=rb_parent,
+                        read_only=bool(flags & pymupdf.PDF_FIELD_IS_READ_ONLY),
+                        multiline=kind == "text" and bool(flags & pymupdf.PDF_TX_FIELD_IS_MULTILINE),
+                        password=kind == "text" and bool(flags & pymupdf.PDF_TX_FIELD_IS_PASSWORD),
+                        editable=kind == "combobox" and bool(flags & pymupdf.PDF_CH_FIELD_IS_EDIT),
+                        no_toggle_off=kind == "radio"
+                        and bool(flags & pymupdf.PDF_BTN_FIELD_IS_NO_TOGGLE_TO_OFF),
+                    )
+                )
+        self._form_fields[pno] = found
+        return found
+
+    def form_field_at(self, pno: int, point: "pymupdf.Point") -> FormField | None:
+        """Topmost interactive form field containing ``point`` (display space)."""
+        for field in reversed(self.form_fields(pno)):
+            if field.rect.contains(point):
+                return field
+        return None
+
+    def find_form_field(self, pno: int, xref: int) -> FormField | None:
+        """Look up one form field by page index and widget xref."""
+        return next((f for f in self.form_fields(pno) if f.xref == xref), None)
+
+    def _same_radio_group(self, a: FormField, b: FormField) -> bool:
+        if a.kind != "radio" or b.kind != "radio":
+            return False
+        if a.rb_parent is not None and b.rb_parent is not None:
+            return a.rb_parent == b.rb_parent
+        return bool(a.name) and a.name == b.name
+
+    def radio_group_active(self, pno: int, xref: int) -> FormField | None:
+        """Return the currently selected radio button in ``(pno, xref)``'s group, if any."""
+        target = self.find_form_field(pno, xref)
+        if target is None or target.kind != "radio":
+            return None
+        for candidate in self.form_fields(pno):
+            if self._same_radio_group(target, candidate) and candidate.is_checked:
+                return candidate
+        page_count = self.page_count
+        for other_pno in range(page_count):
+            if other_pno == pno:
+                continue
+            for candidate in self.form_fields(other_pno):
+                if self._same_radio_group(target, candidate) and candidate.is_checked:
+                    return candidate
+        return None
+
+    def set_form_field_value(self, pno: int, xref: int, value: str | bool) -> list[int]:
+        """Update an interactive form widget's value and rebuild its appearance.
+
+        Returns the sorted list of page numbers affected (more than ``[pno]`` when a
+        radio group or shared field spans pages), or ``[]`` if the widget was not found
+        or is read-only.
+        """
+        with self.lock:
+            page_count = self.doc.page_count
+            if not (0 <= pno < page_count):
+                return []
+            page = self.doc[pno]  # keep the page alive while updating its widget
+            target = next((w for w in (page.widgets() or ()) if w.xref == xref), None)
+            if target is None:
+                return []
+            kind = _FORM_WIDGET_TYPES.get(target.field_type)
+            if kind is None:
+                return []
+            flags = int(target.field_flags or 0)
+            if flags & pymupdf.PDF_FIELD_IS_READ_ONLY:
+                return []
+
+            owner = _field_owner_xref(self.doc, xref)
+            rb_parent = int(target.rb_parent) if target.rb_parent else None
+            field_name = str(target.field_name or "")
+            affected: set[int] = {pno}
+
+            # Identify sibling pages sharing the same radio group or terminal field.
+            sibling_widgets: list[tuple[int, int]] = []
+            if kind == "radio" or owner != xref:
+                for other_pno in range(page_count):
+                    other_page = self.doc[other_pno]
+                    for other in other_page.widgets() or ():
+                        if other_pno == pno and other.xref == xref:
+                            continue
+                        same_group = False
+                        if kind == "radio" and other.field_type == pymupdf.PDF_WIDGET_TYPE_RADIOBUTTON:
+                            other_parent = int(other.rb_parent) if other.rb_parent else None
+                            if rb_parent is not None and other_parent is not None:
+                                same_group = other_parent == rb_parent
+                            elif field_name and str(other.field_name or "") == field_name:
+                                same_group = True
+                        elif owner != xref and _field_owner_xref(self.doc, other.xref) == owner:
+                            same_group = True
+                        if same_group:
+                            affected.add(other_pno)
+                            sibling_widgets.append((other_pno, int(other.xref)))
+
+            if kind == "checkbox":
+                if value in (False, None, "", "Off"):
+                    target.field_value = False
+                else:
+                    on_state = _widget_on_state(target)
+                    target.field_value = on_state if value is True else str(value)
+                target.update()
+            elif kind == "radio":
+                if value in (False, None, "", "Off"):
+                    # PyMuPDF only clears the radio group when setting False on the
+                    # currently active button; clear any active sibling as well.
+                    if target.field_value not in (None, False, "", "Off"):
+                        target.field_value = False
+                        target.update()
+                    for sib_pno, sib_xref in sibling_widgets:
+                        sib_page = self.doc[sib_pno]
+                        sib = next(
+                            (w for w in (sib_page.widgets() or ()) if w.xref == sib_xref), None
+                        )
+                        if sib is not None and sib.field_value not in (None, False, "", "Off"):
+                            sib.field_value = False
+                            sib.update()
+                    if rb_parent is not None:
+                        self.doc.xref_set_key(rb_parent, "V", "/Off")
+                else:
+                    on_state = _widget_on_state(target)
+                    desired = on_state if value is True else str(value)
+                    target.field_value = desired
+                    target.update()
+                    # For non-parented radio groups sharing a field name, clear siblings.
+                    if rb_parent is None:
+                        for sib_pno, sib_xref in sibling_widgets:
+                            sib_page = self.doc[sib_pno]
+                            sib = next(
+                                (w for w in (sib_page.widgets() or ()) if w.xref == sib_xref), None
+                            )
+                            if sib is not None and sib.field_value not in (None, False, "", "Off"):
+                                sib.field_value = False
+                                sib.update()
+            else:
+                text_val = "" if value is None else str(value)
+                if kind == "text":
+                    text_val = text_val.replace("\r\n", "\n").replace("\r", "\n")
+                    maxlen = int(target.text_maxlen or 0)
+                    if maxlen > 0:
+                        text_val = text_val[:maxlen]
+                if text_val == "":
+                    # PyMuPDF skips writing /V when field_value is empty; clear /V (and
+                    # /I for choice fields) on the terminal field before regenerating /AP.
+                    target.field_value = ""
+                    self.doc.xref_set_key(owner, "V", "()")
+                    if owner != xref and self.doc.xref_get_key(xref, "V")[0] != "null":
+                        self.doc.xref_set_key(xref, "V", "()")
+                    if kind in ("combobox", "listbox"):
+                        self.doc.xref_set_key(owner, "I", "null")
+                    target.update()
+                else:
+                    target.field_value = text_val
+                    target.update()
+                # Refresh mirrored widgets that share the same terminal field.
+                for sib_pno, sib_xref in sibling_widgets:
+                    sib_page = self.doc[sib_pno]
+                    sib = next(
+                        (w for w in (sib_page.widgets() or ()) if w.xref == sib_xref), None
+                    )
+                    if sib is not None:
+                        sib.field_value = text_val
+                        sib.update()
+
+            ordered = sorted(affected)
+            for affected_pno in ordered:
+                self._touch(affected_pno)
+            return ordered
+
     def update_markup(
         self,
         pno: int,
@@ -1595,40 +1895,6 @@ class PdfDocument:
         with self.lock:
             return bool(self.doc.is_form_pdf)
 
-    def form_fields(self, pno: int) -> list[FormField]:
-        """The fillable fields on a page, cached until the page changes."""
-        cached = self._fields.get(pno)
-        if cached is not None:
-            return cached
-        found: list[FormField] = []
-        with self.lock:
-            page = self.doc[pno]
-            for widget in page.widgets():
-                kind = FIELD_KINDS.get(widget.field_type, "unknown")
-                on_state = ""
-                if kind in ("checkbox", "radio"):
-                    try:
-                        on_state = widget.on_state() or "Yes"
-                    except Exception:  # pragma: no cover - malformed button
-                        on_state = "Yes"
-                value = widget.field_value
-                found.append(
-                    FormField(
-                        xref=widget.xref,
-                        pno=pno,
-                        name=widget.field_name or "",
-                        kind=kind,
-                        rect=pymupdf.Rect(widget.rect),
-                        value="" if value is None else str(value),
-                        choices=tuple(_choice_label(c) for c in (widget.choice_values or ())),
-                        on_state=str(on_state),
-                        readonly=bool(widget.field_flags & 1),
-                        multiline=bool(widget.field_flags & (1 << 12)),
-                    )
-                )
-        self._fields[pno] = found
-        return found
-
     def all_form_fields(self) -> list[FormField]:
         found: list[FormField] = []
         for pno in range(self.page_count):
@@ -1738,15 +2004,6 @@ class PdfDocument:
         with self.lock:
             return bool(self.doc.is_encrypted) or bool(self.password)
 
-    def _touch_all(self) -> None:
-        self.dirty = True
-        self._readings.clear()
-        self._text_annots.clear()
-        self._annots.clear()
-        self._fields.clear()
-        self._blocks.clear()
-        self.search_cache.clear()
-
     def _touch(self, pno: int) -> None:
         self.dirty = True
         self._readings.pop(pno, None)
@@ -1755,8 +2012,252 @@ class PdfDocument:
         self._fields.pop(pno, None)
         self._markup_annots.pop(pno, None)
         self._links.pop(pno, None)
+        self._form_fields.pop(pno, None)
         self._blocks.pop(pno, None)
         self.search_cache.pop(pno, None)
+
+    def _touch_all(self) -> None:
+        """Invalidate every per-page cache after a structural page edit."""
+        self.dirty = True
+        self._needs_full_rewrite = True
+        self._readings.clear()
+        self._text_annots.clear()
+        self._annots.clear()
+        self._fields.clear()
+        self._markup_annots.clear()
+        self._links.clear()
+        self._form_fields.clear()
+        self._blocks.clear()
+        self.search_cache.clear()
+
+    # -- page organisation (reorder, insert, delete, extract) ---------------
+
+    def reorder_pages(self, new_order: Sequence[int]) -> bool:
+        """Reorder all pages according to ``new_order`` (a permutation of ``0..N-1``).
+
+        Returns ``True`` when the page order actually changed.
+        """
+        with self.lock:
+            count = self.doc.page_count
+            order = [int(index) for index in new_order]
+            if len(order) != count or sorted(order) != list(range(count)):
+                raise ValueError(
+                    f"new_order must be a permutation of 0..{count - 1}, got {order}"
+                )
+            if order == list(range(count)):
+                return False
+            self.doc.select(order)
+            self._touch_all()
+            return True
+
+    def move_pages(self, pages: Sequence[int], target_index: int) -> tuple[bool, list[int]]:
+        """Move ``pages`` (0-based indices) to insertion gap ``target_index`` (``0..N``).
+
+        Returns ``(changed, new_indices)`` where ``new_indices`` are the moved pages'
+        resulting 0-based positions.
+        """
+        with self.lock:
+            count = self.doc.page_count
+            moving = sorted({int(p) for p in pages})
+            if not moving:
+                return False, []
+            if any(p < 0 or p >= count for p in moving):
+                raise ValueError(f"Page index out of range 0..{count - 1}: {moving}")
+            gap = max(0, min(int(target_index), count))
+            moving_set = set(moving)
+            remaining = [i for i in range(count) if i not in moving_set]
+            before_count = sum(1 for p in moving if p < gap)
+            insert_at = gap - before_count
+            new_order = remaining[:insert_at] + moving + remaining[insert_at:]
+            new_indices = list(range(insert_at, insert_at + len(moving)))
+            if new_order == list(range(count)):
+                return False, new_indices
+            self.doc.select(new_order)
+            self._touch_all()
+            return True, new_indices
+
+    def insert_blank_page(
+        self,
+        index: int | None = None,
+        width: float | None = None,
+        height: float | None = None,
+    ) -> int:
+        """Insert a blank page at ``index`` (or append when ``None``).
+
+        When ``width`` or ``height`` is omitted, the dimensions match an adjacent
+        page in the document (or Letter size if the document is empty).
+        Returns the 0-based index of the inserted page.
+        """
+        with self.lock:
+            count = self.doc.page_count
+            pos = count if index is None else max(0, min(int(index), count))
+            if width is None or height is None:
+                if count > 0:
+                    ref_index = min(pos, count - 1) if pos < count else count - 1
+                    ref_rect = self.doc[ref_index].rect
+                    default_w, default_h = float(ref_rect.width), float(ref_rect.height)
+                else:
+                    default_w, default_h = 612.0, 792.0
+                w = default_w if width is None else float(width)
+                h = default_h if height is None else float(height)
+            else:
+                w, h = float(width), float(height)
+            if w <= 0 or h <= 0:
+                raise ValueError(f"Blank page dimensions must be positive, got ({w}, {h})")
+            self.doc.new_page(pno=pos, width=w, height=h)
+            self._touch_all()
+            return pos
+
+    def insert_pdf_pages(
+        self,
+        source: "PdfDocument | str | Path",
+        *,
+        start_at: int | None = None,
+        from_page: int = 0,
+        to_page: int = -1,
+        pages: Sequence[int] | None = None,
+        password: str | None = None,
+    ) -> tuple[int, int]:
+        """Insert pages from another PDF into this document at ``start_at``.
+
+        Either ``pages`` (an explicit sequence of 0-based page numbers in ``source``)
+        or ``from_page``/``to_page`` (inclusive bounds; ``-1`` = last page) selects
+        which pages to import. Returns ``(insert_pos, inserted_count)``.
+        """
+        opened_locally: pymupdf.Document | None = None
+        if isinstance(source, PdfDocument):
+            if source is self:
+                # PyMuPDF forbids inserting a document directly into itself; copy
+                # through an in-memory buffer so self-import still works cleanly.
+                with self.lock:
+                    raw = self.doc.tobytes()
+                opened_locally = pymupdf.open(stream=raw, filetype="pdf")
+                src_doc = opened_locally
+            else:
+                src_doc = source.doc
+        else:
+            src_path = Path(source).expanduser().resolve()
+            if not src_path.is_file():
+                raise PdfError(f"No such file: {src_path}")
+            try:
+                opened_locally = pymupdf.open(str(src_path))
+            except Exception as exc:
+                raise PdfError(str(exc)) from exc
+            if opened_locally.needs_pass:
+                if password is None:
+                    opened_locally.close()
+                    raise PdfPasswordRequired(
+                        "This PDF is password protected.", wrong_password=False
+                    )
+                if not opened_locally.authenticate(password):
+                    opened_locally.close()
+                    raise PdfPasswordRequired("Incorrect password.", wrong_password=True)
+            src_doc = opened_locally
+
+        try:
+            src_lock = source.lock if isinstance(source, PdfDocument) and source is not self else None
+            if src_lock is not None:
+                src_lock.acquire()
+            try:
+                with self.lock:
+                    src_count = src_doc.page_count
+                    if src_count <= 0:
+                        raise PdfError("Source PDF has no pages.")
+                    if pages is not None:
+                        selected = [int(p) for p in pages]
+                        if not selected:
+                            raise ValueError("No pages selected to insert.")
+                        if any(p < 0 or p >= src_count for p in selected):
+                            raise ValueError(
+                                f"Source page index out of range 0..{src_count - 1}: {selected}"
+                            )
+                        runs = _contiguous_runs(selected)
+                    else:
+                        first = int(from_page)
+                        last = src_count - 1 if int(to_page) < 0 else int(to_page)
+                        if first < 0 or last >= src_count or first > last:
+                            raise ValueError(
+                                f"Invalid page range {first}..{last} for {src_count}-page PDF."
+                            )
+                        runs = [(first, last)]
+
+                    count = self.doc.page_count
+                    pos = count if start_at is None else max(0, min(int(start_at), count))
+                    cursor = pos
+                    total_inserted = 0
+                    for run_start, run_end in runs:
+                        self.doc.insert_pdf(
+                            src_doc,
+                            from_page=run_start,
+                            to_page=run_end,
+                            start_at=cursor,
+                        )
+                        added = run_end - run_start + 1
+                        cursor += added
+                        total_inserted += added
+                    self._touch_all()
+                    return pos, total_inserted
+            finally:
+                if src_lock is not None:
+                    src_lock.release()
+        except PdfError:
+            raise
+        except ValueError:
+            raise
+        except Exception as exc:
+            raise PdfError(str(exc)) from exc
+        finally:
+            if opened_locally is not None:
+                try:
+                    opened_locally.close()
+                except Exception:  # pragma: no cover - defensive
+                    pass
+
+    def delete_pages(self, pages: Sequence[int]) -> list[int]:
+        """Delete the specified 0-based ``pages``, keeping at least one page.
+
+        Returns the sorted list of deleted 0-based indices.
+        """
+        with self.lock:
+            count = self.doc.page_count
+            targets = sorted({int(p) for p in pages})
+            if not targets:
+                return []
+            if any(p < 0 or p >= count for p in targets):
+                raise ValueError(f"Page index out of range 0..{count - 1}: {targets}")
+            if len(targets) >= count:
+                raise PdfError("Cannot delete all pages from a document.")
+            self.doc.delete_pages(targets)
+            self._touch_all()
+            return targets
+
+    def extract_pages(self, pages: Sequence[int], destination: str | Path) -> int:
+        """Write the specified 0-based ``pages`` into a new PDF at ``destination``.
+
+        Does not modify this document or mark it dirty. Refuses to overwrite the
+        currently open file. Returns the number of pages written.
+        """
+        target = Path(destination).expanduser().resolve()
+        if self.path is not None and target == self.path:
+            raise PdfError("Cannot overwrite the currently open PDF when extracting pages.")
+        selected = [int(p) for p in pages]
+        if not selected:
+            raise ValueError("Select at least one page to extract.")
+        with self.lock:
+            count = self.doc.page_count
+            if any(p < 0 or p >= count for p in selected):
+                raise ValueError(f"Page index out of range 0..{count - 1}: {selected}")
+            runs = _contiguous_runs(selected)
+            out = pymupdf.open()
+            try:
+                for run_start, run_end in runs:
+                    out.insert_pdf(self.doc, from_page=run_start, to_page=run_end)
+                out.save(str(target), garbage=3, deflate=True)
+            except Exception as exc:
+                raise PdfError(str(exc)) from exc
+            finally:
+                out.close()
+        return len(selected)
 
     # -- editing the page's own text ----------------------------------------
 
@@ -1988,6 +2489,7 @@ class PdfDocument:
                     in_place
                     and not self.embedded_fonts
                     and not self.from_memory
+                    and not self._needs_full_rewrite
                     and self.can_save_incrementally()
                 ):
                     self.doc.save(
@@ -2040,12 +2542,14 @@ class PdfDocument:
         self.dirty = False
         self.embedded_fonts = False
         self.from_memory = False
+        self._needs_full_rewrite = False
         self._readings.clear()
         self._text_annots.clear()
         self._annots.clear()
         self._fields.clear()
         self._markup_annots.clear()
         self._links.clear()
+        self._form_fields.clear()
         self._blocks.clear()
         self.search_cache.clear()
         self.content_hash = file_hash(target)
@@ -2295,3 +2799,113 @@ def _normalise_link_uri(raw: str) -> str | None:
     if scheme not in ALLOWED_LINK_SCHEMES:
         return None
     return text
+
+
+def _contiguous_runs(pages: Sequence[int]) -> list[tuple[int, int]]:
+    """Group consecutive ascending page indices into inclusive ``(start, end)`` runs."""
+    if not pages:
+        return []
+    runs: list[tuple[int, int]] = []
+    start = end = int(pages[0])
+    for raw in pages[1:]:
+        pno = int(raw)
+        if pno == end + 1:
+            end = pno
+        else:
+            runs.append((start, end))
+            start = end = pno
+    runs.append((start, end))
+    return runs
+
+
+def _widget_on_state(widget) -> str:
+    """Safely return the 'On' appearance state name for a checkbox or radio widget."""
+    try:
+        states = widget.button_states() or {}
+    except Exception:
+        states = {}
+    for key in ("normal", "down"):
+        entries = states.get(key) or ()
+        for name in entries:
+            if name and str(name) != "Off":
+                return str(name)
+    try:
+        raw = widget.on_state()
+        if isinstance(raw, str) and raw and raw != "Off":
+            return raw
+    except Exception:
+        pass
+    return "Yes"
+
+
+def _widget_fontname(raw: str | None) -> str:
+    """Map a PDF widget font resource name to Emberleaf's Base-14 short names."""
+    name = (raw or "").lstrip("/").lower()
+    if name.startswith(("tiro", "times")):
+        return "tiro"
+    if name.startswith(("cour", "courier")):
+        return "cour"
+    return "helv"
+
+
+def _widget_rgb(
+    raw, default: tuple[float, float, float] | None = (0.0, 0.0, 0.0)
+) -> tuple[float, float, float] | None:
+    """Normalise a PyMuPDF widget colour (grey, RGB, CMYK, or None) to RGB 0..1."""
+    if not raw:
+        return default
+    try:
+        values = [float(v) for v in raw]
+    except (TypeError, ValueError):
+        return default
+    if len(values) == 3:
+        return (
+            max(0.0, min(1.0, values[0])),
+            max(0.0, min(1.0, values[1])),
+            max(0.0, min(1.0, values[2])),
+        )
+    if len(values) == 1:
+        grey = max(0.0, min(1.0, values[0]))
+        return (grey, grey, grey)
+    if len(values) == 4:
+        c, m, y, k = values
+        return (
+            max(0.0, min(1.0, (1.0 - c) * (1.0 - k))),
+            max(0.0, min(1.0, (1.0 - m) * (1.0 - k))),
+            max(0.0, min(1.0, (1.0 - y) * (1.0 - k))),
+        )
+    return default
+
+
+def _widget_choices(raw) -> tuple[tuple[str, str], ...]:
+    """Normalise PyMuPDF ``choice_values`` into ``(export, display)`` string pairs."""
+    out: list[tuple[str, str]] = []
+    for entry in raw or ():
+        if isinstance(entry, (tuple, list)):
+            if len(entry) >= 2:
+                out.append((str(entry[0]), str(entry[1])))
+            elif len(entry) == 1:
+                text = str(entry[0])
+                out.append((text, text))
+        else:
+            text = str(entry)
+            out.append((text, text))
+    return tuple(out)
+
+
+def _field_owner_xref(doc: "pymupdf.Document", xref: int) -> int:
+    """Return the xref of the terminal AcroForm field dictionary owning ``/V``."""
+    seen: set[int] = set()
+    current = int(xref)
+    while current not in seen:
+        seen.add(current)
+        if doc.xref_get_key(current, "T")[0] != "null":
+            return current
+        parent_kind, parent_val = doc.xref_get_key(current, "Parent")
+        if parent_kind != "xref":
+            return current
+        try:
+            current = int(parent_val.split()[0])
+        except (ValueError, IndexError):
+            return int(xref)
+    return int(xref)

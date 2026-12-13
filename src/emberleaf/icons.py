@@ -67,10 +67,15 @@ ICON_CATEGORY: dict[str, str] = {
     "text_box": "text_box",
     "edit_text": "edit_text",
     # Page & Rotation
+    "nav_back": "page",
+    "nav_forward": "page",
     "prev_page": "page",
     "next_page": "page",
     "rotate_left": "page",
     "rotate_right": "page",
+    "page_add": "page",
+    "page_import": "page",
+    "page_extract": "file",
     # View & Panels
     "zoom_in": "view",
     "zoom_out": "view",
@@ -79,6 +84,7 @@ ICON_CATEGORY: dict[str, str] = {
     "actual_size": "view",
     "chapters": "view",
     "annotations": "view",
+    "thumbnails": "view",
     "find": "view",
     "theme_dark": "view",
     "theme_light": "view",
@@ -209,6 +215,14 @@ GLYPHS: dict[str, list[GlyphPart]] = {
         "M12.5 16.5l6.2-6.2 2.3 2.3-6.2 6.2-3 .7z",
     ],
     # ---- Page & Rotation ---------------------------------------------------
+    "nav_back": [
+        "M19 12H5",
+        "M11 6 5 12l6 6",
+    ],
+    "nav_forward": [
+        "M5 12h14",
+        "M13 6l6 6-6 6",
+    ],
     "prev_page": [
         "M14.5 6 8.5 12l6 6",
     ],
@@ -222,6 +236,23 @@ GLYPHS: dict[str, list[GlyphPart]] = {
     "rotate_right": [
         "M16.5 8A7 7 0 1 0 18 15",
         "M16.5 4.5V8H13",
+    ],
+    "page_add": [
+        ("M5.5 3.5h8L18.5 8v12.5h-13z", True),
+        "M5.5 3.5h8L18.5 8v12.5h-13z",
+        "M13.5 3.5V8h5",
+        "M12 11v6M9 14h6",
+    ],
+    "page_import": [
+        ("M9.5 6.5h9v14h-9z", True),
+        "M9.5 6.5h9v14h-9z",
+        "M14.5 6.5V3.5h-9v14h4",
+        "M5 11.5h7M9.5 9l2.5 2.5-2.5 2.5",
+    ],
+    "page_extract": [
+        ("M4.5 4h10v16h-10z", True),
+        "M4.5 4h10v16h-10z",
+        "M11.5 12h8.5M17 9l3 3-3 3",
     ],
     # ---- View & Panels -----------------------------------------------------
     "zoom_in": [
@@ -260,6 +291,16 @@ GLYPHS: dict[str, list[GlyphPart]] = {
         ("M4 5.5h16v11H11l-3.5 3v-3H4z", True),
         "M4 5.5h16v11H11l-3.5 3v-3H4z",
         "M7.5 9.5h9M7.5 12.8h6",
+    ],
+    "thumbnails": [
+        ("M4 4.5h6.5v6.5H4z", True),
+        "M4 4.5h6.5v6.5H4z",
+        ("M13.5 4.5H20v6.5h-6.5z", True),
+        "M13.5 4.5H20v6.5h-6.5z",
+        ("M4 13h6.5v6.5H4z", True),
+        "M4 13h6.5v6.5H4z",
+        ("M13.5 13H20v6.5h-6.5z", True),
+        "M13.5 13H20v6.5h-6.5z",
     ],
     "find": [
         ("M10.5 4.5a6 6 0 1 0 0 12 6 6 0 1 0 0-12", True),
