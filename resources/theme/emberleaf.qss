@@ -1,10 +1,13 @@
-/* Emberleaf theme template.
+/* Emberleaf theme template - IndependentCAD flat, dense, square-cornered look.
  *
  * Placeholders written as an at-sign plus a palette key are substituted at runtime
  * from emberleaf.theme.PALETTES, so the dark and light themes share one stylesheet
- * and cannot drift apart. Palette keys:
- *   window base surface surface_alt border text text_dim
- *   accent accent_hi accent2 accent2_hi canvas page page_edge
+ * and cannot drift apart.
+ *
+ * Design principles adopted from IndependentCAD (assets/main.css):
+ *   - Square corners everywhere (border-radius: 0px) except circular radio dots.
+ *   - Flat surfaces separated by thin 1px low-contrast borders rather than gradients.
+ *   - Maroon accent reserved strictly for active/selected states.
  */
 
 QWidget {
@@ -18,61 +21,324 @@ QMainWindow::separator {
     height: 1px;
 }
 
-/* ---- toolbars ---------------------------------------------------------- */
+/* ---- IndependentCAD-style App Bar -------------------------------------- */
+
+QWidget#appBar {
+    background: @base;
+    border-bottom: 1px solid @border;
+}
+
+QLabel#appTitle {
+    background: transparent;
+    color: @text;
+    font-size: 12px;
+    font-weight: 600;
+    padding-right: 4px;
+}
+
+QLabel#appDocName {
+    background: transparent;
+    color: @text_dim;
+    font-size: 12px;
+    padding: 0 4px;
+}
+
+QFrame#appBarDivider {
+    background: @border;
+    max-width: 1px;
+    min-width: 1px;
+}
+
+QToolButton#appMenuButton {
+    background: transparent;
+    color: @text_dim;
+    border: 1px solid @border;
+    border-radius: 0px;
+    padding: 2px 8px;
+    font-size: 12px;
+}
+
+QToolButton#appMenuButton:hover {
+    background: @hover;
+    color: @text;
+}
+
+QToolButton#appMenuButton:pressed,
+QToolButton#appMenuButton:checked,
+QToolButton#appMenuButton:open {
+    background: @accent_dim;
+    border-color: @accent;
+    color: @text;
+}
+
+QToolButton#appQuickButton {
+    background: transparent;
+    color: @text_dim;
+    border: 1px solid @border;
+    border-radius: 0px;
+    padding: 2px 4px;
+}
+
+QToolButton#appQuickButton:hover {
+    background: @hover;
+    color: @text;
+}
+
+QToolButton#appQuickButton:checked {
+    background: @accent_dim;
+    border-color: @accent;
+    color: @text;
+}
+
+QToolButton#appQuickButton:disabled {
+    background: transparent;
+    border-color: @border_soft;
+    color: @text_mute;
+}
+
+QToolButton#appPrintButton {
+    background: transparent;
+    color: @text_dim;
+    border: 1px solid @border;
+    border-radius: 0px;
+    padding: 2px 12px 2px 4px;
+}
+
+QToolButton#appPrintButton:hover {
+    background: @hover;
+    color: @text;
+}
+
+QToolButton#appPrintButton:disabled {
+    background: transparent;
+    border-color: @border_soft;
+    color: @text_mute;
+}
+
+QToolButton#appPrintButton::menu-button {
+    border: none;
+    border-left: 1px solid @border_soft;
+    width: 11px;
+    background: transparent;
+}
+
+QToolButton#appPrintButton::menu-arrow {
+    width: 0;
+    height: 0;
+    border-left: 3px solid transparent;
+    border-right: 3px solid transparent;
+    border-top: 4px solid @text_dim;
+}
+
+QToolButton#colorSwatchButton {
+    background: @surface_alt;
+    border: 1px solid @border;
+    border-radius: 0px;
+    padding: 0px;
+}
+
+QToolButton#colorSwatchButton:hover {
+    background: @hover;
+    border-color: @text_dim;
+}
+
+QToolButton#colorSwatchButton:disabled {
+    background: @surface;
+    border-color: @border_soft;
+}
+
+/* ---- IndependentCAD-style Ribbon --------------------------------------- */
+
+QWidget#ribbonBar {
+    background: @surface;
+    border-bottom: 1px solid @border;
+}
+
+QWidget#ribbonTabStrip {
+    background: @surface;
+    border-bottom: 1px solid @border_soft;
+}
+
+QPushButton#ribbonTab {
+    background: transparent;
+    color: @text_dim;
+    border: 1px solid transparent;
+    border-bottom: 2px solid transparent;
+    border-radius: 0px;
+    padding: 4px 12px 3px 12px;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 1px;
+}
+
+QPushButton#ribbonTab:hover {
+    background: @hover;
+    color: @text;
+}
+
+QPushButton#ribbonTab:checked {
+    background: transparent;
+    color: @text;
+    border-bottom: 2px solid @accent;
+}
+
+/* Dedicated tool name hover area in the ribbon tab strip */
+QFrame#toolHoverBox {
+    background: @base;
+    border: 1px solid @border;
+    border-radius: 0px;
+}
+
+QLabel#toolHoverSwatch {
+    border: 1px solid @border;
+    border-radius: 0px;
+}
+
+QLabel#toolHoverName {
+    background: transparent;
+    color: @text;
+    font-size: 11px;
+    font-weight: 600;
+}
+
+QLabel#toolHoverShortcut {
+    background: @surface_alt;
+    color: @text_dim;
+    border: 1px solid @border;
+    border-radius: 0px;
+    padding: 0px 4px;
+    font-size: 10px;
+    font-family: monospace;
+}
+
+QLabel#toolHoverHint {
+    background: transparent;
+    color: @text_dim;
+    font-size: 11px;
+}
+
+QWidget#ribbonToolStrip {
+    background: @surface;
+}
+
+QWidget#ribbonGroup {
+    background: transparent;
+}
+
+QFrame#ribbonGroupDivider {
+    background: @border_soft;
+    max-width: 1px;
+    min-width: 1px;
+}
+
+QLabel#ribbonGroupName {
+    background: transparent;
+    color: @text_mute;
+    font-size: 9px;
+    font-weight: 600;
+    letter-spacing: 1.2px;
+    padding-top: 2px;
+}
+
+/* Color-coded square icon tiles in the ribbon */
+QToolButton#ribbonTool {
+    background: @surface_alt;
+    color: @text_dim;
+    border: 1px solid @border;
+    border-radius: 0px;
+    padding: 3px;
+}
+
+QToolButton#ribbonTool:hover {
+    background: @hover;
+    border-color: @text_dim;
+    color: @text;
+}
+
+QToolButton#ribbonTool:pressed {
+    background: @accent_dim;
+    border-color: @accent;
+    color: @text;
+}
+
+QToolButton#ribbonTool:checked {
+    background: @accent_dim;
+    border: 1px solid @accent;
+    color: @text;
+}
+
+QToolButton#ribbonTool:disabled {
+    background: @surface;
+    border-color: @border_soft;
+    color: @text_mute;
+}
+
+QToolButton#ribbonMoreButton {
+    background: @surface_alt;
+    color: @text_dim;
+    border: 1px solid @border;
+    border-radius: 0px;
+    padding: 2px 6px;
+    font-size: 10px;
+}
+
+QToolButton#ribbonMoreButton:hover {
+    background: @hover;
+    color: @text;
+}
+
+/* ---- toolbars (legacy/shared controls) --------------------------------- */
 
 QToolBar {
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                                stop:0 @surface, stop:1 @base);
+    background: @surface;
     border: none;
     border-bottom: 1px solid @border;
-    spacing: 4px;
-    padding: 4px 6px;
+    spacing: 3px;
+    padding: 3px 6px;
 }
 
 QToolBar::separator {
-    background: @border;
+    background: @border_soft;
     width: 1px;
-    margin: 4px 6px;
+    margin: 3px 5px;
 }
 
 QToolButton {
-    background: transparent;
+    background: @surface_alt;
     color: @text;
-    border: 1px solid transparent;
-    border-radius: 5px;
-    padding: 4px 8px;
+    border: 1px solid @border;
+    border-radius: 0px;
+    padding: 3px 6px;
 }
 
 QToolButton:hover {
-    background: @surface_alt;
-    border-color: @accent_hi;
+    background: @hover;
+    border-color: @text_dim;
 }
 
 QToolButton:pressed {
-    background: @accent;
-    color: #202020;
+    background: @accent_dim;
+    border-color: @accent;
+    color: @text;
 }
 
-/* The armed annotation tool stands out in the neutral gray accent. */
 QToolButton:checked {
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                                stop:0 @accent_hi, stop:1 @accent);
-    border-color: @accent2;
-    color: #202020;
+    background: @accent_dim;
+    border-color: @accent;
+    color: @text;
     font-weight: bold;
 }
 
 QToolButton:disabled {
-    background: transparent;
-    border-color: transparent;
-    color: @text_dim;
+    background: @surface;
+    border-color: @border_soft;
+    color: @text_mute;
 }
 
 QWidget#toolbarSpacer {
     background: transparent;
 }
 
-/* Labels sitting directly on a toolbar must not paint their own panel. */
 QToolBar QLabel {
     background: transparent;
     color: @text_dim;
@@ -89,14 +355,14 @@ QComboBox, QSpinBox, QDoubleSpinBox, QLineEdit, QPlainTextEdit, QTextEdit {
     background: @base;
     color: @text;
     border: 1px solid @border;
-    border-radius: 5px;
-    padding: 3px 6px;
+    border-radius: 0px;
+    padding: 2px 5px;
     selection-background-color: @accent;
-    selection-color: #202020;
+    selection-color: @accent_text;
 }
 
 QComboBox:hover, QSpinBox:hover, QDoubleSpinBox:hover, QLineEdit:hover {
-    border-color: @accent_hi;
+    border-color: @text_dim;
 }
 
 QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QLineEdit:focus,
@@ -107,8 +373,8 @@ QPlainTextEdit:focus {
 QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled,
 QLineEdit:disabled, QPlainTextEdit:disabled, QTextEdit:disabled {
     background: @surface;
-    color: @text_dim;
-    border-color: @surface_alt;
+    color: @text_mute;
+    border-color: @border_soft;
 }
 
 QComboBox::drop-down {
@@ -128,15 +394,15 @@ QComboBox::down-arrow {
 }
 
 QComboBox::down-arrow:disabled {
-    border-top-color: @border;
+    border-top-color: @text_mute;
 }
 
 QComboBox QAbstractItemView {
-    background: @base;
+    background: @surface;
     color: @text;
     border: 1px solid @border;
-    selection-background-color: @accent;
-    selection-color: #202020;
+    selection-background-color: @accent_dim;
+    selection-color: @text;
     outline: none;
 }
 
@@ -149,7 +415,7 @@ QSpinBox::down-button, QDoubleSpinBox::down-button {
 
 QSpinBox::up-button:hover, QDoubleSpinBox::up-button:hover,
 QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover {
-    background: @accent;
+    background: @hover;
 }
 
 QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {
@@ -172,11 +438,11 @@ QSpinBox::down-button:disabled, QDoubleSpinBox::down-button:disabled {
 }
 
 QSpinBox::up-arrow:disabled, QDoubleSpinBox::up-arrow:disabled {
-    border-bottom-color: @border;
+    border-bottom-color: @text_mute;
 }
 
 QSpinBox::down-arrow:disabled, QDoubleSpinBox::down-arrow:disabled {
-    border-top-color: @border;
+    border-top-color: @text_mute;
 }
 
 /* ---- checkboxes and radio buttons ------------------------------------- */
@@ -187,7 +453,7 @@ QCheckBox, QRadioButton {
 }
 
 QCheckBox:disabled, QRadioButton:disabled {
-    color: @text_dim;
+    color: @text_mute;
 }
 
 QCheckBox::indicator, QRadioButton::indicator {
@@ -198,7 +464,7 @@ QCheckBox::indicator, QRadioButton::indicator {
 }
 
 QCheckBox::indicator {
-    border-radius: 3px;
+    border-radius: 0px;
 }
 
 QRadioButton::indicator {
@@ -246,63 +512,67 @@ QPushButton {
     background: @surface_alt;
     color: @text;
     border: 1px solid @border;
-    border-radius: 5px;
+    border-radius: 0px;
     padding: 4px 12px;
 }
 
 QPushButton:hover {
-    background: @accent_hi;
-    color: #202020;
-    border-color: @accent2;
+    background: @hover;
+    border-color: @text_dim;
 }
 
 QPushButton:pressed {
-    background: @accent;
-    color: #202020;
+    background: @accent_dim;
+    border-color: @accent;
+    color: @text;
 }
 
 QPushButton:default {
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                                stop:0 @accent_hi, stop:1 @accent);
-    color: #202020;
-    border-color: @accent2;
+    background: @accent;
+    color: @accent_text;
+    border: 1px solid @accent_hi;
     font-weight: bold;
+}
+
+QPushButton:default:hover {
+    background: @accent_hi;
 }
 
 QPushButton:disabled, QPushButton:default:disabled {
     background: @surface;
-    color: @text_dim;
-    border-color: @border;
+    color: @text_mute;
+    border-color: @border_soft;
     font-weight: normal;
 }
 
 /* ---- menus ------------------------------------------------------------ */
 
 QMenu {
-    background: @base;
+    background: @surface;
     color: @text;
     border: 1px solid @border;
-    padding: 4px;
+    border-radius: 0px;
+    padding: 2px;
 }
 
 QMenu::item {
-    padding: 5px 22px 5px 10px;
-    border-radius: 4px;
+    padding: 4px 24px 4px 10px;
+    border-radius: 0px;
 }
 
 QMenu::item:selected {
-    background: @accent;
-    color: #202020;
+    background: @hover;
+    color: @text;
 }
 
 QMenu::item:disabled {
-    color: @text_dim;
+    color: @text_mute;
 }
 
 QMenu::separator {
     height: 1px;
-    background: @border;
-    margin: 4px 6px;
+    background: @border_soft;
+    margin: 3px 4px;
 }
 
 /* ---- status bar ------------------------------------------------------- */
@@ -331,8 +601,9 @@ QLabel#statusFile {
 }
 
 QLabel#pageTotal {
+    background: transparent;
     color: @text_dim;
-    padding-right: 4px;
+    padding: 0 4px;
 }
 
 /* ---- document tabs ---------------------------------------------------- */
@@ -348,24 +619,23 @@ QTabBar {
 }
 
 QTabBar::tab {
-    background: @surface;
+    background: @base;
     color: @text_dim;
     border: 1px solid @border;
     border-bottom: none;
-    border-top-left-radius: 5px;
-    border-top-right-radius: 5px;
-    padding: 5px 10px;
-    margin-right: 2px;
+    border-radius: 0px;
+    padding: 4px 10px;
+    margin-right: -1px;
     max-width: 220px;
 }
 
 QTabBar::tab:hover {
-    background: @surface_alt;
+    background: @hover;
     color: @text;
 }
 
 QTabBar::tab:selected {
-    background: @base;
+    background: @surface;
     color: @text;
     border-top: 2px solid @accent;
 }
@@ -373,25 +643,26 @@ QTabBar::tab:selected {
 QToolButton#tabClose {
     background: transparent;
     border: none;
-    border-radius: 3px;
+    border-radius: 0px;
     padding: 0;
 }
 
 QToolButton#tabClose:hover {
     background: @accent;
+    color: @accent_text;
 }
 
-/* The bubble a tab group's chip opens: its name, its colour, what to do with it. */
+/* The popup a tab group's chip opens: square frame matching IndependentCAD. */
 QFrame#groupEditor {
-    background: @base;
+    background: @surface;
     border: 1px solid @border;
-    border-radius: 6px;
+    border-radius: 0px;
 }
 
 QToolButton#groupSwatch {
     background: transparent;
     border: 2px solid transparent;
-    border-radius: 5px;
+    border-radius: 0px;
     padding: 1px;
 }
 
@@ -407,15 +678,15 @@ QToolButton#groupSwatch:checked {
 QPushButton#groupEditorItem {
     background: transparent;
     color: @text;
-    border: none;
-    border-radius: 4px;
-    padding: 5px 10px;
+    border: 1px solid transparent;
+    border-radius: 0px;
+    padding: 4px 10px;
     text-align: left;
 }
 
 QPushButton#groupEditorItem:hover {
-    background: @accent;
-    color: #202020;
+    background: @hover;
+    border-color: @border;
 }
 
 /* ---- empty state ------------------------------------------------------- */
@@ -427,7 +698,7 @@ QWidget#emptyState {
 QLabel#emptyStateLabel {
     background: transparent;
     color: @text_dim;
-    font-size: 15px;
+    font-size: 14px;
 }
 
 /* ---- page canvas ------------------------------------------------------ */
@@ -440,29 +711,29 @@ QGraphicsView {
 /* ---- scrollbars ------------------------------------------------------- */
 
 QScrollBar:vertical {
-    background: @base;
-    width: 12px;
+    background: @window;
+    width: 10px;
     margin: 0;
     border: none;
 }
 
 QScrollBar:horizontal {
-    background: @base;
-    height: 12px;
+    background: @window;
+    height: 10px;
     margin: 0;
     border: none;
 }
 
 QScrollBar::handle:vertical, QScrollBar::handle:horizontal {
-    background: @surface_alt;
-    border-radius: 6px;
+    background: @border;
+    border-radius: 0px;
     min-height: 28px;
     min-width: 28px;
     margin: 2px;
 }
 
 QScrollBar::handle:vertical:hover, QScrollBar::handle:horizontal:hover {
-    background: @accent_hi;
+    background: @text_mute;
 }
 
 QScrollBar::handle:vertical:pressed, QScrollBar::handle:horizontal:pressed {
@@ -484,15 +755,14 @@ QScrollBar::add-page, QScrollBar::sub-page {
 QProgressBar {
     background: @base;
     border: 1px solid @border;
-    border-radius: 5px;
+    border-radius: 0px;
     text-align: center;
     color: @text;
 }
 
 QProgressBar::chunk {
-    background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
-                                stop:0 @accent, stop:1 @accent2);
-    border-radius: 4px;
+    background: @accent;
+    border-radius: 0px;
 }
 
 /* ---- chapters panel --------------------------------------------------- */
@@ -504,12 +774,13 @@ QDockWidget {
 }
 
 QDockWidget::title {
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
-                                stop:0 @surface, stop:1 @base);
+    background: @surface;
     border-bottom: 1px solid @border;
-    padding: 6px 8px;
+    padding: 5px 8px;
     text-align: left;
-    font-weight: bold;
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 1px;
 }
 
 QDockWidget::close-button, QDockWidget::float-button {
@@ -521,35 +792,30 @@ QDockWidget::close-button, QDockWidget::float-button {
 
 QDockWidget::close-button:hover, QDockWidget::float-button:hover {
     background: @accent;
-    border-radius: 3px;
+    border-radius: 0px;
 }
 
 QTreeWidget#chapterTree {
     background: @base;
     border: 1px solid @border;
-    border-radius: 5px;
+    border-radius: 0px;
     outline: none;
     padding: 2px;
-    /* 0 keeps the selection wash on the row's content only. At 1 a selected child
-       row also paints the indent column, which reads as a detached orange block. */
     show-decoration-selected: 0;
 }
 
-/* No radius and a flat fill: Qt paints the indent column separately from the row
-   content, so a gradient or rounded corner shows up as a seam mid-selection. */
 QTreeWidget#chapterTree::item {
     padding: 4px 4px;
     color: @text;
 }
 
 QTreeWidget#chapterTree::item:hover {
-    background: @surface_alt;
+    background: @hover;
 }
 
-/* The chapter you are currently reading, tracked as you scroll. */
 QTreeWidget#chapterTree::item:selected {
-    background: @accent;
-    color: #202020;
+    background: @accent_dim;
+    color: @text;
     font-weight: bold;
 }
 
@@ -560,7 +826,7 @@ QTreeWidget#chapterTree::branch:hover {
 QLineEdit#chapterFilter {
     background: @base;
     border: 1px solid @border;
-    border-radius: 5px;
+    border-radius: 0px;
     padding: 4px 6px;
 }
 
@@ -582,9 +848,10 @@ QDialog, QMessageBox {
 }
 
 QToolTip {
-    background: @surface_alt;
+    background: @surface;
     color: @text;
-    border: 1px solid @accent;
+    border: 1px solid @border;
+    border-radius: 0px;
     padding: 3px 6px;
 }
 

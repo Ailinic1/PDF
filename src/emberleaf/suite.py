@@ -66,7 +66,7 @@ PICTURE_FILTER = "Pictures (*.png *.jpg *.jpeg *.bmp *.gif *.tif *.tiff *.webp)"
 
 #: The drawing and markup tools: (attribute, label, shortcut, tool, hint).
 TOOLS = (
-    ("act_underline", "Underline", "U", Tool.UNDERLINE, "Underline tool: drag across text to underline it"),
+    ("act_underline", "Underline", "", Tool.UNDERLINE, "Underline tool: drag across text to underline it"),
     ("act_squiggly", "Squiggly", "", Tool.SQUIGGLY, "Squiggly tool: drag across text to give it a wavy underline"),
     ("act_rect", "Rectangle", "R", Tool.RECT, "Rectangle tool: drag a box on the page"),
     ("act_ellipse", "Ellipse", "O", Tool.ELLIPSE, "Ellipse tool: drag an ellipse on the page"),
@@ -225,6 +225,120 @@ class EditingSuite(QObject):
 
     def _build_menus(self) -> None:
         w = self.w
+        if hasattr(w, "app_bar"):
+            file_menu = w.file_menu
+            file_menu.addSeparator()
+            file_menu.addAction(self.act_combine)
+            file_menu.addAction(self.act_images_to_pdf)
+            file_menu.addAction(self.act_split)
+            file_menu.addAction(self.act_extract)
+            file_menu.addSeparator()
+            export = file_menu.addMenu("Export")
+            for action in (self.act_export_images, self.act_export_text, self.act_extract_images):
+                export.addAction(action)
+            file_menu.addAction(self.act_optimize)
+            file_menu.addAction(self.act_protect)
+            file_menu.addAction(self.act_unprotect)
+            file_menu.addSeparator()
+            file_menu.addAction(self.act_properties)
+
+            edit = QMenu("&Edit", w)
+            edit.addAction(w.act_undo)
+            edit.addAction(w.act_redo)
+            edit.addSeparator()
+            edit.addAction(w.act_edit_box)
+            edit.addAction(w.act_delete)
+            edit.addSeparator()
+            edit.addAction(w.act_find)
+            edit.addAction(w.act_find_next)
+            edit.addAction(w.act_find_previous)
+
+            view = w.view_menu
+            view.addAction(self.act_pages_panel)
+
+            pages = QMenu("&Pages", w)
+            for action in (
+                self.act_rotate_right,
+                self.act_rotate_left,
+                self.act_rotate_dialog,
+                None,
+                self.act_insert_blank,
+                self.act_insert_file,
+                self.act_duplicate,
+                self.act_delete_pages,
+                None,
+                self.act_move_up,
+                self.act_move_down,
+                self.act_reverse,
+                None,
+                self.act_crop,
+                self.act_extract,
+                self.act_split,
+            ):
+                pages.addSeparator() if action is None else pages.addAction(action)
+
+            annotate = QMenu("&Annotate", w)
+            annotate.addAction(w.act_select)
+            annotate.addSeparator()
+            annotate.addAction(w.act_text)
+            annotate.addAction(w.act_edit_text)
+            annotate.addSeparator()
+            for action in (w.act_highlight, w.act_strikethrough, self.act_underline, self.act_squiggly):
+                annotate.addAction(action)
+            annotate.addSeparator()
+            for action in (self.act_rect, self.act_ellipse, self.act_line, self.act_arrow, self.act_pen):
+                annotate.addAction(action)
+            annotate.addSeparator()
+            annotate.addAction(self.act_note)
+            annotate.addMenu(self._stamp_menu())
+            annotate.addAction(self.act_image)
+            annotate.addAction(self.act_signature)
+
+            document = QMenu("&Document", w)
+            for action in (
+                self.act_page_numbers,
+                self.act_header,
+                self.act_watermark,
+                None,
+                self.act_fill,
+                self.act_reset_form,
+                None,
+                self.act_redact,
+                self.act_find_redact,
+                self.act_apply_redactions,
+                None,
+                self.act_flatten,
+                self.act_sanitize,
+                self.act_properties,
+            ):
+                document.addSeparator() if action is None else document.addAction(action)
+
+            help_menu = QMenu("&Help", w)
+            help_menu.addAction(w.act_about)
+
+            w.app_bar.add_menu_button("Edit", edit)
+            w.app_bar.add_menu_button("Pages", pages)
+            w.app_bar.add_menu_button("Annotate", annotate)
+            w.app_bar.add_menu_button("Document", document)
+            w.app_bar.add_menu_button("Help", help_menu)
+
+            file_menu_obj = QMenu("&File", w)
+            for action in file_menu.actions():
+                file_menu_obj.addAction(action)
+            view_menu_obj = QMenu("&View", w)
+            for action in view.actions():
+                view_menu_obj.addAction(action)
+            self.menus = {
+                "file": file_menu_obj,
+                "edit": edit,
+                "view": view_menu_obj,
+                "pages": pages,
+                "annotate": annotate,
+                "document": document,
+                "help": help_menu,
+            }
+            return
+
         bar = w.menuBar()
         bar.setObjectName("menuBar")
 

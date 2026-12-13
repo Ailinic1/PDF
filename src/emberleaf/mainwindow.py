@@ -19,7 +19,6 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QSizePolicy,
     QSpinBox,
-    QToolBar,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -29,8 +28,10 @@ from . import APP_NAME, APP_VERSION, x11
 from .commands import (
     AddFreeText,
     AddHighlight,
+    AddSquiggly,
     AddStrikethrough,
     AddStrikeout,
+    AddUnderline,
     AnnotRef,
     DeleteFreeText,
     DeleteMarkup,
@@ -53,9 +54,11 @@ from .document import (
     pymupdf,
 )
 from .findbar import FindBar
+from .icons import tool_icon
 from .pdffont import register_base14
 from .printing import PDF_PRINTER, PrintDialog, PrintSettings
 from .printing import SETTINGS_KEY as PRINT_SETTINGS_KEY
+from .ribbon import AppBar, RibbonBar, ToolbarProxy, ToolInfo
 from .search import DocumentSearch, Match
 from .suite import EditingSuite
 from .groups import TabGroup
@@ -63,11 +66,15 @@ from .tabs import DocumentTab, DocumentTabs, Workspace
 from .textedit import EditFont
 from .theme import (
     DEFAULT_HIGHLIGHT_COLOR,
+    DEFAULT_SQUIGGLY_COLOR,
     DEFAULT_STRIKETHROUGH_COLOR,
     DEFAULT_TEXT_COLOR,
+    DEFAULT_UNDERLINE_COLOR,
     HIGHLIGHT_COLORS,
+    SQUIGGLY_COLORS,
     STRIKETHROUGH_COLORS,
     TEXT_COLORS,
+    UNDERLINE_COLORS,
     apply_theme,
     palette,
     to_pdf_rgb,
@@ -192,6 +199,8 @@ class MainWindow(QMainWindow):
         )
         view.highlightRequested.connect(active(tab, self._on_highlight_requested))
         view.strikethroughRequested.connect(active(tab, self._on_strikethrough_requested))
+        view.underlineRequested.connect(active(tab, self._on_underline_requested))
+        view.squigglyRequested.connect(active(tab, self._on_squiggly_requested))
         view.toolCleared.connect(active(tab, self.clear_tool))
         view.selectionChanged.connect(active(tab, self._on_selection_changed))
         view.textSelectionChanged.connect(active(tab, self._on_text_selection_changed))
@@ -299,6 +308,20 @@ class MainWindow(QMainWindow):
         )
         self.act_select.toggled.connect(self._on_tool_toggled)
 
+        self.act_text_select = QAction("Select text", self)
+        self.act_text_select.setCheckable(True)
+        self.act_text_select.setShortcut(QKeySequence("I"))
+        self.act_text_select.setToolTip(
+            "Select text tool: drag across text to copy without editing (multi-column aware) (I)"
+        )
+        self.act_text_select.toggled.connect(self._on_tool_toggled)
+
+        self.act_hand = QAction("Hand", self)
+        self.act_hand.setCheckable(True)
+        self.act_hand.setShortcut(QKeySequence("G"))
+        self.act_hand.setToolTip("Hand tool: drag to pan pages without selecting or editing (G)")
+        self.act_hand.toggled.connect(self._on_tool_toggled)
+
         self.act_copy = QAction("Copy", self)
         self.act_copy.setShortcut(QKeySequence.StandardKey.Copy)
         self.act_copy.setToolTip("Copy selected text to clipboard (Ctrl+C)")
@@ -353,16 +376,31 @@ class MainWindow(QMainWindow):
         self.act_strikethrough.toggled.connect(self._on_tool_toggled)
         self.act_strikeout = self.act_strikethrough
 
+        self.act_underline = QAction("Underline", self)
+        self.act_underline.setCheckable(True)
+        self.act_underline.setShortcut(QKeySequence("U"))
+        self.act_underline.setToolTip("Underline tool: drag across text to underline it (U)")
+        self.act_underline.toggled.connect(self._on_tool_toggled)
+
+        self.act_squiggly = QAction("Squiggly", self)
+        self.act_squiggly.setCheckable(True)
+        self.act_squiggly.setShortcut(QKeySequence("Q"))
+        self.act_squiggly.setToolTip("Squiggly tool: drag across text for wavy underline (Q)")
+        self.act_squiggly.toggled.connect(self._on_tool_toggled)
+
         self.tool_group = QActionGroup(self)
         self.tool_group.setExclusionPolicy(
             QActionGroup.ExclusionPolicy.ExclusiveOptional
         )
+        self.tool_group.addAction(self.act_hand)
         self.tool_group.addAction(self.act_select)
+        self.tool_group.addAction(self.act_text_select)
         self.tool_group.addAction(self.act_text)
         self.tool_group.addAction(self.act_edit_text)
         self.tool_group.addAction(self.act_highlight)
         self.tool_group.addAction(self.act_strikethrough)
-        self.addAction(self.act_strikethrough)
+        self.tool_group.addAction(self.act_underline)
+        self.tool_group.addAction(self.act_squiggly)
 
         self.act_zoom_in = QAction("Zoom in", self)
         self.act_zoom_in.setShortcuts([QKeySequence.StandardKey.ZoomIn, QKeySequence("Ctrl+=")])
@@ -379,7 +417,11 @@ class MainWindow(QMainWindow):
         self.act_fit_page = QAction("Fit page", self)
         self.act_fit_page.setShortcut(QKeySequence("Ctrl+2"))
         self.act_fit_page.triggered.connect(self._forward("fit_page"))
-        self.addAction(self.act_fit_page)
+
+        self.act_actual_size = QAction("Actual size", self)
+        self.act_actual_size.setShortcut(QKeySequence("Ctrl+0"))
+        self.act_actual_size.setToolTip("Reset zoom to 100% actual size (Ctrl+0)")
+        self.act_actual_size.triggered.connect(self._forward("actual_size"))
 
         self.act_rotate_left = QAction("Rotate left", self)
         self.act_rotate_left.setShortcuts(
@@ -473,115 +515,278 @@ class MainWindow(QMainWindow):
 
         self.act_about = QAction("About Emberleaf", self)
         self.act_about.triggered.connect(self._show_about)
-        for action in (self.act_save_as, self.act_about):
+
+        # Register every shortcut-bearing action on the window so shortcuts work
+        # regardless of which ribbon tab is currently displayed.
+        for action in (
+            self.act_open,
+            self.act_save,
+            self.act_save_as,
+            self.act_undo,
+            self.act_redo,
+            self.act_chapters,
+            self.act_hand,
+            self.act_select,
+            self.act_text_select,
+            self.act_copy,
+            self.act_text,
+            self.act_edit_text,
+            self.act_highlight,
+            self.act_strikethrough,
+            self.act_underline,
+            self.act_squiggly,
+            self.act_zoom_in,
+            self.act_zoom_out,
+            self.act_fit_width,
+            self.act_fit_page,
+            self.act_actual_size,
+            self.act_prev,
+            self.act_next,
+            self.act_find,
+            self.act_theme,
+            self.act_about,
+        ):
             self.addAction(action)
 
     def _build_toolbar(self) -> None:
-        bar = QToolBar("Main", self)
-        bar.setObjectName("mainToolBar")
-        bar.setMovable(False)
-        bar.setIconSize(QSize(18, 18))
-        bar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        self.addToolBar(bar)
-        self.toolbar = bar
+        """Build the IndependentCAD-style AppBar, tabbed Ribbon, and hover readout."""
+        self.ribbon = RibbonBar(self)
 
-        bar.addAction(self.act_chapters)
-        bar.addSeparator()
-        bar.addAction(self.act_open)
+        # Color-coded vector icons for every action.
+        self._tool_infos: dict[QAction, ToolInfo] = {
+            self.act_open: ToolInfo("Open", "Ctrl+O", "Open a PDF document", "open"),
+            self.act_save: ToolInfo("Save", "Ctrl+S", "Save annotations into the PDF", "save"),
+            self.act_save_as: ToolInfo(
+                "Save As", "Ctrl+Shift+S", "Write a copy to a new file", "save_as"
+            ),
+            self.act_print: ToolInfo(
+                "Print", "Ctrl+P", "Print with live preview and layout settings", "print"
+            ),
+            self.act_print_current: ToolInfo(
+                "Print Current Page", "", "Print only the page in view", "print"
+            ),
+            self.act_print_pdf: ToolInfo(
+                "Print to PDF", "", "Export laid-out sheets to a PDF file", "print"
+            ),
+            self.act_undo: ToolInfo("Undo", "Ctrl+Z", "Undo the last change", "undo"),
+            self.act_redo: ToolInfo("Redo", "Ctrl+Shift+Z", "Redo the last undone change", "redo"),
+            self.act_chapters: ToolInfo(
+                "Chapters", "F9", "Show or hide the chapters outline panel", "chapters"
+            ),
+            self.act_find: ToolInfo("Find", "Ctrl+F", "Search text in the current PDF", "find"),
+            self.act_hand: ToolInfo(
+                "Hand", "G", "Drag to pan pages without selecting or editing", "hand"
+            ),
+            self.act_select: ToolInfo(
+                "Select", "S", "Select/move annotations or drag across text", "select"
+            ),
+            self.act_text_select: ToolInfo(
+                "Select Text",
+                "I",
+                "Read-only text selection without editing (multi-column aware)",
+                "text_select",
+            ),
+            self.act_copy: ToolInfo(
+                "Copy", "Ctrl+C", "Copy selected page text to clipboard", "copy"
+            ),
+            self.act_highlight: ToolInfo(
+                "Highlight", "H", "Drag across text to add a PDF highlight", "highlight"
+            ),
+            self.act_strikethrough: ToolInfo(
+                "Strikethrough", "K", "Drag across text to strike it out", "strikethrough"
+            ),
+            self.act_underline: ToolInfo(
+                "Underline", "U", "Drag across text to underline it", "underline"
+            ),
+            self.act_squiggly: ToolInfo(
+                "Squiggly", "Q", "Drag across text for a wavy underline", "squiggly"
+            ),
+            self.act_text: ToolInfo(
+                "Text Box", "T", "Click or drag to add a FreeText note", "text_box"
+            ),
+            self.act_edit_text: ToolInfo(
+                "Edit Text", "E", "Click a paragraph to edit the PDF's own words", "edit_text"
+            ),
+            self.act_edit_box: ToolInfo(
+                "Edit Box", "Enter", "Edit the selected text box in place", "edit_box"
+            ),
+            self.act_delete: ToolInfo(
+                "Delete", "Del", "Delete the selected annotation", "delete"
+            ),
+            self.act_zoom_out: ToolInfo("Zoom Out", "Ctrl+-", "Decrease zoom level", "zoom_out"),
+            self.act_zoom_in: ToolInfo("Zoom In", "Ctrl++", "Increase zoom level", "zoom_in"),
+            self.act_fit_width: ToolInfo(
+                "Fit Width", "Ctrl+1", "Fit page width to the viewport", "fit_width"
+            ),
+            self.act_fit_page: ToolInfo(
+                "Fit Page", "Ctrl+2", "Fit the entire page in the viewport", "fit_page"
+            ),
+            self.act_actual_size: ToolInfo(
+                "Actual Size", "Ctrl+0", "Reset zoom to 100%", "actual_size"
+            ),
+            self.act_rotate_left: ToolInfo(
+                "Rotate Left", "Ctrl+Shift+R", "Rotate current page 90° counterclockwise", "rotate_left"
+            ),
+            self.act_rotate_right: ToolInfo(
+                "Rotate Right", "Ctrl+R", "Rotate current page 90° clockwise", "rotate_right"
+            ),
+            self.act_prev: ToolInfo("Previous Page", "Ctrl+Left", "Jump to previous page", "prev_page"),
+            self.act_next: ToolInfo("Next Page", "Ctrl+Right", "Jump to next page", "next_page"),
+            self.act_theme: ToolInfo(
+                "Theme", "Ctrl+Shift+L", "Switch between dark and light themes", "theme_light"
+            ),
+        }
+        for action, info in self._tool_infos.items():
+            self.ribbon.register_action_icon(action, info.icon_name)
 
+        # ---- Menus (File & View, in the IndependentCAD-style AppBar) --------
         self.recent_menu = QMenu("Open recent", self)
+        self.recent_menu.setIcon(tool_icon("recent", self._theme, size=16))
         self.recent_menu.aboutToShow.connect(self._populate_recent)
-        recent_button = QToolButton(self)
-        recent_button.setText("Recent")
-        recent_button.setToolTip("Reopen a recent document")
-        recent_button.setMenu(self.recent_menu)
-        recent_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        bar.addWidget(recent_button)
-
-        bar.addAction(self.act_save)
 
         self.print_menu = QMenu("Print", self)
+        self.print_menu.setIcon(tool_icon("print", self._theme, size=16))
         self.print_menu.addAction(self.act_print)
         self.print_menu.addAction(self.act_print_current)
         self.print_menu.addAction(self.act_print_pdf)
+
+        self.file_menu = QMenu("File", self)
+        self.file_menu.addAction(self.act_open)
+        self.file_menu.addMenu(self.recent_menu)
+        self.file_menu.addSeparator()
+        self.file_menu.addAction(self.act_save)
+        self.file_menu.addAction(self.act_save_as)
+        self.file_menu.addSeparator()
+        self.file_menu.addMenu(self.print_menu)
+        self.file_menu.addSeparator()
+        self.file_menu.addAction(self.act_close_tab)
+        self.file_menu.addAction(self.act_quit)
+
+        self.view_menu = QMenu("View", self)
+        self.view_menu.addAction(self.act_chapters)
+        self.view_menu.addAction(self.act_find)
+        self.view_menu.addSeparator()
+        self.view_menu.addAction(self.act_zoom_in)
+        self.view_menu.addAction(self.act_zoom_out)
+        self.view_menu.addAction(self.act_fit_width)
+        self.view_menu.addAction(self.act_fit_page)
+        self.view_menu.addAction(self.act_actual_size)
+        self.view_menu.addSeparator()
+        self.view_menu.addAction(self.act_rotate_left)
+        self.view_menu.addAction(self.act_rotate_right)
+        self.view_menu.addSeparator()
+        self.view_menu.addAction(self.act_theme)
+        self.view_menu.addSeparator()
+        self.view_menu.addAction(self.act_about)
+
+        self.app_bar = AppBar(
+            APP_NAME,
+            self.windowIcon(),
+            self.file_menu,
+            self.view_menu,
+            self.ribbon.hover_tracker,
+            self,
+        )
+
+        # Quick-access square icon buttons at the right of the AppBar
+        for action in (self.act_open, self.act_save):
+            self.app_bar.add_quick_widget(
+                self.ribbon.make_tool_button(
+                    action,
+                    self._tool_infos[action],
+                    object_name="appQuickButton",
+                    button_size=(26, 24),
+                    icon_px=15,
+                )
+            )
+
         self.print_button = QToolButton(self)
+        self.print_button.setObjectName("appPrintButton")
         self.print_button.setDefaultAction(self.act_print)
         self.print_button.setMenu(self.print_menu)
         self.print_button.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
-        self.print_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        bar.addWidget(self.print_button)
+        self.print_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+        self.print_button.setIconSize(QSize(15, 15))
+        self.print_button.setFixedSize(36, 24)
+        self.print_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.ribbon.hover_tracker.register(self.print_button, self._tool_infos[self.act_print])
+        self.app_bar.add_quick_widget(self.print_button)
 
-        bar.addSeparator()
-        bar.addAction(self.act_zoom_out)
+        for action in (
+            self.act_undo,
+            self.act_redo,
+            self.act_chapters,
+            self.act_find,
+            self.act_theme,
+        ):
+            self.app_bar.add_quick_widget(
+                self.ribbon.make_tool_button(
+                    action,
+                    self._tool_infos[action],
+                    object_name="appQuickButton",
+                    button_size=(26, 24),
+                    icon_px=15,
+                )
+            )
 
+        # ---- Shared stateful widgets hosted inside the ribbon tabs ----------
         self.zoom_box = QComboBox(self)
         self.zoom_box.setEditable(True)
         self.zoom_box.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self.zoom_box.addItems(ZOOM_PRESETS)
-        self.zoom_box.setFixedWidth(108)
+        self.zoom_box.setFixedSize(82, 28)
         self.zoom_box.setToolTip("Zoom level")
         self.zoom_box.activated.connect(self._on_zoom_box)
         self.zoom_box.lineEdit().returnPressed.connect(
             lambda: self._on_zoom_text(self.zoom_box.currentText())
         )
-        bar.addWidget(self.zoom_box)
-
-        bar.addAction(self.act_zoom_in)
-        bar.addAction(self.act_fit_width)
-        bar.addSeparator()
-        bar.addAction(self.act_rotate_left)
-        bar.addAction(self.act_rotate_right)
-        bar.addSeparator()
-        bar.addAction(self.act_prev)
+        self.ribbon.register_shared_widget(
+            "zoom_box",
+            self.zoom_box,
+            ToolInfo("Zoom Level", "", "Choose or type a zoom percentage", "zoom_in"),
+        )
 
         self.page_spin = QSpinBox(self)
         self.page_spin.setMinimum(1)
         self.page_spin.setMaximum(1)
-        self.page_spin.setFixedWidth(64)
+        self.page_spin.setFixedSize(48, 28)
         self.page_spin.setToolTip("Go to page")
         self.page_spin.valueChanged.connect(self._on_page_spin)
-        bar.addWidget(self.page_spin)
+        self.ribbon.register_shared_widget(
+            "page_spin",
+            self.page_spin,
+            ToolInfo("Page Number", "", "Jump directly to a page", "next_page"),
+        )
 
         self.page_total = QLabel(" / 0", self)
         self.page_total.setObjectName("pageTotal")
-        bar.addWidget(self.page_total)
-        bar.addAction(self.act_next)
-        bar.addSeparator()
-        bar.addAction(self.act_find)
-        bar.addSeparator()
-        bar.addAction(self.act_undo)
-        bar.addAction(self.act_redo)
-
-        self._build_annotate_toolbar()
-
-    def _build_annotate_toolbar(self) -> None:
-        bar = QToolBar("Annotate", self)
-        bar.setObjectName("annotateToolBar")
-        bar.setMovable(False)
-        bar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        self.addToolBarBreak()
-        self.addToolBar(bar)
-        self.annotate_toolbar = bar
-
-        bar.addAction(self.act_select)
-        bar.addSeparator()
-        bar.addAction(self.act_text)
+        self.page_total.setFixedHeight(28)
+        self.ribbon.register_shared_widget("page_total", self.page_total)
 
         self.font_box = QComboBox(self)
         self.font_box.addItems(list(FREETEXT_FONTS))
+        self.font_box.setFixedSize(78, 28)
         self.font_box.setToolTip("Text font")
         self.font_box.currentTextChanged.connect(self._push_text_style)
-        bar.addWidget(self.font_box)
+        self.ribbon.register_shared_widget(
+            "font_box",
+            self.font_box,
+            ToolInfo("Text Font", "", "Typeface for text boxes", "text_box"),
+        )
 
         self.size_spin = QDoubleSpinBox(self)
         self.size_spin.setRange(6.0, 96.0)
         self.size_spin.setDecimals(0)
         self.size_spin.setSingleStep(1.0)
         self.size_spin.setSuffix(" pt")
-        self.size_spin.setFixedWidth(76)
+        self.size_spin.setFixedSize(56, 28)
         self.size_spin.setToolTip("Text size")
         self.size_spin.valueChanged.connect(self._push_text_style)
-        bar.addWidget(self.size_spin)
+        self.ribbon.register_shared_widget(
+            "size_spin",
+            self.size_spin,
+            ToolInfo("Text Size", "", "Font size in points for text boxes", "text_box"),
+        )
 
         self.text_color_button = ColorSwatchButton(
             self.store.get_setting("text_color", DEFAULT_TEXT_COLOR) or DEFAULT_TEXT_COLOR,
@@ -589,14 +794,13 @@ class MainWindow(QMainWindow):
             "Text colour",
             self,
         )
+        self.text_color_button.setFixedSize(22, 28)
         self.text_color_button.colorChanged.connect(self._push_text_style)
-        bar.addWidget(self.text_color_button)
-
-        bar.addSeparator()
-        bar.addAction(self.act_edit_text)
-
-        bar.addSeparator()
-        bar.addAction(self.act_highlight)
+        self.ribbon.register_shared_widget(
+            "text_color",
+            self.text_color_button,
+            ToolInfo("Text Colour", "", "Ink colour for text boxes", "text_box"),
+        )
 
         self.highlight_color_button = ColorSwatchButton(
             self.store.get_setting("highlight_color", DEFAULT_HIGHLIGHT_COLOR)
@@ -605,10 +809,13 @@ class MainWindow(QMainWindow):
             "Highlight colour",
             self,
         )
+        self.highlight_color_button.setFixedSize(20, 28)
         self.highlight_color_button.colorChanged.connect(self._push_highlight_style)
-        bar.addWidget(self.highlight_color_button)
-
-        bar.addAction(self.act_strikethrough)
+        self.ribbon.register_shared_widget(
+            "highlight_color",
+            self.highlight_color_button,
+            ToolInfo("Highlight Colour", "", "Choose highlight marker colour", "highlight"),
+        )
 
         self.strikethrough_color_button = ColorSwatchButton(
             self.store.get_setting("strikethrough_color", DEFAULT_STRIKETHROUGH_COLOR)
@@ -617,27 +824,220 @@ class MainWindow(QMainWindow):
             "Strikethrough colour",
             self,
         )
+        self.strikethrough_color_button.setFixedSize(20, 28)
         self.strikethrough_color_button.colorChanged.connect(self._push_strikethrough_style)
-        bar.addWidget(self.strikethrough_color_button)
         self.strikeout_color_button = self.strikethrough_color_button
+        self.ribbon.register_shared_widget(
+            "strikethrough_color",
+            self.strikethrough_color_button,
+            ToolInfo("Strikethrough Colour", "", "Choose strikethrough line colour", "strikethrough"),
+        )
 
-        bar.addSeparator()
-        bar.addAction(self.act_copy)
-        bar.addAction(self.act_edit_box)
-        bar.addAction(self.act_delete)
+        self.underline_color_button = ColorSwatchButton(
+            self.store.get_setting("underline_color", DEFAULT_UNDERLINE_COLOR)
+            or DEFAULT_UNDERLINE_COLOR,
+            UNDERLINE_COLORS,
+            "Underline colour",
+            self,
+        )
+        self.underline_color_button.setFixedSize(20, 28)
+        self.underline_color_button.colorChanged.connect(self._push_underline_style)
+        self.ribbon.register_shared_widget(
+            "underline_color",
+            self.underline_color_button,
+            ToolInfo("Underline Colour", "", "Choose underline colour", "underline"),
+        )
 
-        # Push the theme toggle to the right-hand end of the second toolbar row.
-        spacer = QWidget(self)
-        spacer.setObjectName("toolbarSpacer")
-        spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        bar.addWidget(spacer)
-        bar.addAction(self.act_theme)
+        self.squiggly_color_button = ColorSwatchButton(
+            self.store.get_setting("squiggly_color", DEFAULT_SQUIGGLY_COLOR)
+            or DEFAULT_SQUIGGLY_COLOR,
+            SQUIGGLY_COLORS,
+            "Squiggly colour",
+            self,
+        )
+        self.squiggly_color_button.setFixedSize(20, 28)
+        self.squiggly_color_button.colorChanged.connect(self._push_squiggly_style)
+        self.ribbon.register_shared_widget(
+            "squiggly_color",
+            self.squiggly_color_button,
+            ToolInfo("Squiggly Colour", "", "Choose wavy underline colour", "squiggly"),
+        )
+
+        def btn(action: QAction) -> QToolButton:
+            return self.ribbon.make_tool_button(action, self._tool_infos[action])
+
+        # ---- Tab 1: HOME (all everyday tools in compact color-coded groups) -
+        home = self.ribbon.add_tab("HOME")
+        g_tools = home.add_group("TOOLS")
+        for action in (self.act_hand, self.act_select, self.act_text_select, self.act_copy):
+            g_tools.add_widget(btn(action))
+
+        g_markup = home.add_group("MARKUP")
+        for action, slot_key in (
+            (self.act_highlight, "highlight_color"),
+            (self.act_strikethrough, "strikethrough_color"),
+            (self.act_underline, "underline_color"),
+            (self.act_squiggly, "squiggly_color"),
+        ):
+            g_markup.add_pair(btn(action), g_markup.add_slot(slot_key, 20))
+
+        g_text = home.add_group("TEXT")
+        g_text.add_widget(btn(self.act_text))
+        g_text.add_widget(btn(self.act_edit_text))
+        g_text.add_slot("font_box", 78)
+        g_text.add_slot("size_spin", 56)
+        g_text.add_slot("text_color", 22)
+        g_text.add_widget(btn(self.act_edit_box))
+        g_text.add_widget(btn(self.act_delete))
+
+        g_page = home.add_group("PAGE")
+        g_page.add_widget(btn(self.act_prev))
+        g_page.add_slot("page_spin", 48)
+        g_page.add_slot("page_total")
+        g_page.add_widget(btn(self.act_next))
+        g_page.add_widget(btn(self.act_rotate_left))
+        g_page.add_widget(btn(self.act_rotate_right))
+
+        g_zoom = home.add_group("VIEW")
+        g_zoom.add_widget(btn(self.act_zoom_out))
+        g_zoom.add_slot("zoom_box", 82)
+        g_zoom.add_widget(btn(self.act_zoom_in))
+        g_zoom.add_widget(btn(self.act_fit_width))
+        g_zoom.add_widget(btn(self.act_fit_page))
+        home.finish()
+
+        # ---- Tab 2: ANNOTATE ------------------------------------------------
+        annotate = self.ribbon.add_tab("ANNOTATE")
+        ga_sel = annotate.add_group("SELECT")
+        for action in (self.act_select, self.act_text_select, self.act_copy):
+            ga_sel.add_widget(btn(action))
+
+        ga_mark = annotate.add_group("MARKUP")
+        for action, slot_key in (
+            (self.act_highlight, "highlight_color"),
+            (self.act_strikethrough, "strikethrough_color"),
+            (self.act_underline, "underline_color"),
+            (self.act_squiggly, "squiggly_color"),
+        ):
+            ga_mark.add_pair(btn(action), ga_mark.add_slot(slot_key, 20))
+
+        ga_text = annotate.add_group("TEXT & STYLE")
+        ga_text.add_widget(btn(self.act_text))
+        ga_text.add_slot("font_box", 78)
+        ga_text.add_slot("size_spin", 56)
+        ga_text.add_slot("text_color", 22)
+        ga_text.add_widget(btn(self.act_edit_text))
+        ga_text.add_widget(btn(self.act_edit_box))
+        ga_text.add_widget(btn(self.act_delete))
+
+        ga_hist = annotate.add_group("HISTORY")
+        ga_hist.add_widget(btn(self.act_undo))
+        ga_hist.add_widget(btn(self.act_redo))
+        annotate.finish()
+
+        # ---- Tab 3: VIEW ----------------------------------------------------
+        view_tab = self.ribbon.add_tab("VIEW")
+        gv_nav = view_tab.add_group("NAVIGATE")
+        gv_nav.add_widget(btn(self.act_hand))
+        gv_nav.add_widget(btn(self.act_text_select))
+        gv_nav.add_widget(btn(self.act_prev))
+        gv_nav.add_slot("page_spin", 48)
+        gv_nav.add_slot("page_total")
+        gv_nav.add_widget(btn(self.act_next))
+
+        gv_zoom = view_tab.add_group("ZOOM")
+        gv_zoom.add_widget(btn(self.act_zoom_out))
+        gv_zoom.add_slot("zoom_box", 82)
+        gv_zoom.add_widget(btn(self.act_zoom_in))
+        gv_zoom.add_widget(btn(self.act_fit_width))
+        gv_zoom.add_widget(btn(self.act_fit_page))
+        gv_zoom.add_widget(btn(self.act_actual_size))
+
+        gv_page = view_tab.add_group("ROTATE")
+        gv_page.add_widget(btn(self.act_rotate_left))
+        gv_page.add_widget(btn(self.act_rotate_right))
+
+        gv_work = view_tab.add_group("WORKSPACE")
+        gv_work.add_widget(btn(self.act_chapters))
+        gv_work.add_widget(btn(self.act_find))
+        gv_work.add_widget(btn(self.act_theme))
+        view_tab.finish()
+
+        # ---- Tab 4: FILE ----------------------------------------------------
+        file_tab = self.ribbon.add_tab("FILE")
+        gf_doc = file_tab.add_group("DOCUMENT")
+        for action in (self.act_open, self.act_save, self.act_save_as):
+            gf_doc.add_widget(btn(action))
+        gf_out = file_tab.add_group("OUTPUT")
+        for action in (self.act_print, self.act_print_current, self.act_print_pdf):
+            gf_out.add_widget(btn(action))
+        gf_hist = file_tab.add_group("HISTORY")
+        gf_hist.add_widget(btn(self.act_undo))
+        gf_hist.add_widget(btn(self.act_redo))
+        file_tab.finish()
+
+        # Mount AppBar + Ribbon across the full window width above the docks.
+        chrome = QWidget(self)
+        chrome.setObjectName("topChrome")
+        chrome_layout = QVBoxLayout(chrome)
+        chrome_layout.setContentsMargins(0, 0, 0, 0)
+        chrome_layout.setSpacing(0)
+        chrome_layout.addWidget(self.app_bar)
+        chrome_layout.addWidget(self.ribbon)
+        self.setMenuWidget(chrome)
+
+        self.ribbon.set_active_tab("HOME")
+
+        # Backward-compatible toolbar facades for tests and callers.
+        self.toolbar = ToolbarProxy(
+            self.ribbon,
+            [
+                self.act_chapters,
+                self.act_open,
+                self.act_save,
+                self.act_print,
+                self.act_zoom_out,
+                self.act_zoom_in,
+                self.act_fit_width,
+                self.act_fit_page,
+                self.act_actual_size,
+                self.act_rotate_left,
+                self.act_rotate_right,
+                self.act_prev,
+                self.act_next,
+                self.act_find,
+                self.act_undo,
+                self.act_redo,
+            ],
+            tab_name="HOME",
+        )
+        self.annotate_toolbar = ToolbarProxy(
+            self.ribbon,
+            [
+                self.act_hand,
+                self.act_select,
+                self.act_text_select,
+                self.act_text,
+                self.act_edit_text,
+                self.act_highlight,
+                self.act_strikethrough,
+                self.act_underline,
+                self.act_squiggly,
+                self.act_copy,
+                self.act_edit_box,
+                self.act_delete,
+                self.act_theme,
+            ],
+            tab_name="ANNOTATE",
+        )
 
         self.font_box.setCurrentText(self.store.get_setting("text_font", "Helvetica"))
         self.size_spin.setValue(float(self.store.get_setting("text_size", "14") or 14))
         self._push_text_style()
         self._push_highlight_style()
         self._push_strikethrough_style()
+        self._push_underline_style()
+        self._push_squiggly_style()
 
     def _build_statusbar(self) -> None:
         self.status_file = QLabel("No document", self)
@@ -832,6 +1232,8 @@ class MainWindow(QMainWindow):
         )
         tab.view.set_highlight_color(self.highlight_color_button.color())
         tab.view.set_strikethrough_color(self.strikethrough_color_button.color())
+        tab.view.set_underline_color(self.underline_color_button.color())
+        tab.view.set_squiggly_color(self.squiggly_color_button.color())
         self._on_tool_toggled(True)
         selected = tab.view.selected_annot
         if selected is not None:
@@ -1215,6 +1617,11 @@ class MainWindow(QMainWindow):
         self.act_theme.setChecked(name == "light")
         self.act_theme.setText("Dark theme" if name == "light" else "Light theme")
         self._suppress_sync = False
+        self.ribbon.set_theme(name)
+        theme_icon_name = "theme_dark" if name == "light" else "theme_light"
+        self.act_theme.setIcon(tool_icon(theme_icon_name, name, size=20))
+        self.recent_menu.setIcon(tool_icon("recent", name, size=16))
+        self.print_menu.setIcon(tool_icon("print", name, size=16))
 
     @Slot(bool)
     def _on_theme_toggled(self, checked: bool) -> None:
@@ -1301,8 +1708,30 @@ class MainWindow(QMainWindow):
         self.store.set_setting("strikethrough_color", color)
         self._recolor_selection("StrikeOut", color)
 
+    @Slot()
+    def _push_underline_style(self) -> None:
+        if self._suppress_sync:
+            return
+        color = self.underline_color_button.color()
+        view = self.view
+        if view is not None:
+            view.set_underline_color(color)
+        self.store.set_setting("underline_color", color)
+        self._recolor_selection("Underline", color)
+
+    @Slot()
+    def _push_squiggly_style(self) -> None:
+        if self._suppress_sync:
+            return
+        color = self.squiggly_color_button.color()
+        view = self.view
+        if view is not None:
+            view.set_squiggly_color(color)
+        self.store.set_setting("squiggly_color", color)
+        self._recolor_selection("Squiggly", color)
+
     def _recolor_selection(self, kind: str, color: str) -> None:
-        """Apply a toolbar swatch change to a selected Highlight or StrikeOut."""
+        """Apply a toolbar swatch change to a selected text-markup annotation."""
         if self.view is None or self.doc is None or self.undo_stack is None:
             return
         annot = self.view.selected_annot
@@ -1311,7 +1740,12 @@ class MainWindow(QMainWindow):
         rgb = to_pdf_rgb(color)
         if max(abs(a - b) for a, b in zip(annot.color, rgb)) < 0.004:
             return
-        label = "Recolor strikethrough" if kind == "StrikeOut" else "Recolor highlight"
+        names = {
+            "StrikeOut": ("Recolor strikethrough", "Strikethrough"),
+            "Underline": ("Recolor underline", "Underline"),
+            "Squiggly": ("Recolor squiggly", "Squiggly"),
+        }
+        label, kind_name = names.get(kind, ("Recolor highlight", "Highlight"))
         self.undo_stack.push(
             UpdateMarkup(
                 doc=self.doc,
@@ -1322,7 +1756,6 @@ class MainWindow(QMainWindow):
             )
         )
         self.view.select_xref(annot.pno, annot.xref)
-        kind_name = "Strikethrough" if kind == "StrikeOut" else "Highlight"
         self.status_right.setText(f"{kind_name} colour updated")
 
     @Slot()
@@ -1332,11 +1765,21 @@ class MainWindow(QMainWindow):
 
     @Slot(bool)
     def _on_tool_toggled(self, _checked: bool) -> None:
+        checked = self.tool_group.checkedAction()
+        active_action = checked if checked in self._tool_infos else self.act_select
+        self.ribbon.hover_readout.set_active_tool(self._tool_infos[active_action])
         view = self.view
         if view is None:
             return
-        checked = self.tool_group.checkedAction()
-        if checked is self.act_text:
+        if checked is self.act_text_select:
+            view.set_tool(Tool.TEXT_SELECT)
+            self.status_right.setText(
+                "Select text tool: drag to copy text without editing (multi-column aware)"
+            )
+        elif checked is self.act_hand:
+            view.set_tool(Tool.HAND)
+            self.status_right.setText("Hand tool: drag to pan pages without editing")
+        elif checked is self.act_text:
             view.set_tool(Tool.TEXT)
             self.status_right.setText("Text tool: click a page to place a text box")
         elif checked is self.act_edit_text:
@@ -1353,6 +1796,12 @@ class MainWindow(QMainWindow):
         elif self.suite.tool_for(checked) is not None:
             view.set_tool(self.suite.tool_for(checked))
             self.status_right.setText(self.suite.tool_hint(checked))
+        elif checked is self.act_underline:
+            view.set_tool(Tool.UNDERLINE)
+            self.status_right.setText("Underline tool: drag across text to underline")
+        elif checked is self.act_squiggly:
+            view.set_tool(Tool.SQUIGGLY)
+            self.status_right.setText("Squiggly tool: drag across text for a wavy underline")
         else:
             view.set_tool(Tool.SELECT)
             self.status_right.setText("")
@@ -1440,6 +1889,50 @@ class MainWindow(QMainWindow):
         lines = "line" if len(boxes) == 1 else "lines"
         self.status_right.setText(f"Struck through {len(boxes)} {lines} on page {pno + 1}")
 
+    @Slot(int, list)
+    def _on_underline_requested(self, pno: int, rects: list) -> None:
+        if self.doc is None or not rects:
+            return
+        boxes = [
+            pymupdf.Rect(r.left(), r.top(), r.right(), r.bottom())
+            for r in rects
+            if r.width() > 0.5 and r.height() > 0.5
+        ]
+        if not boxes:
+            return
+        self.undo_stack.push(
+            AddUnderline(
+                doc=self.doc,
+                ref=AnnotRef(pno),
+                rects=boxes,
+                color=to_pdf_rgb(self.underline_color_button.color()),
+            )
+        )
+        lines = "line" if len(boxes) == 1 else "lines"
+        self.status_right.setText(f"Underlined {len(boxes)} {lines} on page {pno + 1}")
+
+    @Slot(int, list)
+    def _on_squiggly_requested(self, pno: int, rects: list) -> None:
+        if self.doc is None or not rects:
+            return
+        boxes = [
+            pymupdf.Rect(r.left(), r.top(), r.right(), r.bottom())
+            for r in rects
+            if r.width() > 0.5 and r.height() > 0.5
+        ]
+        if not boxes:
+            return
+        self.undo_stack.push(
+            AddSquiggly(
+                doc=self.doc,
+                ref=AnnotRef(pno),
+                rects=boxes,
+                color=to_pdf_rgb(self.squiggly_color_button.color()),
+            )
+        )
+        lines = "line" if len(boxes) == 1 else "lines"
+        self.status_right.setText(f"Squiggly-underlined {len(boxes)} {lines} on page {pno + 1}")
+
     @Slot()
     def copy_selection(self) -> None:
         """Copy the selected page text (or focused input text) to the clipboard."""
@@ -1492,6 +1985,12 @@ class MainWindow(QMainWindow):
             if annot.kind == "StrikeOut":
                 self.strikethrough_color_button.set_color(hex_color)
                 kind_label = "Strikethrough"
+            elif annot.kind == "Underline":
+                self.underline_color_button.set_color(hex_color)
+                kind_label = "Underline"
+            elif annot.kind == "Squiggly":
+                self.squiggly_color_button.set_color(hex_color)
+                kind_label = "Squiggly"
             else:
                 self.highlight_color_button.set_color(hex_color)
                 kind_label = "Highlight"
@@ -1615,18 +2114,23 @@ class MainWindow(QMainWindow):
         if markup_snapshot is None:
             return
         self.view.clear_selection()
-        is_strike = markup_snapshot.kind == "StrikeOut"
+        kind_names = {
+            "StrikeOut": ("Delete strikethrough", "Strikethrough deleted"),
+            "Underline": ("Delete underline", "Underline deleted"),
+            "Squiggly": ("Delete squiggly", "Squiggly deleted"),
+        }
+        del_label, status_msg = kind_names.get(
+            markup_snapshot.kind, ("Delete highlight", "Highlight deleted")
+        )
         self.undo_stack.push(
             DeleteMarkup(
                 doc=self.doc,
                 ref=self.undo_stack.refs.ref_for(pno, xref),
                 snapshot=markup_snapshot,
-                label="Delete strikethrough" if is_strike else "Delete highlight",
+                label=del_label,
             )
         )
-        self.status_right.setText(
-            "Strikethrough deleted" if is_strike else "Highlight deleted"
-        )
+        self.status_right.setText(status_msg)
 
     def _on_page_dirty(self, pno: int, tab: DocumentTab | None = None) -> None:
         tab = tab or self.tab
@@ -1856,11 +2360,13 @@ class MainWindow(QMainWindow):
         doc = self.doc
         if doc is None:
             self.setWindowTitle(APP_NAME)
+            self.app_bar.set_document_name("No document", dirty=False)
             return
         marker = "* " if doc.dirty else ""
         count = self.tabs.count()
         suffix = f" - {APP_NAME}" if count < 2 else f" (+{count - 1}) - {APP_NAME}"
         self.setWindowTitle(f"{marker}{doc.display_name}{suffix}")
+        self.app_bar.set_document_name(doc.display_name, dirty=doc.dirty)
 
     def _update_enabled(self) -> None:
         doc = self.doc
@@ -1878,6 +2384,8 @@ class MainWindow(QMainWindow):
         for action in (self.act_print, self.act_print_current, self.act_print_pdf):
             action.setEnabled(has_doc)
         self.print_button.setEnabled(has_doc)
+        self.act_hand.setEnabled(has_doc)
+        self.act_text_select.setEnabled(has_doc)
         self.act_text.setEnabled(has_doc)
         self.act_edit_text.setEnabled(has_doc)
         self.act_highlight.setEnabled(has_doc)
@@ -1887,6 +2395,10 @@ class MainWindow(QMainWindow):
         self.highlight_color_button.setEnabled(has_doc)
         self.act_strikethrough.setEnabled(has_doc)
         self.strikethrough_color_button.setEnabled(has_doc)
+        self.act_underline.setEnabled(has_doc)
+        self.underline_color_button.setEnabled(has_doc)
+        self.act_squiggly.setEnabled(has_doc)
+        self.squiggly_color_button.setEnabled(has_doc)
         self.font_box.setEnabled(has_doc)
         self.size_spin.setEnabled(has_doc)
         self.text_color_button.setEnabled(has_doc)
@@ -1896,6 +2408,7 @@ class MainWindow(QMainWindow):
             self.act_zoom_out,
             self.act_fit_width,
             self.act_fit_page,
+            self.act_actual_size,
             self.act_rotate_left,
             self.act_rotate_right,
             self.act_prev,

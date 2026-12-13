@@ -73,7 +73,7 @@ _LEVEL = 0.1
 
 
 #: PDF annotation subtypes Emberleaf handles as text-markup annotations.
-MARKUP_KINDS = ("Highlight", "StrikeOut")
+MARKUP_KINDS = ("Highlight", "StrikeOut", "Underline", "Squiggly")
 
 
 @dataclass(frozen=True)
@@ -602,6 +602,70 @@ class PdfDocument:
         """
         return self.snap_selection_with_text(pno, start, end)[0]
 
+    def _words_to_display_selection(
+        self, pno: int, selected: Sequence[tuple]
+    ) -> tuple[list["pymupdf.Rect"], str]:
+        """Convert reading-order word tuples into display-space line rects and text."""
+        if not selected:
+            return [], ""
+        rects: list["pymupdf.Rect"] = []
+        lines: list[list[str]] = []
+        current_key: tuple[int, int] | None = None
+        for x0, y0, x1, y1, word, block, line, _wno in selected:
+            key = (block, line)
+            rect = pymupdf.Rect(x0, y0, x1, y1)
+            if key != current_key:
+                rects.append(rect)
+                lines.append([word])
+                current_key = key
+            else:
+                rects[-1] = rects[-1] | rect
+                lines[-1].append(word)
+        text = "\n".join(" ".join(line_words) for line_words in lines)
+        with self.lock:
+            page = self.doc[pno]
+            if int(page.rotation) % 360 == 0:
+                return rects, text
+            matrix = page.rotation_matrix
+        return [rect * matrix for rect in rects], text
+
+    def word_selection_at(
+        self, pno: int, point: "pymupdf.Point"
+    ) -> tuple[list["pymupdf.Rect"], str]:
+        """Select the single word at ``point`` (display space), column-aware."""
+        reading = self.reading(pno)
+        words = reading.words
+        if not words:
+            return [], ""
+        u_point = self.to_page_point(pno, point)
+        index = _nearest_word(words, u_point, reading.columns, reading.upright)
+        if index is None:
+            return [], ""
+        return self._words_to_display_selection(pno, [words[index]])
+
+    def line_selection_at(
+        self, pno: int, point: "pymupdf.Point"
+    ) -> tuple[list["pymupdf.Rect"], str]:
+        """Select the full reading-order line containing ``point`` (never crossing columns)."""
+        reading = self.reading(pno)
+        words = reading.words
+        if not words:
+            return [], ""
+        u_point = self.to_page_point(pno, point)
+        index = _nearest_word(words, u_point, reading.columns, reading.upright)
+        if index is None:
+            return [], ""
+        target_key = (words[index][5], words[index][6])
+        line_words = [w for w in words if (w[5], w[6]) == target_key]
+        return self._words_to_display_selection(pno, line_words)
+
+    def all_page_text_selection(self, pno: int) -> tuple[list["pymupdf.Rect"], str]:
+        """Select every word on ``pno`` in multi-column reading order."""
+        reading = self.reading(pno)
+        if not reading.words:
+            return [], ""
+        return self._words_to_display_selection(pno, reading.words)
+
     # -- annotations --------------------------------------------------------
 
     def add_freetext(
@@ -691,6 +755,50 @@ class PdfDocument:
         color: tuple[float, float, float],
     ) -> int:
         return self.add_strikethrough(pno, rects, color)
+
+    def add_underline(
+        self,
+        pno: int,
+        rects: list["pymupdf.Rect"],
+        color: tuple[float, float, float],
+    ) -> int:
+        """Insert a real Underline annotation covering ``rects`` (display space); return its xref."""
+        with self.lock:
+            page = self.doc[pno]
+            page_rot = int(page.rotation) % 360
+            dm = page.derotation_matrix
+            quads = [
+                (pymupdf.Rect(r) * dm).quad if page_rot else pymupdf.Rect(r).quad
+                for r in rects
+            ]
+            annot = page.add_underline_annot(quads=quads)
+            annot.set_colors(stroke=color)
+            annot.set_info(title="Emberleaf")
+            annot.update()
+            self._touch(pno)
+            return annot.xref
+
+    def add_squiggly(
+        self,
+        pno: int,
+        rects: list["pymupdf.Rect"],
+        color: tuple[float, float, float],
+    ) -> int:
+        """Insert a real Squiggly annotation covering ``rects`` (display space); return its xref."""
+        with self.lock:
+            page = self.doc[pno]
+            page_rot = int(page.rotation) % 360
+            dm = page.derotation_matrix
+            quads = [
+                (pymupdf.Rect(r) * dm).quad if page_rot else pymupdf.Rect(r).quad
+                for r in rects
+            ]
+            annot = page.add_squiggly_annot(quads=quads)
+            annot.set_colors(stroke=color)
+            annot.set_info(title="Emberleaf")
+            annot.update()
+            self._touch(pno)
+            return annot.xref
 
     def delete_annot(self, pno: int, xref: int) -> bool:
         """Remove the annotation with ``xref`` from ``pno``; report whether it was there."""
@@ -1699,7 +1807,13 @@ def _stroke_rgb(colors: dict | None, kind: str) -> tuple[float, float, float]:
     if len(stroke) == 4:
         c, m, y, k = (float(v) for v in stroke)
         return ((1.0 - c) * (1.0 - k), (1.0 - m) * (1.0 - k), (1.0 - y) * (1.0 - k))
-    return (0.827, 0.184, 0.184) if kind == "StrikeOut" else (1.0, 0.835, 0.31)
+    if kind == "StrikeOut":
+        return (0.827, 0.184, 0.184)
+    if kind == "Underline":
+        return (0.18, 0.49, 0.196)
+    if kind == "Squiggly":
+        return (0.937, 0.424, 0.0)
+    return (1.0, 0.835, 0.31)
 
 
 def _rect_hits(rect: "pymupdf.Rect", point: "pymupdf.Point") -> bool:

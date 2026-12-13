@@ -212,6 +212,52 @@ AddStrikeout = AddStrikethrough
 
 
 @dataclass
+class AddUnderline:
+    """Insert an Underline annotation over pre-computed text rectangles."""
+
+    doc: "PdfDocument"
+    ref: AnnotRef
+    rects: list["pymupdf.Rect"]
+    color: tuple[float, float, float]
+    label: str = "Add underline"
+
+    @property
+    def pno(self) -> int:
+        return self.ref.pno
+
+    def do(self) -> None:
+        self.ref.xref = self.doc.add_underline(self.ref.pno, self.rects, self.color)
+
+    def undo(self) -> None:
+        if self.ref.xref is not None:
+            self.doc.delete_annot(self.ref.pno, self.ref.xref)
+            self.ref.xref = None
+
+
+@dataclass
+class AddSquiggly:
+    """Insert a Squiggly underline annotation over pre-computed text rectangles."""
+
+    doc: "PdfDocument"
+    ref: AnnotRef
+    rects: list["pymupdf.Rect"]
+    color: tuple[float, float, float]
+    label: str = "Add squiggly"
+
+    @property
+    def pno(self) -> int:
+        return self.ref.pno
+
+    def do(self) -> None:
+        self.ref.xref = self.doc.add_squiggly(self.ref.pno, self.rects, self.color)
+
+    def undo(self) -> None:
+        if self.ref.xref is not None:
+            self.doc.delete_annot(self.ref.pno, self.ref.xref)
+            self.ref.xref = None
+
+
+@dataclass
 class UpdateMarkup:
     """Change a Highlight or StrikeOut annotation's colour."""
 
@@ -257,6 +303,10 @@ class DeleteMarkup:
         rects = list(snap.rects)
         if snap.kind == "StrikeOut":
             self.ref.xref = self.doc.add_strikethrough(self.ref.pno, rects, snap.color)
+        elif snap.kind == "Underline":
+            self.ref.xref = self.doc.add_underline(self.ref.pno, rects, snap.color)
+        elif snap.kind == "Squiggly":
+            self.ref.xref = self.doc.add_squiggly(self.ref.pno, rects, snap.color)
         else:
             self.ref.xref = self.doc.add_highlight(self.ref.pno, rects, snap.color)
 

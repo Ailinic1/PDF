@@ -8,14 +8,13 @@ from PySide6.QtWidgets import QColorDialog, QMenu, QToolButton
 
 
 def swatch_icon(color: str, size: int = 16) -> QIcon:
-    """A rounded colour chip, used for every colour control in the app."""
+    """A crisp square colour chip, matching the flat square-cornered UI."""
     pixmap = QPixmap(size, size)
     pixmap.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pixmap)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
     painter.setBrush(QColor(color))
-    painter.setPen(QColor("#00000066"))
-    painter.drawRoundedRect(1, 1, size - 3, size - 3, 3, 3)
+    painter.setPen(QColor("#00000088"))
+    painter.drawRect(1, 1, size - 3, size - 3)
     painter.end()
     return QIcon(pixmap)
 
@@ -27,11 +26,12 @@ class ColorSwatchButton(QToolButton):
 
     def __init__(self, color: str, presets: list[str], label: str, parent=None):
         super().__init__(parent)
+        self.setObjectName("colorSwatchButton")
         self._color = color
         self._presets = presets
         self.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
-        self.setIconSize(QSize(16, 16))
+        self.setIconSize(QSize(12, 12))
         self.setToolTip(label)
         self._menu = QMenu(self)
         for preset in presets:
@@ -60,4 +60,4 @@ class ColorSwatchButton(QToolButton):
             self.set_color(chosen.name())
 
     def _refresh(self) -> None:
-        self.setIcon(swatch_icon(self._color))
+        self.setIcon(swatch_icon(self._color, 12))

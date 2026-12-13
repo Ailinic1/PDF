@@ -8,6 +8,7 @@ annotation tools rely on, and zooming never requires rebuilding the scene.
 from __future__ import annotations
 
 import logging
+import time
 from enum import Enum
 
 from PySide6.QtCore import QPoint, QPointF, QRectF, QSizeF, Qt, QTimer, Signal
@@ -18,6 +19,7 @@ from PySide6.QtGui import (
     QGuiApplication,
     QKeySequence,
     QPainter,
+    QPainterPath,
     QPen,
     QTransform,
     QWheelEvent,
@@ -38,7 +40,14 @@ from .inline_edit import STYLE_PROPERTY, InlineTextItem, PageParagraph
 from .pdffont import page_text_format, qt_family
 from .textedit import CENTER, RIGHT, TextBlock, Typesetter
 from .render import PageRenderer
-from .theme import DARK, DEFAULT_HIGHLIGHT_COLOR, DEFAULT_STRIKETHROUGH_COLOR, DEFAULT_TEXT_COLOR
+from .theme import (
+    DARK,
+    DEFAULT_HIGHLIGHT_COLOR,
+    DEFAULT_SQUIGGLY_COLOR,
+    DEFAULT_STRIKETHROUGH_COLOR,
+    DEFAULT_TEXT_COLOR,
+    DEFAULT_UNDERLINE_COLOR,
+)
 
 log = logging.getLogger(__name__)
 
@@ -83,9 +92,15 @@ class Tool(Enum):
     """Which pointer tool is armed."""
 
     SELECT = "select"
+    #: Dedicated read-only page text selection (multi-column aware, never edits).
+    TEXT_SELECT = "text_select"
+    #: Pure hand/pan navigation tool (never selects or edits).
+    HAND = "hand"
     TEXT = "text"
     HIGHLIGHT = "highlight"
     STRIKETHROUGH = "strikethrough"
+    UNDERLINE = "underline"
+    SQUIGGLY = "squiggly"
     #: Edit the words already in the PDF, as opposed to annotating over them.
     PAGE_TEXT = "page_text"
     UNDERLINE = "underline"
@@ -111,6 +126,8 @@ LINE_TOOLS = {Tool.LINE, Tool.ARROW}
 
 
 Tool.STRIKEOUT = Tool.STRIKETHROUGH
+
+_MARKUP_TOOLS = (Tool.HIGHLIGHT, Tool.STRIKETHROUGH, Tool.UNDERLINE, Tool.SQUIGGLY)
 
 
 class Handle(Enum):
@@ -238,6 +255,8 @@ class PdfView(QGraphicsView):
     textCommitted = Signal(int, QRectF, str, float, str, str)
     highlightRequested = Signal(int, list)
     strikethroughRequested = Signal(int, list)
+    underlineRequested = Signal(int, list)
+    squigglyRequested = Signal(int, list)
     #: Escape pressed with no text box open: the window should disarm the active tool.
     toolCleared = Signal()
     #: ``(page, xref)``; ``(-1, -1)`` when the selection is cleared.
@@ -292,6 +311,8 @@ class PdfView(QGraphicsView):
         self._text_page: int | None = None
         self.highlight_color = DEFAULT_HIGHLIGHT_COLOR
         self.strikethrough_color = DEFAULT_STRIKETHROUGH_COLOR
+        self.underline_color = DEFAULT_UNDERLINE_COLOR
+        self.squiggly_color = DEFAULT_SQUIGGLY_COLOR
         self.strikeoutRequested = self.strikethroughRequested
         self._hl_page: int | None = None
         self._hl_start = QPointF()
@@ -303,6 +324,8 @@ class PdfView(QGraphicsView):
         self._text_sel_dragging = False
         self._text_sel_rects: list[QRectF] = []
         self._text_sel_text = ""
+        self._last_dblclick_time = 0.0
+        self._last_dblclick_pos = QPoint()
         #: Colour and width the drawing tools preview with.
         self.draw_color = "#d32f2f"
         self.draw_width = 2.0
@@ -509,6 +532,10 @@ class PdfView(QGraphicsView):
         self.set_zoom(scale, fit_mode="page")
         self.goto_page(item.pno)
 
+    def actual_size(self) -> None:
+        """Reset zoom to 100% (1 PDF point = 1 logical pixel)."""
+        self.set_zoom(1.0, fit_mode="none")
+
     # -- navigation ---------------------------------------------------------
 
     @property
@@ -642,6 +669,32 @@ class PdfView(QGraphicsView):
                 else:
                     y = (preview.top() + preview.bottom()) / 2.0
                     painter.drawLine(QPointF(preview.left(), y), QPointF(preview.right(), y))
+        elif self._tool is Tool.UNDERLINE:
+            pen = QPen(QColor(self.underline_color))
+            pen.setWidthF(1.5)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            for preview in self._hl_rects:
+                y = preview.bottom() - 0.75
+                painter.drawLine(QPointF(preview.left(), y), QPointF(preview.right(), y))
+        elif self._tool is Tool.SQUIGGLY:
+            pen = QPen(QColor(self.squiggly_color))
+            pen.setWidthF(1.25)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            for preview in self._hl_rects:
+                y = preview.bottom() - 1.0
+                path = QPainterPath(QPointF(preview.left(), y))
+                step = 3.0
+                x = preview.left()
+                up = True
+                while x < preview.right():
+                    nx = min(x + step, preview.right())
+                    ny = y - 1.4 if up else y + 1.4
+                    path.lineTo(QPointF(nx, ny))
+                    x = nx
+                    up = not up
+                painter.drawPath(path)
         else:
             # Multiply is what makes the preview read like a marker pen: the paper takes
             # the colour while the text underneath stays legible.
@@ -689,9 +742,9 @@ class PdfView(QGraphicsView):
         # Multiply, like the highlighter: the text under a hit stays readable.
         painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Multiply)
         painter.setPen(Qt.PenStyle.NoPen)
-        wash = QColor(self.colors["accent2"])
+        wash = QColor(self.colors.get("search_hit", self.colors["accent2"]))
         wash.setAlpha(SEARCH_ALPHA)
-        current = QColor(self.colors["accent"])
+        current = QColor(self.colors.get("search_current", "#ff6f00"))
         current.setAlpha(SEARCH_CURRENT_ALPHA)
         for index, rects in hits:
             painter.setBrush(current if index == self._search_current else wash)
@@ -715,22 +768,26 @@ class PdfView(QGraphicsView):
         self._ink_points = []
         if tool is not Tool.SELECT:
             self.clear_selection()
+        if tool not in (Tool.SELECT, Tool.TEXT_SELECT):
             self.clear_text_selection()
         if tool is not Tool.PAGE_TEXT:
             self._set_hover_block(None, None)
         self._tool = tool
-        if tool is Tool.SELECT:
-            # Dragging empty space still pans; presses on a text box are intercepted.
+        if tool in (Tool.SELECT, Tool.HAND):
+            # Dragging empty space pans; in SELECT presses on a box are intercepted.
             self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
             self.viewport().setCursor(Qt.CursorShape.OpenHandCursor)
         else:
             self.setDragMode(QGraphicsView.DragMode.NoDrag)
-            if tool in (Tool.TEXT, Tool.PAGE_TEXT):
-                cursor = Qt.CursorShape.IBeamCursor
-            elif tool is Tool.FORM:
-                cursor = Qt.CursorShape.PointingHandCursor
-            else:
-                cursor = Qt.CursorShape.CrossCursor
+            cursor = (
+                Qt.CursorShape.IBeamCursor
+                if tool in (Tool.TEXT, Tool.PAGE_TEXT, Tool.TEXT_SELECT)
+                else (
+                    Qt.CursorShape.PointingHandCursor
+                    if tool is Tool.FORM
+                    else Qt.CursorShape.CrossCursor
+                )
+            )
             self.viewport().setCursor(cursor)
 
     def page_item_at(self, viewport_pos) -> PageItem | None:
@@ -1411,6 +1468,36 @@ class PdfView(QGraphicsView):
         else:
             self.clear_text_selection()
 
+    def _apply_text_selection(
+        self, pno: int, rects: list, text: str
+    ) -> bool:
+        """Apply a computed page text selection (word, line, or full page)."""
+        prev_page = self._text_sel_page
+        if prev_page is not None and prev_page != pno and 0 <= prev_page < len(self._items):
+            self._items[prev_page].update()
+        if not text or not rects:
+            self.clear_text_selection()
+            return False
+        self._text_sel_dragging = False
+        self._text_sel_page = pno
+        self._text_sel_rects = [QRectF(r.x0, r.y0, r.width, r.height) for r in rects]
+        self._text_sel_text = text
+        if 0 <= pno < len(self._items):
+            self._items[pno].update()
+        self.textSelectionChanged.emit(text)
+        return True
+
+    def select_all_page_text(self, pno: int | None = None) -> bool:
+        """Select every word on ``pno`` (default: current page) in reading order."""
+        if self._doc is None or not self._items:
+            return False
+        target = self._current_page if pno is None else pno
+        if not (0 <= target < len(self._items)):
+            return False
+        self.clear_selection()
+        rects, text = self._doc.all_page_text_selection(target)
+        return self._apply_text_selection(target, rects, text)
+
     # -- highlight & strikethrough tools ------------------------------------
 
     def set_highlight_color(self, color: str) -> None:
@@ -1421,6 +1508,12 @@ class PdfView(QGraphicsView):
 
     def set_strikeout_color(self, color: str) -> None:
         self.strikethrough_color = color
+
+    def set_underline_color(self, color: str) -> None:
+        self.underline_color = color
+
+    def set_squiggly_color(self, color: str) -> None:
+        self.squiggly_color = color
 
     @property
     def strikeout_color(self) -> str:
@@ -1466,9 +1559,9 @@ class PdfView(QGraphicsView):
             if tool is Tool.STRIKETHROUGH:
                 self.strikethroughRequested.emit(pno, rects)
             elif tool is Tool.UNDERLINE:
-                self.markupRequested.emit(pno, "underline", rects)
+                self.underlineRequested.emit(pno, rects)
             elif tool is Tool.SQUIGGLY:
-                self.markupRequested.emit(pno, "squiggly", rects)
+                self.squigglyRequested.emit(pno, rects)
             elif tool is Tool.REDACT:
                 self.redactRequested.emit(pno, rects)
             else:
@@ -1677,6 +1770,41 @@ class PdfView(QGraphicsView):
                 self._hl_rects = []
                 event.accept()
                 return
+        elif self._tool is Tool.HAND:
+            # Pure navigation: never select annotations or text, never edit.
+            super().mousePressEvent(event)
+            return
+        elif self._tool is Tool.TEXT_SELECT:
+            # Dedicated read-only text selection: never touches annotations or editors.
+            self.clear_selection()
+            if item is None or self._doc is None:
+                self.clear_text_selection()
+                event.accept()
+                return
+            page_point = item.mapFromScene(self.mapToScene(position))
+            now = time.monotonic()
+            near_dbl = (
+                now - self._last_dblclick_time <= 0.45
+                and max(
+                    abs(position.x() - self._last_dblclick_pos.x()),
+                    abs(position.y() - self._last_dblclick_pos.y()),
+                )
+                <= 6
+            )
+            if near_dbl:
+                # Triple-click selects the entire reading-order line within its column.
+                self._last_dblclick_time = 0.0
+                rects, text = self._doc.line_selection_at(item.pno, _to_point(page_point))
+                self._apply_text_selection(item.pno, rects, text)
+                event.accept()
+                return
+            self.clear_text_selection()
+            self._text_sel_dragging = True
+            self._text_sel_page = item.pno
+            self._text_sel_start = self._clamp_to_page(item, page_point)
+            self._text_sel_origin = position
+            event.accept()
+            return
         elif self._tool is Tool.SELECT:
             if item is None:
                 self.clear_selection()
@@ -1810,6 +1938,20 @@ class PdfView(QGraphicsView):
         if self._editor is not None:
             super().mouseDoubleClickEvent(event)
             return
+        if self._tool is Tool.TEXT_SELECT and event.button() == Qt.MouseButton.LeftButton:
+            position = event.position().toPoint()
+            item = self.page_item_at(position)
+            if item is not None and self._doc is not None:
+                page_point = item.mapFromScene(self.mapToScene(position))
+                rects, text = self._doc.word_selection_at(item.pno, _to_point(page_point))
+                self._apply_text_selection(item.pno, rects, text)
+                self._last_dblclick_time = time.monotonic()
+                self._last_dblclick_pos = position
+                event.accept()
+                return
+        if self._tool is Tool.HAND:
+            event.accept()
+            return
         if self._tool is Tool.SELECT and event.button() == Qt.MouseButton.LeftButton:
             position = event.position().toPoint()
             item = self.page_item_at(position)
@@ -1938,6 +2080,10 @@ class PdfView(QGraphicsView):
             return
         if event.matches(QKeySequence.StandardKey.Copy) and self.has_text_selection:
             self.copy_selected_text()
+            event.accept()
+            return
+        if event.matches(QKeySequence.StandardKey.SelectAll) and self._tool is Tool.TEXT_SELECT:
+            self.select_all_page_text()
             event.accept()
             return
         if self._selected is not None and not self.text_editor_active:
