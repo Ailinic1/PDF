@@ -149,9 +149,15 @@ def search_page(doc: PdfDocument, pno: int, query: str, match_case: bool) -> lis
         return []
     # Only a page that hits pays for its character boxes.
     _text, boxes = layout(doc.page_raw_text(pno, EXTRACT_FLAGS))
+    rotated = doc.page_rotation(pno) != 0
     matches = []
     for start in starts:
         rects = rects_for(boxes, start, len(needle))
+        if rects and rotated:
+            rects = tuple(
+                (r.x0, r.y0, r.x1, r.y1)
+                for r in (doc.to_display_rect(pno, pymupdf.Rect(*box)) for box in rects)
+            )
         if rects:
             matches.append(Match(pno, rects))
     return matches

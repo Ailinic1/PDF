@@ -152,7 +152,13 @@ class DeleteFreeText:
     def undo(self) -> None:
         snap = self.snapshot
         self.ref.xref = self.doc.add_freetext(
-            self.ref.pno, snap.rect, snap.text, snap.fontsize, snap.color, snap.fontname
+            self.ref.pno,
+            snap.rect,
+            snap.text,
+            snap.fontsize,
+            snap.color,
+            snap.fontname,
+            rotate=snap.rotation,
         )
 
 
@@ -393,6 +399,23 @@ class DocumentEdit:
             # Taken lazily: most edits are never undone, and this halves their cost.
             self.after = self.doc.snapshot()
         self.doc.restore(self.before)
+
+
+@dataclass
+class RotatePage:
+    """Rotate one page to a new clockwise angle (a multiple of 90 degrees)."""
+
+    doc: "PdfDocument"
+    pno: int
+    before: int
+    after: int
+    label: str = "Rotate page"
+
+    def do(self) -> None:
+        self.doc.set_page_rotation(self.pno, self.after)
+
+    def undo(self) -> None:
+        self.doc.set_page_rotation(self.pno, self.before)
 
 
 class UndoStack(QObject):

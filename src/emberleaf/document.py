@@ -87,6 +87,7 @@ class TextAnnot:
     fontsize: float
     fontname: str
     color: tuple[float, float, float]
+    rotation: int = 0
 
     @property
     def font_label(self) -> str:
@@ -357,13 +358,63 @@ class PdfDocument:
         with self.lock:
             return [(p.rect.width, p.rect.height) for p in self.doc]
 
-    def page_geometry(self) -> list[tuple[float, float, tuple[float, ...]]]:
-        """For every page: its unrotated width and height, and its rotation matrix.
+    def page_rotation(self, pno: int) -> int:
+        """Clockwise rotation of ``pno`` in degrees (0, 90, 180 or 270)."""
+        with self.lock:
+            return int(self.doc[pno].rotation) % 360
 
-        The canvas lays each page out in the unrotated coordinates every annotation,
-        word box and content stream uses, and turns it for display with the matrix, so
-        a click on a turned page lands on the right spot without any conversion.
-        """
+    def set_page_rotation(self, pno: int, angle: int) -> int:
+        """Set the clockwise rotation of ``pno`` to a multiple of 90 degrees."""
+        normalised = int(angle) % 360
+        if normalised not in (0, 90, 180, 270):
+            raise ValueError(f"Page rotation must be a multiple of 90, got {angle}")
+        with self.lock:
+            page = self.doc[pno]
+            if int(page.rotation) % 360 != normalised:
+                page.set_rotation(normalised)
+                self._touch(pno)
+            return int(page.rotation) % 360
+
+    def rotate_page(self, pno: int, delta: int) -> int:
+        """Rotate ``pno`` by ``delta`` degrees clockwise (negative = counterclockwise)."""
+        with self.lock:
+            current = int(self.doc[pno].rotation) % 360
+            return self.set_page_rotation(pno, (current + delta) % 360)
+
+    def to_display_rect(self, pno: int, rect: "pymupdf.Rect") -> "pymupdf.Rect":
+        """Convert an unrotated page-space rectangle into rotated display space."""
+        with self.lock:
+            page = self.doc[pno]
+            if int(page.rotation) % 360 == 0:
+                return pymupdf.Rect(rect)
+            return pymupdf.Rect(rect) * page.rotation_matrix
+
+    def to_page_rect(self, pno: int, rect: "pymupdf.Rect") -> "pymupdf.Rect":
+        """Convert a rotated display-space rectangle into unrotated page space."""
+        with self.lock:
+            page = self.doc[pno]
+            if int(page.rotation) % 360 == 0:
+                return pymupdf.Rect(rect)
+            return pymupdf.Rect(rect) * page.derotation_matrix
+
+    def to_display_point(self, pno: int, point: "pymupdf.Point") -> "pymupdf.Point":
+        """Convert an unrotated page-space point into rotated display space."""
+        with self.lock:
+            page = self.doc[pno]
+            if int(page.rotation) % 360 == 0:
+                return pymupdf.Point(point)
+            return pymupdf.Point(point) * page.rotation_matrix
+
+    def to_page_point(self, pno: int, point: "pymupdf.Point") -> "pymupdf.Point":
+        """Convert a rotated display-space point into unrotated page space."""
+        with self.lock:
+            page = self.doc[pno]
+            if int(page.rotation) % 360 == 0:
+                return pymupdf.Point(point)
+            return pymupdf.Point(point) * page.derotation_matrix
+
+    def page_geometry(self) -> list[tuple[float, float, tuple[float, ...]]]:
+        """For every page: its unrotated width and height, and its rotation matrix."""
         with self.lock:
             found = []
             for page in self.doc:
@@ -377,15 +428,10 @@ class PdfDocument:
             return self.doc[pno].rotation
 
     def render(self, pno: int, zoom: float) -> tuple[bytes, int, int, int]:
-        """Rasterise a page, returning ``(samples, width, height, stride)`` RGB888.
-
-        The bitmap is of the page *unrotated*; the canvas turns it (see
-        :meth:`page_geometry`).
-        """
+        """Rasterise a page, returning ``(samples, width, height, stride)`` RGB888."""
+        matrix = pymupdf.Matrix(zoom, zoom)
         with self.lock:
-            page = self.doc[pno]
-            matrix = page.derotation_matrix * pymupdf.Matrix(zoom, zoom)
-            pix = page.get_pixmap(matrix=matrix, alpha=False, annots=True)
+            pix = self.doc[pno].get_pixmap(matrix=matrix, alpha=False, annots=True)
         return pix.samples, pix.width, pix.height, pix.stride
 
     def render_thumbnail(self, pno: int, longest: int) -> tuple[bytes, int, int, int]:
@@ -429,10 +475,21 @@ class PdfDocument:
     def words(self, pno: int) -> list[tuple]:
         """Cached ``get_text("words")`` output in reading order for one page.
 
+        Coordinates are returned in rotated display space (matching ``page_rect``).
         The order goes down one column before starting the next (see
         :mod:`emberleaf.reading`), so a drag inside one column stays in it.
         """
-        return self.reading(pno).words
+        raw = self.reading(pno).words
+        with self.lock:
+            page = self.doc[pno]
+            if int(page.rotation) % 360 == 0:
+                return raw
+            matrix = page.rotation_matrix
+        rotated: list[tuple] = []
+        for x0, y0, x1, y1, *rest in raw:
+            rect = pymupdf.Rect(x0, y0, x1, y1) * matrix
+            rotated.append((rect.x0, rect.y0, rect.x1, rect.y1, *rest))
+        return rotated
 
     def reading(self, pno: int) -> Reading:
         """A page's words in reading order and the boxes of its columns, cached."""
@@ -482,37 +539,68 @@ class PdfDocument:
                 spans[-1] = LineSpan(previous.rect | rect, f"{previous.text} {word}")
         return spans
 
+    def has_text_near(self, pno: int, point: "pymupdf.Point") -> bool:
+        """Whether ``point`` (in display space) snaps to a word on ``pno``."""
+        reading = self.reading(pno)
+        if not reading.words:
+            return False
+        u_point = self.to_page_point(pno, point)
+        return _nearest_word(reading.words, u_point, reading.columns, reading.upright) is not None
+
+    def snap_selection_with_text(
+        self, pno: int, start: "pymupdf.Point", end: "pymupdf.Point"
+    ) -> tuple[list["pymupdf.Rect"], str]:
+        """Text-selection rectangles and reading-order text between two display-space points.
+
+        Uses the same layout-aware word snapping as :meth:`snap_selection`, joining
+        words on the same line with spaces and separate lines with newlines.
+        """
+        reading = self.reading(pno)
+        words = reading.words
+        if not words:
+            return [], ""
+        u_start = self.to_page_point(pno, start)
+        u_end = self.to_page_point(pno, end)
+        first = _nearest_word(words, u_start, reading.columns, reading.upright)
+        last = _nearest_word(words, u_end, reading.columns, reading.upright)
+        if first is None or last is None:
+            return [], ""
+        low, high = sorted((first, last))
+        selected = words[low : high + 1]
+
+        rects: list["pymupdf.Rect"] = []
+        lines: list[list[str]] = []
+        current_key: tuple[int, int] | None = None
+        for x0, y0, x1, y1, word, block, line, _wno in selected:
+            key = (block, line)
+            rect = pymupdf.Rect(x0, y0, x1, y1)
+            if key != current_key:
+                rects.append(rect)
+                lines.append([word])
+                current_key = key
+            else:
+                rects[-1] = rects[-1] | rect
+                lines[-1].append(word)
+        text = "\n".join(" ".join(line_words) for line_words in lines)
+        with self.lock:
+            page = self.doc[pno]
+            if int(page.rotation) % 360 == 0:
+                return rects, text
+            matrix = page.rotation_matrix
+        return [rect * matrix for rect in rects], text
+
     def snap_selection(
         self, pno: int, start: "pymupdf.Point", end: "pymupdf.Point"
     ) -> list["pymupdf.Rect"]:
         """Text-selection rectangles between two points, snapped to real text.
 
-        Finds the word nearest each endpoint, takes every word in between in reading
-        order, then merges them per line. Returns ``[]`` when the page has no text
-        near the drag (scanned pages); callers fall back to a plain rectangle.
+        ``start`` and ``end`` are in display space, and the returned rectangles are in
+        display space too. Finds the word nearest each endpoint, takes every word in
+        between in reading order, then merges them per line. Returns ``[]`` when the
+        page has no text near the drag (scanned pages); callers fall back to a plain
+        rectangle.
         """
-        reading = self.reading(pno)
-        words = reading.words
-        if not words:
-            return []
-        first = _nearest_word(words, start, reading.columns, reading.upright)
-        last = _nearest_word(words, end, reading.columns, reading.upright)
-        if first is None or last is None:
-            return []
-        low, high = sorted((first, last))
-        selected = words[low : high + 1]
-
-        rects: list["pymupdf.Rect"] = []
-        current_key: tuple[int, int] | None = None
-        for x0, y0, x1, y1, _word, block, line, _wno in selected:
-            key = (block, line)
-            rect = pymupdf.Rect(x0, y0, x1, y1)
-            if key != current_key:
-                rects.append(rect)
-                current_key = key
-            else:
-                rects[-1] = rects[-1] | rect
-        return rects
+        return self.snap_selection_with_text(pno, start, end)[0]
 
     # -- annotations --------------------------------------------------------
 
@@ -525,21 +613,30 @@ class PdfDocument:
         color: tuple[float, float, float],
         fontname: str = "helv",
         fill: tuple[float, float, float] | None = None,
+        rotate: int | None = None,
     ) -> int:
-        """Insert a real FreeText annotation and return its xref."""
+        """Insert a real FreeText annotation (``rect`` in display space) and return its xref."""
         with self.lock:
             page = self.doc[pno]
+            page_rot = int(page.rotation) % 360
+            annot_rot = page_rot if rotate is None else int(rotate) % 360
+            page_rect = (
+                pymupdf.Rect(rect) * page.derotation_matrix
+                if page_rot
+                else pymupdf.Rect(rect)
+            )
             annot = page.add_freetext_annot(
-                rect,
+                page_rect,
                 text,
                 fontsize=fontsize,
                 fontname=fontname,
                 text_color=color,
                 fill_color=fill,
                 border_width=0,
+                rotate=annot_rot,
             )
             annot.set_info(title="Emberleaf")
-            annot.update()
+            annot.update(rotate=annot_rot)
             self._touch(pno)
             return annot.xref
 
@@ -549,10 +646,15 @@ class PdfDocument:
         rects: list["pymupdf.Rect"],
         color: tuple[float, float, float],
     ) -> int:
-        """Insert a real Highlight annotation covering ``rects``; return its xref."""
-        quads = [pymupdf.Rect(r).quad for r in rects]
+        """Insert a real Highlight annotation covering ``rects`` (display space); return its xref."""
         with self.lock:
             page = self.doc[pno]
+            page_rot = int(page.rotation) % 360
+            dm = page.derotation_matrix
+            quads = [
+                (pymupdf.Rect(r) * dm).quad if page_rot else pymupdf.Rect(r).quad
+                for r in rects
+            ]
             annot = page.add_highlight_annot(quads=quads)
             annot.set_colors(stroke=color)
             annot.set_info(title="Emberleaf")
@@ -566,10 +668,15 @@ class PdfDocument:
         rects: list["pymupdf.Rect"],
         color: tuple[float, float, float],
     ) -> int:
-        """Insert a real StrikeOut annotation covering ``rects``; return its xref."""
-        quads = [pymupdf.Rect(r).quad for r in rects]
+        """Insert a real StrikeOut annotation covering ``rects`` (display space); return its xref."""
         with self.lock:
             page = self.doc[pno]
+            page_rot = int(page.rotation) % 360
+            dm = page.derotation_matrix
+            quads = [
+                (pymupdf.Rect(r) * dm).quad if page_rot else pymupdf.Rect(r).quad
+                for r in rects
+            ]
             annot = page.add_strikeout_annot(quads=quads)
             annot.set_colors(stroke=color)
             annot.set_info(title="Emberleaf")
@@ -628,20 +735,25 @@ class PdfDocument:
         found: list[TextAnnot] = []
         with self.lock:
             page = self.doc[pno]  # keep the page alive: annots are bound to it
+            page_rot = int(page.rotation) % 360
+            rm = page.rotation_matrix
             for annot in page.annots():
                 if annot.type[1] != "FreeText":
                     continue
                 da = self.doc.xref_get_key(annot.xref, "DA")
                 fontname, fontsize, color = parse_da(da[1] if da and da[0] == "string" else "")
+                rect = pymupdf.Rect(annot.rect) * rm if page_rot else pymupdf.Rect(annot.rect)
+                annot_rot = annot.rotation if annot.rotation in (0, 90, 180, 270) else 0
                 found.append(
                     TextAnnot(
                         xref=annot.xref,
                         pno=pno,
-                        rect=pymupdf.Rect(annot.rect),
+                        rect=rect,
                         text=annot.info.get("content", ""),
                         fontsize=fontsize,
                         fontname=fontname,
                         color=color,
+                        rotation=annot_rot,
                     )
                 )
         self._text_annots[pno] = found
@@ -665,17 +777,22 @@ class PdfDocument:
         found: list[MarkupAnnot] = []
         with self.lock:
             page = self.doc[pno]  # keep the page alive: annots are bound to it
+            page_rot = int(page.rotation) % 360
+            rm = page.rotation_matrix
             for annot in page.annots():
                 kind = annot.type[1]
                 if kind not in MARKUP_KINDS:
                     continue
+                rect = pymupdf.Rect(annot.rect) * rm if page_rot else pymupdf.Rect(annot.rect)
+                raw_rects = _markup_rects(annot)
+                rects = tuple(r * rm for r in raw_rects) if page_rot else raw_rects
                 found.append(
                     MarkupAnnot(
                         xref=annot.xref,
                         pno=pno,
                         kind=kind,
-                        rect=pymupdf.Rect(annot.rect),
-                        rects=_markup_rects(annot),
+                        rect=rect,
+                        rects=rects,
                         color=_stroke_rgb(annot.colors, kind),
                     )
                 )
@@ -740,10 +857,18 @@ class PdfDocument:
             target = next((a for a in page.annots() if a.xref == xref), None)
             if target is None:
                 return False
-            target.set_rect(new_rect)
+            page_rot = int(page.rotation) % 360
+            page_rect = new_rect * page.derotation_matrix if page_rot else new_rect
+            target.set_rect(page_rect)
             if text is not None:
                 target.set_info(content=new_text)
-            target.update(fontsize=new_size, fontname=new_font, text_color=new_color)
+            annot_rot = target.rotation if target.rotation in (0, 90, 180, 270) else 0
+            target.update(
+                fontsize=new_size,
+                fontname=new_font,
+                text_color=new_color,
+                rotate=annot_rot,
+            )
             self._touch(pno)
         return True
 
@@ -850,9 +975,14 @@ class PdfDocument:
         color: tuple[float, float, float],
     ) -> int:
         """Underline or squiggly-underline text: ``kind`` is ``underline`` or ``squiggly``."""
-        quads = [pymupdf.Rect(r).quad for r in rects]
         with self.lock:
             page = self.doc[pno]
+            page_rot = int(page.rotation) % 360
+            dm = page.derotation_matrix
+            quads = [
+                (pymupdf.Rect(r) * dm).quad if page_rot else pymupdf.Rect(r).quad
+                for r in rects
+            ]
             if kind == "squiggly":
                 annot = page.add_squiggly_annot(quads=quads)
             elif kind == "underline":
@@ -883,6 +1013,8 @@ class PdfDocument:
             inner = pymupdf.Rect(inner.x0 + half, inner.y0 + half, inner.x1 - half, inner.y1 - half)
         with self.lock:
             page = self.doc[pno]
+            if int(page.rotation) % 360:
+                inner = inner * page.derotation_matrix
             if kind == "ellipse":
                 annot = page.add_circle_annot(inner)
             elif kind == "rect":
@@ -906,7 +1038,11 @@ class PdfDocument:
         """A straight line, with an open arrowhead at ``end`` when ``arrow`` is set."""
         with self.lock:
             page = self.doc[pno]
-            annot = page.add_line_annot(pymupdf.Point(start), pymupdf.Point(end))
+            p1, p2 = pymupdf.Point(start), pymupdf.Point(end)
+            if int(page.rotation) % 360:
+                dm = page.derotation_matrix
+                p1, p2 = p1 * dm, p2 * dm
+            annot = page.add_line_annot(p1, p2)
             annot.set_colors(stroke=color, fill=color if arrow else None)
             annot.set_border(width=max(0.25, float(width)))
             if arrow:
@@ -927,6 +1063,12 @@ class PdfDocument:
             raise ValueError("an ink annotation needs a stroke of at least two points")
         with self.lock:
             page = self.doc[pno]
+            if int(page.rotation) % 360:
+                dm = page.derotation_matrix
+                usable = [
+                    [((p := pymupdf.Point(x, y) * dm).x), p.y) for x, y in stroke]
+                    for stroke in usable
+                ]
             annot = page.add_ink_annot(usable)
             annot.set_colors(stroke=color)
             annot.set_border(width=max(0.25, float(width)))
@@ -942,7 +1084,10 @@ class PdfDocument:
         """A sticky note: an icon on the page whose text opens in a pop-up."""
         with self.lock:
             page = self.doc[pno]
-            annot = page.add_text_annot(pymupdf.Point(point), text, icon="Note")
+            pt = pymupdf.Point(point)
+            if int(page.rotation) % 360:
+                pt = pt * page.derotation_matrix
+            annot = page.add_text_annot(pt, text, icon="Note")
             annot.set_colors(stroke=color)
             return self._finish(pno, annot)
 
@@ -954,7 +1099,10 @@ class PdfDocument:
         """
         with self.lock:
             page = self.doc[pno]
-            annot = page.add_stamp_annot(pymupdf.Rect(rect), stamp=stamp)
+            target = pymupdf.Rect(rect)
+            if int(page.rotation) % 360:
+                target = target * page.derotation_matrix
+            annot = page.add_stamp_annot(target, stamp=stamp)
             annot.set_info(title="Emberleaf")
             self._touch(pno)
             return annot.xref
@@ -967,6 +1115,8 @@ class PdfDocument:
             if annot is None:
                 return False
             target = pymupdf.Rect(rect)
+            if int(page.rotation) % 360:
+                target = target * page.derotation_matrix
             if annot.type[1] in ("Square", "Circle"):
                 # Their rectangle includes half the border, which regenerating the
                 # appearance adds back on: take it off first, or every move would

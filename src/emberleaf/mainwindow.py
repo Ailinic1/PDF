@@ -35,6 +35,7 @@ from .commands import (
     DeleteFreeText,
     DeleteMarkup,
     ReplacePageText,
+    RotatePage,
     UndoStack,
     UpdateFreeText,
     UpdateMarkup,
@@ -193,6 +194,7 @@ class MainWindow(QMainWindow):
         view.strikethroughRequested.connect(active(tab, self._on_strikethrough_requested))
         view.toolCleared.connect(active(tab, self.clear_tool))
         view.selectionChanged.connect(active(tab, self._on_selection_changed))
+        view.textSelectionChanged.connect(active(tab, self._on_text_selection_changed))
         view.annotGeometryChanged.connect(active(tab, self._on_annot_geometry_changed))
         view.annotTextChanged.connect(
             lambda pno, xref, text, target=tab: self._on_annot_text_changed(
@@ -293,9 +295,15 @@ class MainWindow(QMainWindow):
         self.act_select.setChecked(True)
         self.act_select.setShortcut(QKeySequence("S"))
         self.act_select.setToolTip(
-            "Select tool: click a text box, highlight or strikethrough to select it (S)"
+            "Select tool: drag across text to select it, or click a text box, highlight or strikethrough (S)"
         )
         self.act_select.toggled.connect(self._on_tool_toggled)
+
+        self.act_copy = QAction("Copy", self)
+        self.act_copy.setShortcut(QKeySequence.StandardKey.Copy)
+        self.act_copy.setToolTip("Copy selected text to clipboard (Ctrl+C)")
+        self.act_copy.triggered.connect(self.copy_selection)
+        self.act_copy.setEnabled(False)
 
         self.act_delete = QAction("Delete", self)
         self.act_delete.setToolTip("Delete the selected annotation (Del)")
@@ -372,6 +380,26 @@ class MainWindow(QMainWindow):
         self.act_fit_page.setShortcut(QKeySequence("Ctrl+2"))
         self.act_fit_page.triggered.connect(self._forward("fit_page"))
         self.addAction(self.act_fit_page)
+
+        self.act_rotate_left = QAction("Rotate left", self)
+        self.act_rotate_left.setShortcuts(
+            [QKeySequence("Ctrl+Shift+R"), QKeySequence("Ctrl+[")]
+        )
+        self.act_rotate_left.setToolTip(
+            "Rotate current page counterclockwise (Ctrl+Shift+R)"
+        )
+        self.act_rotate_left.triggered.connect(self.rotate_counterclockwise)
+        self.addAction(self.act_rotate_left)
+        self.act_rotate_ccw = self.act_rotate_left
+
+        self.act_rotate_right = QAction("Rotate right", self)
+        self.act_rotate_right.setShortcuts(
+            [QKeySequence("Ctrl+R"), QKeySequence("Ctrl+]")]
+        )
+        self.act_rotate_right.setToolTip("Rotate current page clockwise (Ctrl+R)")
+        self.act_rotate_right.triggered.connect(self.rotate_clockwise)
+        self.addAction(self.act_rotate_right)
+        self.act_rotate_cw = self.act_rotate_right
 
         self.act_prev = QAction("Prev", self)
         self.act_prev.setToolTip("Previous page (Ctrl+Left)")
@@ -501,6 +529,9 @@ class MainWindow(QMainWindow):
         bar.addAction(self.act_zoom_in)
         bar.addAction(self.act_fit_width)
         bar.addSeparator()
+        bar.addAction(self.act_rotate_left)
+        bar.addAction(self.act_rotate_right)
+        bar.addSeparator()
         bar.addAction(self.act_prev)
 
         self.page_spin = QSpinBox(self)
@@ -591,6 +622,7 @@ class MainWindow(QMainWindow):
         self.strikeout_color_button = self.strikethrough_color_button
 
         bar.addSeparator()
+        bar.addAction(self.act_copy)
         bar.addAction(self.act_edit_box)
         bar.addAction(self.act_delete)
 
@@ -767,6 +799,7 @@ class MainWindow(QMainWindow):
         self.suite.on_tab_changed(tab)
         if tab is None or tab.doc is None:
             self.chapters.clear()
+            self.act_copy.setEnabled(False)
             self.act_delete.setEnabled(False)
             self.act_edit_box.setEnabled(False)
             self.status_file.setText("No document")
@@ -805,6 +838,9 @@ class MainWindow(QMainWindow):
             self._on_selection_changed(selected.pno, selected.xref)
         else:
             self._on_selection_changed(-1, -1)
+        self.act_copy.setEnabled(
+            tab.view.has_text_selection and not tab.view.text_editor_active
+        )
         self._on_zoom_changed(tab.view.zoom)
         self.status_file.setText(str(tab.doc.path or tab.doc.display_name))
         self.status_right.setText("")
@@ -1404,6 +1440,31 @@ class MainWindow(QMainWindow):
         lines = "line" if len(boxes) == 1 else "lines"
         self.status_right.setText(f"Struck through {len(boxes)} {lines} on page {pno + 1}")
 
+    @Slot()
+    def copy_selection(self) -> None:
+        """Copy the selected page text (or focused input text) to the clipboard."""
+        focus = QApplication.focusWidget()
+        if focus is not None and focus is not self.view and hasattr(focus, "copy"):
+            focus.copy()
+            return
+        view = self.view
+        if view is None:
+            return
+        if view.copy_selected_text():
+            self.status_right.setText("Copied text to clipboard")
+
+    @Slot(str)
+    def _on_text_selection_changed(self, text: str) -> None:
+        has_text = bool(text)
+        view = self.view
+        self.act_copy.setEnabled(
+            has_text and view is not None and not view.text_editor_active
+        )
+        if has_text:
+            self.status_right.setText("Text selected - press Ctrl+C to copy, Esc to clear")
+        elif self.status_right.text().startswith(("Text selected", "Copied text")):
+            self.status_right.setText("")
+
     @Slot(int, int)
     def _on_selection_changed(self, pno: int, xref: int) -> None:
         """Mirror the selected annotation's styling into the annotation toolbar."""
@@ -1620,6 +1681,30 @@ class MainWindow(QMainWindow):
         if stack is not None:
             stack.redo()
 
+    def rotate_current_page(self, delta: int) -> None:
+        """Rotate the current page by ``delta`` degrees clockwise."""
+        if self.doc is None or self.view is None or self.undo_stack is None:
+            return
+        self.view.put_down_text()
+        pno = self.view.current_page
+        before = self.doc.page_rotation(pno)
+        after = (before + delta) % 360
+        if after == before:
+            return
+        label = "Rotate page right" if delta > 0 else "Rotate page left"
+        self.undo_stack.push(
+            RotatePage(doc=self.doc, pno=pno, before=before, after=after, label=label)
+        )
+        self.status_right.setText(f"Page {pno + 1} rotated to {after}\u00b0")
+
+    @Slot()
+    def rotate_clockwise(self) -> None:
+        self.rotate_current_page(90)
+
+    @Slot()
+    def rotate_counterclockwise(self) -> None:
+        self.rotate_current_page(-90)
+
     @Slot()
     def _update_undo_actions(self) -> None:
         stack = self.undo_stack
@@ -1796,6 +1881,9 @@ class MainWindow(QMainWindow):
         self.act_text.setEnabled(has_doc)
         self.act_edit_text.setEnabled(has_doc)
         self.act_highlight.setEnabled(has_doc)
+        self.act_copy.setEnabled(
+            view is not None and view.has_text_selection and not view.text_editor_active
+        )
         self.highlight_color_button.setEnabled(has_doc)
         self.act_strikethrough.setEnabled(has_doc)
         self.strikethrough_color_button.setEnabled(has_doc)
@@ -1808,6 +1896,8 @@ class MainWindow(QMainWindow):
             self.act_zoom_out,
             self.act_fit_width,
             self.act_fit_page,
+            self.act_rotate_left,
+            self.act_rotate_right,
             self.act_prev,
             self.act_next,
         ):

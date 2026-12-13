@@ -188,8 +188,8 @@ class EditingSuite(QObject):
         self.act_print = a("Print...", self.print_document, "", "Print the document (Ctrl+P)")
         self.act_properties = a("Document properties...", self.edit_metadata)
         # Pages
-        self.act_rotate_right = a("Rotate right", lambda: self.rotate(90), "Ctrl+R", "Turn the page clockwise (Ctrl+R)")
-        self.act_rotate_left = a("Rotate left", lambda: self.rotate(-90), "Ctrl+Shift+R", "Turn the page counter-clockwise (Ctrl+Shift+R)")
+        self.act_rotate_right = a("Rotate right", lambda: self.rotate(90), "", "Turn the page clockwise (Ctrl+R)")
+        self.act_rotate_left = a("Rotate left", lambda: self.rotate(-90), "", "Turn the page counter-clockwise (Ctrl+Shift+R)")
         self.act_rotate_dialog = a("Rotate pages...", self.rotate_dialog)
         self.act_delete_pages = a("Delete pages...", self.delete_pages_dialog)
         self.act_duplicate = a("Duplicate page", lambda: self.duplicate_pages(self.chosen_pages()))
