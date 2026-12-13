@@ -3216,7 +3216,11 @@ class MainWindow(QMainWindow):
         if not qcol.isValid():
             return False
         hex_color = qcol.name()
-        annot = self.doc.find_annot(pno, xref)
+        annot = (
+            self.doc.find_text_annot(pno, xref)
+            or self.doc.find_redact_annot(pno, xref)
+            or self.doc.find_markup_annot(pno, xref)
+        )
         if annot is None:
             return False
         rgb = to_pdf_rgb(hex_color)

@@ -27,13 +27,14 @@ def emberleaf(*args: str, stdin: str | None = None) -> subprocess.CompletedProce
     # No display, and no GUI should ever be started by a tool command.
     env.pop("DISPLAY", None)
     env.pop("WAYLAND_DISPLAY", None)
+    kwargs = {"input": stdin} if stdin is not None else {"stdin": subprocess.DEVNULL}
     return subprocess.run(
         [sys.executable, "-m", "emberleaf", *args],
         capture_output=True,
         text=True,
         env=env,
-        input=stdin,
         timeout=120,
+        **kwargs,
     )
 
 

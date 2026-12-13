@@ -173,8 +173,6 @@ class Tool(Enum):
     REDACT = "redact"
     #: Edit the words already in the PDF, as opposed to annotating over them.
     PAGE_TEXT = "page_text"
-    UNDERLINE = "underline"
-    SQUIGGLY = "squiggly"
     RECT = "rect"
     ELLIPSE = "ellipse"
     LINE = "line"
@@ -183,7 +181,6 @@ class Tool(Enum):
     NOTE = "note"
     STAMP = "stamp"
     IMAGE = "image"
-    REDACT = "redact"
     FORM = "form"
 
 
@@ -2967,7 +2964,7 @@ class PdfView(QGraphicsView):
         ):
             annot = self._selected
         else:
-            annot = self._doc.annot_at(item.pno, _to_point(page_point))
+            annot = self._pick(item.pno, page_point)
         if annot is not None:
             return CanvasContext(
                 kind="annotation",

@@ -310,6 +310,25 @@ class DocumentMetadata:
     keywords: str = ""
 
 
+class _MetadataProxy(dict):
+    """Dict-like metadata view that is also callable to return :class:`DocumentMetadata`."""
+
+    def __init__(self, raw: dict[str, str], structured: DocumentMetadata):
+        super().__init__(raw)
+        self._structured = structured
+
+    def __call__(self) -> DocumentMetadata:
+        return self._structured
+
+    def __getattr__(self, name: str):
+        return getattr(self._structured, name)
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, DocumentMetadata):
+            return self._structured == other
+        return super().__eq__(other)
+
+
 @dataclass(frozen=True)
 class DocumentProperties:
     """Technical file details and editable metadata for an open PDF."""
@@ -561,17 +580,6 @@ class PdfDocument:
         """(width, height) in points for every page, in one locked pass."""
         with self.lock:
             return [(p.rect.width, p.rect.height) for p in self.doc]
-
-    def metadata(self) -> DocumentMetadata:
-        """Read the editable metadata fields from the PDF Info dictionary."""
-        with self.lock:
-            raw = self.doc.metadata or {}
-            return DocumentMetadata(
-                title=str(raw.get("title") or ""),
-                author=str(raw.get("author") or ""),
-                subject=str(raw.get("subject") or ""),
-                keywords=str(raw.get("keywords") or ""),
-            )
 
     def set_metadata(
         self,
@@ -1981,7 +1989,7 @@ class PdfDocument:
             if int(page.rotation) % 360:
                 dm = page.derotation_matrix
                 usable = [
-                    [((p := pymupdf.Point(x, y) * dm).x), p.y) for x, y in stroke]
+                    [((p := pymupdf.Point(x, y) * dm).x, p.y) for x, y in stroke]
                     for stroke in usable
                 ]
             annot = page.add_ink_annot(usable)
@@ -2185,9 +2193,16 @@ class PdfDocument:
         return result
 
     @property
-    def metadata(self) -> dict[str, str]:
+    def metadata(self) -> _MetadataProxy:
         with self.lock:
-            return ops.get_metadata(self.doc)
+            raw = self.doc.metadata or {}
+            structured = DocumentMetadata(
+                title=str(raw.get("title") or ""),
+                author=str(raw.get("author") or ""),
+                subject=str(raw.get("subject") or ""),
+                keywords=str(raw.get("keywords") or ""),
+            )
+            return _MetadataProxy(ops.get_metadata(self.doc), structured)
 
     @property
     def is_encrypted(self) -> bool:
