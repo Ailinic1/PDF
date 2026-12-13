@@ -21,8 +21,10 @@ non-interactively.
   never flash blank while zooming.
 - **The vertical scrollbar is always visible.** Otherwise fit-width oscillates as the
   scrollbar appears and disappears.
-- **`needs_pass` documents are refused** with a clear message rather than prompting for
-  a password; decryption is out of scope for a lightweight build.
+- **`needs_pass` documents prompt for a password** via a modal dialog that authenticates
+  through PyMuPDF, retries inline on wrong input, and cancels cleanly. Saving keeps the
+  existing encryption intact (`PDF_ENCRYPT_KEEP`) on both incremental saves and full
+  rewrites, and passwords are never persisted to SQLite.
 
 ## Remembering where you left off
 

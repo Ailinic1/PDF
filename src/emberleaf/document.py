@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import os
 import re
 import threading
+import urllib.parse
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -75,6 +77,30 @@ _LEVEL = 0.1
 #: PDF annotation subtypes Emberleaf handles as text-markup annotations.
 MARKUP_KINDS = ("Highlight", "StrikeOut", "Underline", "Squiggly")
 
+#: Allowed URI schemes for external PDF hyperlinks opened via the desktop handler.
+ALLOWED_LINK_SCHEMES = ("http", "https", "mailto", "ftp")
+
+
+@dataclass(frozen=True)
+class PdfLink:
+    """A clickable hyperlink annotation on a PDF page, in rotated display space."""
+
+    pno: int
+    rect: "pymupdf.Rect"
+    kind: str  # "internal" or "external"
+    target_page: int | None = None
+    target_y: float | None = None
+    uri: str | None = None
+
+    @property
+    def preview_text(self) -> str:
+        """Human-readable link target preview shown on hover."""
+        if self.kind == "internal" and self.target_page is not None:
+            return f"Go to page {self.target_page + 1}"
+        if self.kind == "external" and self.uri:
+            return self.uri
+        return ""
+
 
 @dataclass(frozen=True)
 class TextAnnot:
@@ -96,7 +122,7 @@ class TextAnnot:
 
 @dataclass(frozen=True)
 class MarkupAnnot:
-    """A Highlight or StrikeOut annotation, as Emberleaf's canvas needs to know it."""
+    """A text-markup annotation (Highlight, StrikeOut, Underline or Squiggly)."""
 
     xref: int
     pno: int
@@ -104,6 +130,7 @@ class MarkupAnnot:
     rect: "pymupdf.Rect"
     rects: tuple["pymupdf.Rect", ...]
     color: tuple[float, float, float]
+    content: str = ""
 
 
 @dataclass(frozen=True)
@@ -208,6 +235,92 @@ def _clear_field_value(doc, widget) -> None:
     doc.xref_set_key(xref, "V", "()")
 
 
+@dataclass(frozen=True)
+class DocumentMetadata:
+    """Editable PDF document metadata fields."""
+
+    title: str = ""
+    author: str = ""
+    subject: str = ""
+    keywords: str = ""
+
+
+@dataclass(frozen=True)
+class DocumentProperties:
+    """Technical file details and editable metadata for an open PDF."""
+
+    filename: str
+    path: Path | None
+    page_count: int
+    page_size_label: str
+    pdf_version: str
+    file_size: int | None
+    file_size_label: str
+    metadata: DocumentMetadata
+
+
+#: Keys PyMuPDF's ``Document.set_metadata`` accepts for the PDF Info dictionary.
+_WRITABLE_METADATA_KEYS = (
+    "title",
+    "author",
+    "subject",
+    "keywords",
+    "creator",
+    "producer",
+    "creationDate",
+    "modDate",
+    "trapped",
+)
+
+#: Standard paper sizes in points ``(short_side, long_side, name)``.
+_STANDARD_PAPER_SIZES: tuple[tuple[float, float, str], ...] = (
+    (612.0, 792.0, "Letter"),
+    (612.0, 1008.0, "Legal"),
+    (792.0, 1224.0, "Tabloid"),
+    (595.0, 842.0, "A4"),
+    (420.0, 595.0, "A5"),
+    (842.0, 1191.0, "A3"),
+    (499.0, 709.0, "B5"),
+)
+
+
+def format_file_size(size_bytes: int | None) -> str:
+    """Format a byte count as a readable size string."""
+    if size_bytes is None:
+        return "Not saved"
+    if size_bytes < 1024:
+        return f"{size_bytes} B"
+    if size_bytes < 1024 * 1024:
+        return f"{size_bytes / 1024:.1f} KB ({size_bytes:,} bytes)"
+    if size_bytes < 1024**3:
+        return f"{size_bytes / (1024 * 1024):.2f} MB ({size_bytes:,} bytes)"
+    return f"{size_bytes / (1024**3):.2f} GB ({size_bytes:,} bytes)"
+
+
+def _match_paper_name(width: float, height: float) -> str:
+    """Return a standard paper name if ``(width, height)`` in points matches one."""
+    short_side, long_side = sorted((width, height))
+    for std_short, std_long, name in _STANDARD_PAPER_SIZES:
+        if abs(short_side - std_short) <= 2.5 and abs(long_side - std_long) <= 2.5:
+            return name
+    return ""
+
+
+def format_page_size(sizes: Sequence[tuple[float, float]]) -> str:
+    """Format page dimensions in inches and millimetres, naming standard paper sizes."""
+    if not sizes:
+        return "—"
+    width, height = sizes[0]
+    w_in, h_in = width / 72.0, height / 72.0
+    w_mm, h_mm = width * 25.4 / 72.0, height * 25.4 / 72.0
+    paper = _match_paper_name(width, height)
+    detail = f"{w_mm:.0f} × {h_mm:.0f} mm, {paper}" if paper else f"{w_mm:.0f} × {h_mm:.0f} mm"
+    label = f"{w_in:.2f} × {h_in:.2f} in ({detail})"
+    if any(abs(pw - width) > 1.0 or abs(ph - height) > 1.0 for pw, ph in sizes[1:]):
+        label += " (varies)"
+    return label
+
+
 def wrap_text(text: str, width: float, fontname: str, fontsize: float) -> list[str]:
     """Greedily wrap ``text`` to ``width`` points, the way MuPDF lays FreeText out.
 
@@ -295,6 +408,14 @@ class PasswordRequired(PdfError):
     """The PDF is encrypted and the password given (if any) does not open it."""
 
 
+class PdfPasswordRequired(PasswordRequired):
+    """Raised when a PDF needs a password or the supplied password was rejected."""
+
+    def __init__(self, message: str = "This PDF is password protected.", *, wrong_password: bool = False) -> None:
+        super().__init__(message)
+        self.wrong_password = wrong_password
+
+
 class PdfDocument:
     """Owns a :class:`pymupdf.Document` and serialises every access to it.
 
@@ -306,11 +427,14 @@ class PdfDocument:
     def __init__(self, path: str | Path | None = None, password: str | None = None) -> None:
         self.lock = threading.RLock()
         self.path: Path | None = Path(path).resolve() if path else None
+        self._password: str | None = None
+        self._password_protected = False
         self._readings: dict[int, Reading] = {}
         self._text_annots: dict[int, list[TextAnnot]] = {}
         self._annots: dict[int, list[AnnotInfo]] = {}
         self._fields: dict[int, list[FormField]] = {}
         self._markup_annots: dict[int, list[MarkupAnnot]] = {}
+        self._links: dict[int, list[PdfLink]] = {}
         self._blocks: dict[int, list[TextBlock]] = {}
         #: Per-page search text, owned by :mod:`emberleaf.search`.
         self.search_cache: dict[int, object] = {}
@@ -331,14 +455,25 @@ class PdfDocument:
                 self.doc = pymupdf.open(str(self.path))
         except Exception as exc:  # pymupdf raises a variety of types
             raise PdfError(str(exc)) from exc
-        if self.doc.needs_pass and not (password and self.doc.authenticate(password)):
-            self.doc.close()
-            if password:
-                raise PasswordRequired("That password does not open this PDF.")
-            raise PasswordRequired("This PDF is password protected.")
+        if self.doc.needs_pass:
+            if password is None:
+                self.doc.close()
+                raise PdfPasswordRequired(
+                    "This PDF is password protected.", wrong_password=False
+                )
+            if not self.doc.authenticate(password):
+                self.doc.close()
+                raise PdfPasswordRequired("Incorrect password.", wrong_password=True)
+            self._password = password
+            self.password = password
+            self._password_protected = True
         self.content_hash = file_hash(self.path) if self.path else ""
 
     # -- basics -------------------------------------------------------------
+
+    @property
+    def is_password_protected(self) -> bool:
+        return self._password_protected
 
     @property
     def page_count(self) -> int:
@@ -358,6 +493,89 @@ class PdfDocument:
         with self.lock:
             return [(p.rect.width, p.rect.height) for p in self.doc]
 
+    def metadata(self) -> DocumentMetadata:
+        """Read the editable metadata fields from the PDF Info dictionary."""
+        with self.lock:
+            raw = self.doc.metadata or {}
+            return DocumentMetadata(
+                title=str(raw.get("title") or ""),
+                author=str(raw.get("author") or ""),
+                subject=str(raw.get("subject") or ""),
+                keywords=str(raw.get("keywords") or ""),
+            )
+
+    def set_metadata(
+        self,
+        *,
+        title: str | None = None,
+        author: str | None = None,
+        subject: str | None = None,
+        keywords: str | None = None,
+    ) -> bool:
+        """Update editable PDF metadata fields and mark the document dirty if changed.
+
+        Preserves non-edited metadata keys (creator, producer, timestamps, etc.).
+        Returns ``True`` when at least one field changed.
+        """
+        with self.lock:
+            raw = dict(self.doc.metadata or {})
+            current = DocumentMetadata(
+                title=str(raw.get("title") or ""),
+                author=str(raw.get("author") or ""),
+                subject=str(raw.get("subject") or ""),
+                keywords=str(raw.get("keywords") or ""),
+            )
+            updated = DocumentMetadata(
+                title=current.title if title is None else str(title),
+                author=current.author if author is None else str(author),
+                subject=current.subject if subject is None else str(subject),
+                keywords=current.keywords if keywords is None else str(keywords),
+            )
+            if updated == current:
+                return False
+            payload = {
+                key: str(raw.get(key) or "")
+                for key in _WRITABLE_METADATA_KEYS
+                if raw.get(key) is not None
+            }
+            payload["title"] = updated.title
+            payload["author"] = updated.author
+            payload["subject"] = updated.subject
+            payload["keywords"] = updated.keywords
+            self.doc.set_metadata(payload)
+            self.dirty = True
+            return True
+
+    def properties(self) -> DocumentProperties:
+        """Collect read-only technical details and editable metadata for display."""
+        with self.lock:
+            raw = self.doc.metadata or {}
+            sizes = [(p.rect.width, p.rect.height) for p in self.doc]
+            page_count = len(sizes)
+            pdf_version = str(raw.get("format") or "").strip() or "Unknown"
+            meta = DocumentMetadata(
+                title=str(raw.get("title") or ""),
+                author=str(raw.get("author") or ""),
+                subject=str(raw.get("subject") or ""),
+                keywords=str(raw.get("keywords") or ""),
+            )
+        file_size: int | None = None
+        if self.path is not None:
+            try:
+                file_size = self.path.stat().st_size
+            except OSError:
+                file_size = None
+        return DocumentProperties(
+            filename=self.display_name,
+            path=self.path,
+            page_count=page_count,
+            page_size_label=format_page_size(sizes),
+            pdf_version=pdf_version,
+            file_size=file_size,
+            file_size_label=format_file_size(file_size),
+            metadata=meta,
+        )
+
     def page_rotation(self, pno: int) -> int:
         """Clockwise rotation of ``pno`` in degrees (0, 90, 180 or 270)."""
         with self.lock:
@@ -372,6 +590,7 @@ class PdfDocument:
             page = self.doc[pno]
             if int(page.rotation) % 360 != normalised:
                 page.set_rotation(normalised)
+                self._links.clear()
                 self._touch(pno)
             return int(page.rotation) % 360
 
@@ -465,6 +684,7 @@ class PdfDocument:
 
     def close(self) -> None:
         with self.lock:
+            self._password = None
             try:
                 self.doc.close()
             except Exception:  # pragma: no cover - already closed
@@ -665,6 +885,30 @@ class PdfDocument:
         if not reading.words:
             return [], ""
         return self._words_to_display_selection(pno, reading.words)
+
+    def text_in_rects(self, pno: int, rects: Sequence["pymupdf.Rect"]) -> str:
+        """Reading-order page text covered by display-space ``rects``."""
+        if not rects:
+            return ""
+        words = self.words(pno)
+        if not words:
+            return ""
+        picked: list[str] = []
+        for x0, y0, x1, y1, word, *_rest in words:
+            wrect = pymupdf.Rect(x0, y0, x1, y1)
+            warea = wrect.get_area()
+            if warea <= 0:
+                continue
+            center = pymupdf.Point((x0 + x1) / 2.0, (y0 + y1) / 2.0)
+            for box in rects:
+                if box.contains(center):
+                    picked.append(word)
+                    break
+                overlap = wrect & box
+                if not overlap.is_empty and overlap.get_area() >= 0.4 * warea:
+                    picked.append(word)
+                    break
+        return " ".join(picked)
 
     # -- annotations --------------------------------------------------------
 
@@ -902,6 +1146,7 @@ class PdfDocument:
                         rect=rect,
                         rects=rects,
                         color=_stroke_rgb(annot.colors, kind),
+                        content=annot.info.get("content", ""),
                     )
                 )
         self._markup_annots[pno] = found
@@ -916,6 +1161,78 @@ class PdfDocument:
 
     def find_markup_annot(self, pno: int, xref: int) -> MarkupAnnot | None:
         return next((a for a in self.markup_annots(pno) if a.xref == xref), None)
+
+    def links(self, pno: int) -> list[PdfLink]:
+        """Every navigable link annotation on a page, in display space. Cached per page."""
+        cached = self._links.get(pno)
+        if cached is not None:
+            return cached
+        found: list[PdfLink] = []
+        with self.lock:
+            page_count = self.doc.page_count
+            if not (0 <= pno < page_count):
+                return []
+            page = self.doc[pno]
+            try:
+                raw_links = page.get_links()
+            except Exception as exc:  # pragma: no cover - malformed link dicts
+                log.debug("could not read links on page %s: %s", pno, exc)
+                raw_links = []
+            for raw in raw_links:
+                raw_rect = raw.get("from")
+                if raw_rect is None:
+                    continue
+                rect = pymupdf.Rect(raw_rect)
+                if rect.is_empty:
+                    continue
+                kind = raw.get("kind")
+                if kind == pymupdf.LINK_GOTO:
+                    target = raw.get("page")
+                    if not isinstance(target, int) or not (0 <= target < page_count):
+                        continue
+                    target_y = _resolve_target_y(self.doc, target, raw.get("to"))
+                    found.append(
+                        PdfLink(
+                            pno=pno,
+                            rect=rect,
+                            kind="internal",
+                            target_page=target,
+                            target_y=target_y,
+                        )
+                    )
+                elif kind == pymupdf.LINK_NAMED:
+                    name = str(raw.get("nameddest") or raw.get("name") or "").strip()
+                    target, target_y = _resolve_named_link(self.doc, pno, page_count, name)
+                    if target is not None:
+                        found.append(
+                            PdfLink(
+                                pno=pno,
+                                rect=rect,
+                                kind="internal",
+                                target_page=target,
+                                target_y=target_y,
+                            )
+                        )
+                elif kind == pymupdf.LINK_URI:
+                    uri = _normalise_link_uri(str(raw.get("uri") or ""))
+                    if uri:
+                        found.append(
+                            PdfLink(
+                                pno=pno,
+                                rect=rect,
+                                kind="external",
+                                uri=uri,
+                            )
+                        )
+        self._links[pno] = found
+        return found
+
+    def link_at(self, pno: int, point: "pymupdf.Point") -> PdfLink | None:
+        """Topmost navigable PDF hyperlink containing ``point`` (display space)."""
+        for link in reversed(self.links(pno)):
+            if link.rect.contains(point):
+                return link
+        return None
 
     def update_markup(
         self,
@@ -1437,6 +1754,7 @@ class PdfDocument:
         self._annots.pop(pno, None)
         self._fields.pop(pno, None)
         self._markup_annots.pop(pno, None)
+        self._links.pop(pno, None)
         self._blocks.pop(pno, None)
         self.search_cache.pop(pno, None)
 
@@ -1701,14 +2019,20 @@ class PdfDocument:
                         raise
                 else:
                     self.doc.save(
-                        str(target), garbage=3, deflate=True, encryption=pymupdf.PDF_ENCRYPT_KEEP
+                        str(target),
+                        garbage=3,
+                        deflate=True,
+                        encryption=pymupdf.PDF_ENCRYPT_KEEP,
                     )
                     self.doc.close()
                 # Re-open from the file we just wrote so later in-place saves can be
                 # incremental again, and so our view of the xref table is accurate.
                 self.doc = pymupdf.open(str(target))
                 if self.doc.needs_pass:
-                    self.doc.authenticate(self.password)
+                    pw = self._password if self._password is not None else self.password
+                    if not pw or not self.doc.authenticate(pw):
+                        self.doc.close()
+                        raise PdfError("Could not re-authenticate saved PDF.")
         except Exception as exc:
             raise PdfError(str(exc)) from exc
 
@@ -1721,6 +2045,7 @@ class PdfDocument:
         self._annots.clear()
         self._fields.clear()
         self._markup_annots.clear()
+        self._links.clear()
         self._blocks.clear()
         self.search_cache.clear()
         self.content_hash = file_hash(target)
@@ -1913,3 +2238,60 @@ def _nearest_word(
             best_score = score
             best_index = index
     return best_index
+
+
+def _resolve_target_y(doc: "pymupdf.Document", target_pno: int, to_point) -> float | None:
+    """Resolve an internal link's destination point into a display-space vertical offset."""
+    if to_point is None:
+        return None
+    try:
+        y = float(getattr(to_point, "y", float("nan")))
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(y):
+        return None
+    height = float(doc[target_pno].rect.height)
+    return max(0.0, min(y, height))
+
+
+def _resolve_named_link(
+    doc: "pymupdf.Document", current_pno: int, page_count: int, name: str
+) -> tuple[int | None, float | None]:
+    """Resolve standard PDF named actions or named destinations."""
+    if not name or page_count <= 0:
+        return None, None
+    if name == "NextPage":
+        return min(current_pno + 1, page_count - 1), None
+    if name == "PrevPage":
+        return max(current_pno - 1, 0), None
+    if name == "FirstPage":
+        return 0, None
+    if name == "LastPage":
+        return page_count - 1, None
+    try:
+        resolved = doc.resolve_link(name)
+    except Exception:
+        return None, None
+    if isinstance(resolved, tuple) and len(resolved) >= 3:
+        target, x, y = resolved[0], resolved[1], resolved[2]
+        if isinstance(target, int) and 0 <= target < page_count:
+            to_pt = pymupdf.Point(x, y) if math.isfinite(float(y)) else None
+            return target, _resolve_target_y(doc, target, to_pt)
+    return None, None
+
+
+def _normalise_link_uri(raw: str) -> str | None:
+    """Validate and normalise an external PDF link URI."""
+    text = raw.strip()
+    if not text:
+        return None
+    lower = text.lower()
+    if "://" not in text and not lower.startswith("mailto:"):
+        if lower.startswith("www."):
+            text = f"https://{text}"
+        else:
+            return None
+    scheme = urllib.parse.urlsplit(text).scheme.lower()
+    if scheme not in ALLOWED_LINK_SCHEMES:
+        return None
+    return text

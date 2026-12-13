@@ -795,7 +795,8 @@ QDockWidget::close-button:hover, QDockWidget::float-button:hover {
     border-radius: 0px;
 }
 
-QTreeWidget#chapterTree {
+QTreeWidget#chapterTree,
+QTreeWidget#annotationsTree {
     background: @base;
     border: 1px solid @border;
     border-radius: 0px;
@@ -804,37 +805,44 @@ QTreeWidget#chapterTree {
     show-decoration-selected: 0;
 }
 
-QTreeWidget#chapterTree::item {
+QTreeWidget#chapterTree::item,
+QTreeWidget#annotationsTree::item {
     padding: 4px 4px;
     color: @text;
 }
 
-QTreeWidget#chapterTree::item:hover {
+QTreeWidget#chapterTree::item:hover,
+QTreeWidget#annotationsTree::item:hover {
     background: @hover;
 }
 
-QTreeWidget#chapterTree::item:selected {
+QTreeWidget#chapterTree::item:selected,
+QTreeWidget#annotationsTree::item:selected {
     background: @accent_dim;
     color: @text;
     font-weight: bold;
 }
 
-QTreeWidget#chapterTree::branch:hover {
+QTreeWidget#chapterTree::branch:hover,
+QTreeWidget#annotationsTree::branch:hover {
     background: transparent;
 }
 
-QLineEdit#chapterFilter {
+QLineEdit#chapterFilter,
+QLineEdit#annotationsFilter {
     background: @base;
     border: 1px solid @border;
     border-radius: 0px;
     padding: 4px 6px;
 }
 
-QLineEdit#chapterFilter:focus {
+QLineEdit#chapterFilter:focus,
+QLineEdit#annotationsFilter:focus {
     border-color: @accent;
 }
 
-QLabel#chapterStatus {
+QLabel#chapterStatus,
+QLabel#annotationsStatus {
     color: @text_dim;
     font-size: 11px;
     padding: 0 2px;
@@ -872,7 +880,43 @@ QLabel#findStatus {
 }
 
 QLineEdit#findField[failed="true"],
-QLineEdit#printRange[failed="true"] {
+QLineEdit#printRange[failed="true"],
+QLineEdit#passwordField[failed="true"] {
     border-color: #d84315;
     background: @surface_alt;
+}
+
+QLabel#passwordError {
+    color: #d84315;
+}
+
+/* ---- document properties dialog ---------------------------------------- */
+
+QDialog#propertiesDialog QGroupBox {
+    border: 1px solid @border;
+    border-radius: 0px;
+    margin-top: 10px;
+    padding: 10px 10px 8px 10px;
+    background: @surface;
+}
+
+QDialog#propertiesDialog QGroupBox::title {
+    subcontrol-origin: margin;
+    subcontrol-position: top left;
+    left: 8px;
+    padding: 0 4px;
+    color: @text_dim;
+    font-weight: 600;
+}
+
+QDialog#propertiesDialog QLabel {
+    background: transparent;
+}
+
+QLabel#propertiesKey {
+    color: @text_dim;
+}
+
+QLabel#propertiesValue {
+    color: @text;
 }

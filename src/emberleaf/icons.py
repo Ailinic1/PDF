@@ -46,6 +46,7 @@ ICON_CATEGORY: dict[str, str] = {
     "save": "file",
     "save_as": "file",
     "print": "file",
+    "properties": "file",
     "file": "file",
     # History / Clipboard / Box actions
     "undo": "history",
@@ -77,6 +78,7 @@ ICON_CATEGORY: dict[str, str] = {
     "fit_page": "view",
     "actual_size": "view",
     "chapters": "view",
+    "annotations": "view",
     "find": "view",
     "theme_dark": "view",
     "theme_light": "view",
@@ -116,6 +118,13 @@ GLYPHS: dict[str, list[GlyphPart]] = {
         "M7 17H4.5V9h15v8H17",
         "M7 13.5h10v7H7z",
         "M16.5 11.5h.01",
+    ],
+    "properties": [
+        ("M5.5 3.5h8L18.5 8v12.5h-13z", True),
+        "M5.5 3.5h8L18.5 8v12.5h-13z",
+        "M13.5 3.5V8h5",
+        "M12 11.5h.01",
+        "M12 14.5v3.5",
     ],
     "file": [
         ("M5.5 3.5h8L18.5 8v12.5h-13z", True),
@@ -246,6 +255,11 @@ GLYPHS: dict[str, list[GlyphPart]] = {
         ("M4 5.5h5.5v13H4z", True),
         "M9.5 5.5v13",
         "M12.5 9h5M12.5 12h5M12.5 15h3.5",
+    ],
+    "annotations": [
+        ("M4 5.5h16v11H11l-3.5 3v-3H4z", True),
+        "M4 5.5h16v11H11l-3.5 3v-3H4z",
+        "M7.5 9.5h9M7.5 12.8h6",
     ],
     "find": [
         ("M10.5 4.5a6 6 0 1 0 0 12 6 6 0 1 0 0-12", True),

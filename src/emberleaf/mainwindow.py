@@ -6,11 +6,20 @@ import json
 import logging
 from pathlib import Path
 
-from PySide6.QtCore import QRectF, QSize, Qt, QTimer, Slot
-from PySide6.QtGui import QAction, QActionGroup, QColor, QGuiApplication, QIcon, QKeySequence
+from PySide6.QtCore import QRectF, QSize, Qt, QTimer, QUrl, Slot
+from PySide6.QtGui import (
+    QAction,
+    QActionGroup,
+    QColor,
+    QDesktopServices,
+    QGuiApplication,
+    QIcon,
+    QKeySequence,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
+    QDialog,
     QDoubleSpinBox,
     QFileDialog,
     QLabel,
@@ -41,15 +50,19 @@ from .commands import (
     UpdateFreeText,
     UpdateMarkup,
 )
+from .annotations import AnnotationsPanel
 from .chapters import ChaptersPanel
 from .config import icon_path
 from .db import StateStore, ViewState
 from .document import (
+    DocumentMetadata,
     FREETEXT_FONTS,
     MarkupAnnot,
     PasswordRequired,
     PdfDocument,
     PdfError,
+    PdfLink,
+    PdfPasswordRequired,
     TextAnnot,
     pymupdf,
 )
@@ -58,6 +71,7 @@ from .icons import tool_icon
 from .pdffont import register_base14
 from .printing import PDF_PRINTER, PrintDialog, PrintSettings
 from .printing import SETTINGS_KEY as PRINT_SETTINGS_KEY
+from .properties import DocumentPropertiesDialog
 from .ribbon import AppBar, RibbonBar, ToolbarProxy, ToolInfo
 from .search import DocumentSearch, Match
 from .suite import EditingSuite
@@ -80,7 +94,7 @@ from .theme import (
     to_pdf_rgb,
 )
 from .viewer import MAX_ZOOM, MIN_ZOOM, PdfView, Tool
-from .widgets import ColorSwatchButton
+from .widgets import ColorSwatchButton, PasswordDialog
 
 log = logging.getLogger(__name__)
 
@@ -98,6 +112,7 @@ class MainWindow(QMainWindow):
         self.tabs = DocumentTabs(self)
         self.workspace = Workspace(self.tabs, self)
         self.chapters = ChaptersPanel(self)
+        self.annotations = AnnotationsPanel(self)
         self.find_bar = FindBar(self)
         self.search = DocumentSearch(self)
         #: The tab the last search ran against, and the hit the find bar is on.
@@ -106,7 +121,10 @@ class MainWindow(QMainWindow):
         #: Page the search started from, while it still has to land on a first hit.
         self._find_origin: int | None = None
         self._suppress_sync = False
+        self._closing = False
         self._theme = "dark"
+        self._link_hover_preview: str | None = None
+        self._status_before_link = ""
 
         self.setWindowTitle(APP_NAME)
         central = QWidget(self)
@@ -128,12 +146,18 @@ class MainWindow(QMainWindow):
         self._build_toolbar()
         self._build_statusbar()
         self._build_chapters()
+        self._build_annotations()
         #: Menus, drawing tools, the pages dock and every whole-document command.
         self.suite = EditingSuite(self)
         self.apply_theme(self.store.get_setting("theme", "dark") or "dark")
 
         self.chapters.navigate.connect(self._on_chapter_activated)
         self.chapters.visibilityChanged.connect(self._on_chapters_visibility)
+        self.annotations.annotationActivated.connect(self._on_annotation_activated)
+        self.annotations.pageActivated.connect(self._on_annotation_page_activated)
+        self.annotations.deleteRequested.connect(self._on_annot_delete_requested)
+        self.annotations.editRequested.connect(self._on_annotation_edit_requested)
+        self.annotations.visibilityChanged.connect(self._on_annotations_visibility)
         self.tabs.currentChanged.connect(self._on_tab_changed)
         self.tabs.closeRequested.connect(self.close_tab)
         self.tabs.closeGroupRequested.connect(self.close_group)
@@ -218,6 +242,8 @@ class MainWindow(QMainWindow):
             )
         )
         view.annotDeleteRequested.connect(active(tab, self._on_annot_delete_requested))
+        view.linkHovered.connect(active(tab, self._on_link_hovered))
+        view.linkActivated.connect(active(tab, self._on_link_activated))
         tab.undo_stack.pageDirty.connect(
             lambda pno, target=tab: self._on_page_dirty(pno, tab=target)
         )
@@ -283,6 +309,11 @@ class MainWindow(QMainWindow):
             lambda _checked=False: self.print_document(to_pdf=True)
         )
 
+        self.act_properties = QAction("Properties...", self)
+        self.act_properties.setShortcut(QKeySequence("Ctrl+D"))
+        self.act_properties.setToolTip("Inspect and edit document properties and metadata (Ctrl+D)")
+        self.act_properties.triggered.connect(self.show_properties)
+
         self.act_undo = QAction("Undo", self)
         self.act_undo.setShortcut(QKeySequence.StandardKey.Undo)
         self.act_undo.triggered.connect(self.undo)
@@ -298,6 +329,12 @@ class MainWindow(QMainWindow):
         self.act_chapters.setShortcut(QKeySequence("F9"))
         self.act_chapters.setToolTip("Show or hide the chapters panel (F9)")
         self.act_chapters.toggled.connect(self._on_chapters_toggled)
+
+        self.act_annotations = QAction("Annotations", self)
+        self.act_annotations.setCheckable(True)
+        self.act_annotations.setShortcut(QKeySequence("F8"))
+        self.act_annotations.setToolTip("Show or hide the annotations panel (F8)")
+        self.act_annotations.toggled.connect(self._on_annotations_toggled)
 
         self.act_select = QAction("Select", self)
         self.act_select.setCheckable(True)
@@ -522,9 +559,11 @@ class MainWindow(QMainWindow):
             self.act_open,
             self.act_save,
             self.act_save_as,
+            self.act_properties,
             self.act_undo,
             self.act_redo,
             self.act_chapters,
+            self.act_annotations,
             self.act_hand,
             self.act_select,
             self.act_text_select,
@@ -568,10 +607,22 @@ class MainWindow(QMainWindow):
             self.act_print_pdf: ToolInfo(
                 "Print to PDF", "", "Export laid-out sheets to a PDF file", "print"
             ),
+            self.act_properties: ToolInfo(
+                "Document Properties",
+                "Ctrl+D",
+                "View file details and edit PDF metadata",
+                "properties",
+            ),
             self.act_undo: ToolInfo("Undo", "Ctrl+Z", "Undo the last change", "undo"),
             self.act_redo: ToolInfo("Redo", "Ctrl+Shift+Z", "Redo the last undone change", "redo"),
             self.act_chapters: ToolInfo(
                 "Chapters", "F9", "Show or hide the chapters outline panel", "chapters"
+            ),
+            self.act_annotations: ToolInfo(
+                "Annotations",
+                "F8",
+                "Show or hide the annotations inspector panel",
+                "annotations",
             ),
             self.act_find: ToolInfo("Find", "Ctrl+F", "Search text in the current PDF", "find"),
             self.act_hand: ToolInfo(
@@ -659,11 +710,14 @@ class MainWindow(QMainWindow):
         self.file_menu.addSeparator()
         self.file_menu.addMenu(self.print_menu)
         self.file_menu.addSeparator()
+        self.file_menu.addAction(self.act_properties)
+        self.file_menu.addSeparator()
         self.file_menu.addAction(self.act_close_tab)
         self.file_menu.addAction(self.act_quit)
 
         self.view_menu = QMenu("View", self)
         self.view_menu.addAction(self.act_chapters)
+        self.view_menu.addAction(self.act_annotations)
         self.view_menu.addAction(self.act_find)
         self.view_menu.addSeparator()
         self.view_menu.addAction(self.act_zoom_in)
@@ -716,6 +770,7 @@ class MainWindow(QMainWindow):
             self.act_undo,
             self.act_redo,
             self.act_chapters,
+            self.act_annotations,
             self.act_find,
             self.act_theme,
         ):
@@ -933,6 +988,9 @@ class MainWindow(QMainWindow):
         ga_hist = annotate.add_group("HISTORY")
         ga_hist.add_widget(btn(self.act_undo))
         ga_hist.add_widget(btn(self.act_redo))
+
+        ga_inspect = annotate.add_group("INSPECT")
+        ga_inspect.add_widget(btn(self.act_annotations))
         annotate.finish()
 
         # ---- Tab 3: VIEW ----------------------------------------------------
@@ -959,6 +1017,7 @@ class MainWindow(QMainWindow):
 
         gv_work = view_tab.add_group("WORKSPACE")
         gv_work.add_widget(btn(self.act_chapters))
+        gv_work.add_widget(btn(self.act_annotations))
         gv_work.add_widget(btn(self.act_find))
         gv_work.add_widget(btn(self.act_theme))
         view_tab.finish()
@@ -966,7 +1025,7 @@ class MainWindow(QMainWindow):
         # ---- Tab 4: FILE ----------------------------------------------------
         file_tab = self.ribbon.add_tab("FILE")
         gf_doc = file_tab.add_group("DOCUMENT")
-        for action in (self.act_open, self.act_save, self.act_save_as):
+        for action in (self.act_open, self.act_save, self.act_save_as, self.act_properties):
             gf_doc.add_widget(btn(action))
         gf_out = file_tab.add_group("OUTPUT")
         for action in (self.act_print, self.act_print_current, self.act_print_pdf):
@@ -993,8 +1052,10 @@ class MainWindow(QMainWindow):
             self.ribbon,
             [
                 self.act_chapters,
+                self.act_annotations,
                 self.act_open,
                 self.act_save,
+                self.act_properties,
                 self.act_print,
                 self.act_zoom_out,
                 self.act_zoom_in,
@@ -1058,7 +1119,9 @@ class MainWindow(QMainWindow):
         if path:
             self.open_path(path)
 
-    def open_path(self, path: str | Path, focus: bool = True) -> bool:
+    def open_path(
+        self, path: str | Path, focus: bool = True, password: str | None = None
+    ) -> bool:
         """Open a PDF in a new tab (or bring its existing tab forward)."""
         path = Path(path).expanduser()
         if not path.is_file():
@@ -1072,7 +1135,10 @@ class MainWindow(QMainWindow):
             return True
 
         try:
-            doc = self._open_document(path)
+            doc = PdfDocument(path, password=password)
+        except PdfPasswordRequired as exc:
+            initial_error = "Incorrect password. Please try again." if exc.wrong_password else None
+            doc = self._open_protected(path, initial_error=initial_error)
             if doc is None:
                 return False
         except PdfError as exc:
@@ -1098,23 +1164,46 @@ class MainWindow(QMainWindow):
             self.status_file.setText(str(path))
         return True
 
-    def _open_document(self, path: Path) -> PdfDocument | None:
-        """Open ``path``, asking for its password if it has one. None if the user gives up."""
-        try:
-            return PdfDocument(path)
-        except PasswordRequired:
-            pass
-        wrong = False
-        for _attempt in range(3):
-            password = self.suite.ask_password(path.name, wrong)
-            if password is None:
-                return None
+    def _open_protected(
+        self, path: Path, initial_error: str | None = None
+    ) -> PdfDocument | None:
+        """Prompt for a password until PyMuPDF accepts it or the user cancels."""
+        if "ask_password" in self.suite.__dict__:
+            wrong = initial_error is not None
+            for _attempt in range(3):
+                password = self.suite.ask_password(path.name, wrong)
+                if password is None:
+                    return None
+                try:
+                    return PdfDocument(path, password=password)
+                except PdfPasswordRequired:
+                    wrong = True
+            QMessageBox.warning(self, APP_NAME, f"Could not unlock {path.name}.")
+            return None
+
+        opened: PdfDocument | None = None
+        fatal: PdfError | None = None
+
+        def try_password(password: str) -> bool:
+            nonlocal opened, fatal
             try:
-                return PdfDocument(path, password=password)
-            except PasswordRequired:
-                wrong = True
-        QMessageBox.warning(self, APP_NAME, f"Could not unlock {path.name}.")
-        return None
+                opened = PdfDocument(path, password=password)
+                return True
+            except PdfPasswordRequired:
+                return False
+            except PdfError as exc:
+                fatal = exc
+                return True
+
+        dialog = PasswordDialog(
+            path.name, verify=try_password, initial_error=initial_error, parent=self
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return None
+        if fatal is not None:
+            QMessageBox.critical(self, APP_NAME, f"Could not open {path.name}:\n{fatal}")
+            return None
+        return opened
 
     def open_files(self, paths: list[str | Path]) -> int:
         """Open several documents, one tab each; the first is the one left in front."""
@@ -1199,6 +1288,7 @@ class MainWindow(QMainWindow):
         self.suite.on_tab_changed(tab)
         if tab is None or tab.doc is None:
             self.chapters.clear()
+            self.annotations.clear()
             self.act_copy.setEnabled(False)
             self.act_delete.setEnabled(False)
             self.act_edit_box.setEnabled(False)
@@ -1223,6 +1313,7 @@ class MainWindow(QMainWindow):
         else:
             self.chapters.set_chapters(tab.chapters, tab.chapters_source)
         self.chapters.set_current_page(tab.view.current_page)
+        self.annotations.set_document(tab.doc)
 
         # A canvas that has just come forward has none of the toolbar's state yet.
         tab.view.set_text_style(
@@ -1245,6 +1336,8 @@ class MainWindow(QMainWindow):
         )
         self._on_zoom_changed(tab.view.zoom)
         self.status_file.setText(str(tab.doc.path or tab.doc.display_name))
+        self._link_hover_preview = None
+        self._status_before_link = ""
         self.status_right.setText("")
         tab.view.setFocus(Qt.FocusReason.OtherFocusReason)
         if self.find_bar.active and tab is not self._find_tab:
@@ -1586,6 +1679,102 @@ class MainWindow(QMainWindow):
             return
         view.goto_position(pno, None if y < 0 else y)
         self._sync_page_widgets(view.current_page)
+
+    # -- annotations panel --------------------------------------------------
+
+    def _build_annotations(self) -> None:
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.annotations)
+        self.annotations.setMinimumWidth(220)
+        self.resizeDocks([self.annotations], [280], Qt.Orientation.Horizontal)
+        visible = (self.store.get_setting("annotations_visible", "0") or "0") == "1"
+        self.annotations.setVisible(visible)
+        self._suppress_sync = True
+        self.act_annotations.setChecked(visible)
+        self._suppress_sync = False
+
+    @Slot(bool)
+    def _on_annotations_toggled(self, checked: bool) -> None:
+        if self._suppress_sync:
+            return
+        self.annotations.setVisible(checked)
+        self.store.set_setting("annotations_visible", "1" if checked else "0")
+
+    @Slot(bool)
+    def _on_annotations_visibility(self, visible: bool) -> None:
+        """Keep the toolbar toggle in step when the dock is closed by its own button."""
+        if self._suppress_sync or (not visible and (self._closing or not self.isVisible())):
+            return
+        self._suppress_sync = True
+        self.act_annotations.setChecked(visible)
+        self._suppress_sync = False
+        self.store.set_setting("annotations_visible", "1" if visible else "0")
+
+    @Slot(int, int)
+    def _on_annotation_activated(self, pno: int, xref: int) -> None:
+        view = self.view
+        if view is None:
+            return
+        view.put_down_text()
+        if view.tool is not Tool.SELECT:
+            self.act_select.setChecked(True)
+        annot = view.show_annot(pno, xref)
+        if annot is not None:
+            self._sync_page_widgets(pno)
+            self.chapters.set_current_page(pno)
+
+    @Slot(int)
+    def _on_annotation_page_activated(self, pno: int) -> None:
+        view = self.view
+        if view is None:
+            return
+        view.goto_page(pno)
+        self._sync_page_widgets(view.current_page)
+        self.chapters.set_current_page(view.current_page)
+
+    @Slot(int, int)
+    def _on_annotation_edit_requested(self, pno: int, xref: int) -> None:
+        self._on_annotation_activated(pno, xref)
+        view = self.view
+        if view is not None and isinstance(view.selected_annot, TextAnnot):
+            view.edit_annot(view.selected_annot)
+
+    @Slot(object)
+    def _on_link_hovered(self, link: PdfLink | None) -> None:
+        if link is not None and link.preview_text:
+            if self._link_hover_preview is None:
+                self._status_before_link = self.status_right.text()
+            self._link_hover_preview = link.preview_text
+            self.status_right.setText(self._link_hover_preview)
+            return
+        if self._link_hover_preview is not None:
+            if self.status_right.text() == self._link_hover_preview:
+                self.status_right.setText(self._status_before_link)
+            self._link_hover_preview = None
+            self._status_before_link = ""
+
+    @Slot(object)
+    def _on_link_activated(self, link: PdfLink) -> None:
+        view = self.view
+        if view is None or link is None:
+            return
+        self._link_hover_preview = None
+        self._status_before_link = ""
+        if link.kind == "internal" and link.target_page is not None:
+            view.goto_position(link.target_page, link.target_y, smooth=True)
+            self._sync_page_widgets(link.target_page)
+            self.chapters.set_current_page(link.target_page)
+            self.status_right.setText(f"Jumped to page {link.target_page + 1}")
+        elif link.kind == "external" and link.uri:
+            url = QUrl(link.uri)
+            if not url.isValid() or not url.scheme():
+                return
+            if self._open_external_url(url):
+                self.status_right.setText(f"Opened {link.uri}")
+            else:
+                self.status_right.setText(f"Could not open {link.uri}")
+
+    def _open_external_url(self, url: QUrl) -> bool:
+        return QDesktopServices.openUrl(url)
 
     # -- window geometry ----------------------------------------------------
 
@@ -1968,8 +2157,10 @@ class MainWindow(QMainWindow):
         self.act_delete.setEnabled(annot is not None)
         self.act_edit_box.setEnabled(is_text)
         if annot is None:
+            self.annotations.select_annotation(-1, -1)
             self.status_right.setText("")
             return
+        self.annotations.select_annotation(annot.pno, annot.xref)
         self._suppress_sync = True
         if is_text:
             self.font_box.setCurrentText(annot.font_label)
@@ -2098,6 +2289,8 @@ class MainWindow(QMainWindow):
     def _on_annot_delete_requested(self, pno: int, xref: int) -> None:
         if self.doc is None or self.undo_stack is None:
             return
+        if self.view is not None and self.view.text_editor_active:
+            self.view.put_down_text()
         text_snapshot = self.doc.find_text_annot(pno, xref)
         if text_snapshot is not None:
             self.view.clear_selection()
@@ -2148,6 +2341,12 @@ class MainWindow(QMainWindow):
         if tab is not self.tab:
             return
         self.suite.on_document_changed(pno)
+        self.annotations.refresh_page(tab.doc, pno)
+        selected = tab.view.selected_annot
+        if selected is not None:
+            self.annotations.select_annotation(selected.pno, selected.xref)
+        else:
+            self.annotations.select_annotation(-1, -1)
         self._update_title()
         self._update_enabled()
 
@@ -2269,6 +2468,37 @@ class MainWindow(QMainWindow):
             tab.view.commit_text()
 
     @Slot()
+    def show_properties(self) -> bool:
+        """Open the Document Properties dialog for the current document."""
+        tab = self.tab
+        if tab is None or tab.doc is None:
+            return False
+        dialog = DocumentPropertiesDialog(tab.doc.properties(), self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return False
+        return self.apply_metadata(dialog.metadata(), tab=tab)
+
+    def apply_metadata(self, metadata: DocumentMetadata, tab: DocumentTab | None = None) -> bool:
+        """Apply updated metadata to ``tab`` and refresh dirty indicators if changed."""
+        tab = tab or self.tab
+        if tab is None or tab.doc is None:
+            return False
+        changed = tab.doc.set_metadata(
+            title=metadata.title,
+            author=metadata.author,
+            subject=metadata.subject,
+            keywords=metadata.keywords,
+        )
+        if not changed:
+            return False
+        self._update_title()
+        self._refresh_tab_title(tab)
+        self._update_enabled()
+        if tab is self.tab:
+            self.status_right.setText("Document properties updated")
+        return True
+
+    @Slot()
     def save(self) -> bool:
         return self.save_tab(self.tab)
 
@@ -2310,6 +2540,8 @@ class MainWindow(QMainWindow):
             # safe to replay.
             tab.undo_stack.clear()
             tab.view.clear_selection()
+            if tab is self.tab:
+                self.annotations.set_document(tab.doc)
         else:
             tab.view.refresh_selection()
         tab.renderer.invalidate()
@@ -2381,6 +2613,7 @@ class MainWindow(QMainWindow):
         for action in (self.act_next_tab, self.act_prev_tab):
             action.setEnabled(len(self.tabs.reachable()) > 1)
         self.act_save_as.setEnabled(has_doc)
+        self.act_properties.setEnabled(has_doc)
         for action in (self.act_print, self.act_print_current, self.act_print_pdf):
             action.setEnabled(has_doc)
         self.print_button.setEnabled(has_doc)
@@ -2502,6 +2735,7 @@ class MainWindow(QMainWindow):
             if not self._maybe_save_tab(tab):
                 event.ignore()
                 return
+        self._closing = True
         self.persist_state()
         self._save_session()
         self._save_geometry()

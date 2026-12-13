@@ -11,7 +11,17 @@ import logging
 import time
 from enum import Enum
 
-from PySide6.QtCore import QPoint, QPointF, QRectF, QSizeF, Qt, QTimer, Signal
+from PySide6.QtCore import (
+    QEasingCurve,
+    QPoint,
+    QPointF,
+    QPropertyAnimation,
+    QRectF,
+    QSizeF,
+    Qt,
+    QTimer,
+    Signal,
+)
 from PySide6.QtGui import (
     QClipboard,
     QColor,
@@ -24,7 +34,7 @@ from PySide6.QtGui import (
     QTransform,
     QWheelEvent,
 )
-from PySide6.QtWidgets import QGraphicsItem, QGraphicsScene, QGraphicsView
+from PySide6.QtWidgets import QGraphicsItem, QGraphicsScene, QGraphicsView, QToolTip
 
 from .document import (
     AnnotInfo,
@@ -33,6 +43,7 @@ from .document import (
     LINE_FACTOR,
     MarkupAnnot,
     PdfDocument,
+    PdfLink,
     TextAnnot,
     pymupdf,
 )
@@ -86,6 +97,8 @@ SEARCH_ALPHA = 150
 SEARCH_CURRENT_ALPHA = 210
 #: Opacity of the wash over an interactive page text selection.
 TEXT_SELECT_ALPHA = 95
+#: Duration of smooth scroll animations when following internal PDF links, in ms.
+SMOOTH_SCROLL_MS = 220
 
 
 class Tool(Enum):
@@ -294,6 +307,10 @@ class PdfView(QGraphicsView):
     pageMenuRequested = Signal(int, QPointF)
     #: ``(page, xref)``: open a sticky note (or other annotation) to edit its text.
     annotEditRequested = Signal(int, int)
+    #: Emitted with the hovered :class:`PdfLink`, or ``None`` when leaving a link.
+    linkHovered = Signal(object)
+    #: Emitted with the clicked :class:`PdfLink` in navigation or select mode.
+    linkActivated = Signal(object)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -359,6 +376,10 @@ class PdfView(QGraphicsView):
         self._page_block: TextBlock | None = None
         self._patch: tuple[int, QRectF, QColor] | None = None
         self._hover_block: tuple[int, QRectF] | None = None
+        self._hover_link: PdfLink | None = None
+        self._pending_link: PdfLink | None = None
+        self._pending_link_origin = QPoint()
+        self._scroll_anim: QPropertyAnimation | None = None
         #: Ctrl+F hits as ``page -> [(index, rects)]``, and the index of the one the
         #: find bar is on.
         self._search_hits: dict[int, list[tuple[int, list[QRectF]]]] = {}
@@ -375,6 +396,8 @@ class PdfView(QGraphicsView):
         # bar appears and disappears.
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setMouseTracking(True)
+        self.viewport().setMouseTracking(True)
         self.apply_colors(self.colors)
 
         self._settle = QTimer(self)
@@ -395,6 +418,9 @@ class PdfView(QGraphicsView):
         self.rebuild_scene()
 
     def rebuild_scene(self) -> None:
+        self._stop_scroll_animation()
+        self._set_hover_link(None)
+        self._pending_link = None
         self.cancel_text()  # the editor lives in the scene that is about to be cleared
         self.clear_text_selection()
         scene = self.scene()
@@ -470,6 +496,7 @@ class PdfView(QGraphicsView):
         return self._zoom * self.devicePixelRatioF()
 
     def set_zoom(self, zoom: float, fit_mode: str = "none", anchor: QPointF | None = None) -> None:
+        self._stop_scroll_animation()
         zoom = max(MIN_ZOOM, min(MAX_ZOOM, float(zoom)))
         self._fit_mode = fit_mode
         if abs(zoom - self._zoom) < 1e-6:
@@ -542,23 +569,53 @@ class PdfView(QGraphicsView):
     def current_page(self) -> int:
         return self._current_page
 
+    def _stop_scroll_animation(self) -> None:
+        anim = self._scroll_anim
+        if anim is not None:
+            self._scroll_anim = None
+            anim.stop()
+            anim.deleteLater()
+
     def goto_page(self, pno: int) -> None:
         if not self._items:
             return
+        self._stop_scroll_animation()
         pno = max(0, min(pno, len(self._items) - 1))
         top = self._offsets[pno] - MARGIN / 2
         self.verticalScrollBar().setValue(int(round(top * self._zoom)))
         self._set_current_page(pno)
 
-    def goto_position(self, pno: int, y: float | None = None) -> None:
-        """Scroll to a point on a page - used by the chapters panel."""
+    def goto_position(self, pno: int, y: float | None = None, *, smooth: bool = False) -> None:
+        """Scroll to a point on a page - used by chapters and internal hyperlinks."""
         if not self._items:
             return
+        self._stop_scroll_animation()
         pno = max(0, min(pno, len(self._items) - 1))
         offset = 0.0 if y is None or y < 0 else max(0.0, float(y) - 8.0)
         top = self._offsets[pno] + offset - MARGIN / 2
-        self.verticalScrollBar().setValue(int(round(top * self._zoom)))
-        self._set_current_page(pno)
+        bar = self.verticalScrollBar()
+        target = max(bar.minimum(), min(bar.maximum(), int(round(top * self._zoom))))
+        if not smooth or bar.value() == target:
+            bar.setValue(target)
+            self._set_current_page(pno)
+            return
+        anim = QPropertyAnimation(bar, b"value", self)
+        anim.setDuration(SMOOTH_SCROLL_MS)
+        anim.setStartValue(bar.value())
+        anim.setEndValue(target)
+        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+        def _finish() -> None:
+            if self._scroll_anim is anim:
+                self._scroll_anim = None
+            bar.setValue(target)
+            self._set_current_page(pno)
+            self._refresh_visible()
+            anim.deleteLater()
+
+        anim.finished.connect(_finish)
+        self._scroll_anim = anim
+        anim.start()
 
     def next_page(self) -> None:
         self.goto_page(self._current_page + 1)
@@ -634,6 +691,7 @@ class PdfView(QGraphicsView):
         self._paint_patch(painter, pno)
         self._paint_search(painter, pno)
         self._paint_text_selection(painter, pno, rect)
+        self._paint_hover_link(painter, pno)
         self._paint_hover_block(painter, pno)
         self._paint_selection(painter, pno)
         self._paint_new_box(painter, pno)
@@ -723,6 +781,7 @@ class PdfView(QGraphicsView):
         """Scroll a hit into view, centring it unless it is already on screen."""
         if not (0 <= match.pno < len(self._items)) or not match.rects:
             return
+        self._stop_scroll_animation()
         item = self._items[match.pno]
         area = QRectF()
         for x0, y0, x1, y1 in match.rects:
@@ -772,6 +831,9 @@ class PdfView(QGraphicsView):
             self.clear_text_selection()
         if tool is not Tool.PAGE_TEXT:
             self._set_hover_block(None, None)
+        if tool not in (Tool.SELECT, Tool.HAND):
+            self._set_hover_link(None)
+        self._pending_link = None
         self._tool = tool
         if tool in (Tool.SELECT, Tool.HAND):
             # Dragging empty space pans; in SELECT presses on a box are intercepted.
@@ -1141,6 +1203,45 @@ class PdfView(QGraphicsView):
             if 0 <= index < len(block.lines):
                 painter.fillRect(_cover(block, index), self._patch[2])
 
+    @property
+    def hovered_link(self) -> PdfLink | None:
+        return self._hover_link
+
+    def _paint_hover_link(self, painter: QPainter, pno: int) -> None:
+        """Highlight the clickable hyperlink area under the pointer."""
+        link = self._hover_link
+        if link is None or link.pno != pno:
+            return
+        rect = QRectF(link.rect.x0, link.rect.y0, link.rect.width, link.rect.height)
+        painter.save()
+        accent = QColor(self.colors["accent"])
+        wash = QColor(accent)
+        wash.setAlpha(28)
+        painter.fillRect(rect, wash)
+        pen = QPen(accent)
+        pen.setCosmetic(True)
+        painter.setPen(pen)
+        painter.drawLine(QPointF(rect.left(), rect.bottom()), QPointF(rect.right(), rect.bottom()))
+        painter.restore()
+
+    def _set_hover_link(self, link: PdfLink | None) -> None:
+        previous = self._hover_link
+        if link == previous:
+            return
+        self._hover_link = link
+        for entry in (previous, link):
+            if entry is not None and 0 <= entry.pno < len(self._items):
+                self._items[entry.pno].update()
+        preview = link.preview_text if link is not None else ""
+        self.viewport().setToolTip(preview)
+        if not preview:
+            QToolTip.hideText()
+        self.linkHovered.emit(link)
+
+    def _activate_link(self, link: PdfLink) -> None:
+        self._set_hover_link(None)
+        self.linkActivated.emit(link)
+
     def _paint_hover_block(self, painter: QPainter, pno: int) -> None:
         """Outline the paragraph the page-text tool would open."""
         if self._hover_block is None or self._hover_block[0] != pno:
@@ -1375,6 +1476,27 @@ class PdfView(QGraphicsView):
             or self._doc.find_annot(pno, xref)
         )
         self.select_annot(annot)
+
+    def show_annot(self, pno: int, xref: int) -> TextAnnot | MarkupAnnot | None:
+        """Scroll an annotation into view and select it."""
+        if self._doc is None or not (0 <= pno < len(self._items)):
+            return None
+        annot = self._doc.find_annot(pno, xref)
+        if annot is None:
+            return None
+        self._stop_scroll_animation()
+        item = self._items[pno]
+        area = QRectF(annot.rect.x0, annot.rect.y0, annot.rect.width, annot.rect.height)
+        if area.isEmpty():
+            area = QRectF(annot.rect.x0, annot.rect.y0, 1.0, 1.0)
+        target = item.mapRectToScene(area)
+        visible = self.mapToScene(self.viewport().rect()).boundingRect()
+        if pno != self._current_page or not visible.contains(target):
+            self.centerOn(target.center())
+        self._set_current_page(pno)
+        self._settle.start()
+        self.select_annot(annot)
+        return annot
 
     def _handle_at(self, pno: int, point: QPointF) -> Handle | None:
         """Which grip (if any) is under a page-space point."""
@@ -1697,6 +1819,8 @@ class PdfView(QGraphicsView):
         if event.button() != Qt.MouseButton.LeftButton:
             super().mousePressEvent(event)
             return
+        self._stop_scroll_animation()
+        self._pending_link = None
         position = event.position().toPoint()
         if self._editor is not None:
             scene_point = self.mapToScene(position)
@@ -1772,6 +1896,13 @@ class PdfView(QGraphicsView):
                 return
         elif self._tool is Tool.HAND:
             # Pure navigation: never select annotations or text, never edit.
+            # Plain clicks on a PDF link follow it; drags still pan the viewport.
+            if item is not None and self._doc is not None:
+                page_point = item.mapFromScene(self.mapToScene(position))
+                link = self._doc.link_at(item.pno, _to_point(page_point))
+                if link is not None:
+                    self._pending_link = link
+                    self._pending_link_origin = position
             super().mousePressEvent(event)
             return
         elif self._tool is Tool.TEXT_SELECT:
@@ -1833,6 +1964,10 @@ class PdfView(QGraphicsView):
                             )
                             event.accept()
                             return
+                        link = self._doc.link_at(item.pno, _to_point(page_point))
+                        if link is not None:
+                            self._pending_link = link
+                            self._pending_link_origin = position
                         if self._doc.has_text_near(item.pno, _to_point(page_point)):
                             self._text_sel_dragging = True
                             self._text_sel_page = item.pno
@@ -1884,6 +2019,13 @@ class PdfView(QGraphicsView):
                 item.update()
             event.accept()
             return
+        if self._pending_link is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            travel = max(
+                abs(position.x() - self._pending_link_origin.x()),
+                abs(position.y() - self._pending_link_origin.y()),
+            )
+            if travel >= DRAG_SLOP_PX:
+                self._pending_link = None
         if self._text_sel_dragging and event.buttons() & Qt.MouseButton.LeftButton:
             travel = max(
                 abs(position.x() - self._text_sel_origin.x()),
@@ -1895,7 +2037,7 @@ class PdfView(QGraphicsView):
             return
         if self._tool is Tool.FORM and not event.buttons():
             self._update_field_hover(position)
-        if self._tool is Tool.SELECT and not event.buttons():
+        elif self._tool in (Tool.SELECT, Tool.HAND) and not event.buttons():
             self._update_hover_cursor(position)
         elif self._tool is Tool.PAGE_TEXT and not event.buttons():
             self._update_block_hover(position)
@@ -1906,6 +2048,16 @@ class PdfView(QGraphicsView):
             super().mouseReleaseEvent(event)
             return
         position = event.position().toPoint()
+        pending_link = self._pending_link
+        self._pending_link = None
+        clicked_link: PdfLink | None = None
+        if pending_link is not None:
+            travel = max(
+                abs(position.x() - self._pending_link_origin.x()),
+                abs(position.y() - self._pending_link_origin.y()),
+            )
+            if travel < DRAG_SLOP_PX:
+                clicked_link = pending_link
 
         if self._drag_handle is not None:
             self._end_box_drag(position)
@@ -1930,9 +2082,13 @@ class PdfView(QGraphicsView):
             return
         if self._text_sel_dragging:
             self._end_text_selection(position)
+            if clicked_link is not None:
+                self._activate_link(clicked_link)
             event.accept()
             return
         super().mouseReleaseEvent(event)
+        if clicked_link is not None:
+            self._activate_link(clicked_link)
 
     def mouseDoubleClickEvent(self, event) -> None:
         if self._editor is not None:
@@ -2023,30 +2179,47 @@ class PdfView(QGraphicsView):
             self.begin_text(item, origin)
 
     def _update_hover_cursor(self, position) -> None:
-        """Advertise move/resize affordances while hovering a selected box."""
+        """Advertise move/resize, link, and text affordances while hovering."""
         cursor = Qt.CursorShape.OpenHandCursor
+        hovered_link: PdfLink | None = None
         item = self.page_item_at(position)
         if item is not None:
             page_point = item.mapFromScene(self.mapToScene(position))
-            handle = self._handle_at(item.pno, page_point)
-            if handle is not None:
-                cursor = _HANDLE_CURSORS[handle]
-            elif self._pick(item.pno, page_point) is not None or (
-                self._doc is not None
-                and self._doc.field_at(
-                    item.pno, self._doc.to_page_point(item.pno, _to_point(page_point))
-                )
-                is not None
-            ):
-                cursor = Qt.CursorShape.PointingHandCursor
-            elif self._doc is not None and self._doc.has_text_near(
-                item.pno, _to_point(page_point)
-            ):
-                cursor = Qt.CursorShape.IBeamCursor
+            if self._tool is Tool.HAND:
+                if self._doc is not None:
+                    link = self._doc.link_at(item.pno, _to_point(page_point))
+                    if link is not None:
+                        cursor = Qt.CursorShape.PointingHandCursor
+                        hovered_link = link
+            else:
+                handle = self._handle_at(item.pno, page_point)
+                if handle is not None:
+                    cursor = _HANDLE_CURSORS[handle]
+                elif self._pick(item.pno, page_point) is not None or (
+                    self._doc is not None
+                    and self._doc.field_at(
+                        item.pno, self._doc.to_page_point(item.pno, _to_point(page_point))
+                    )
+                    is not None
+                ):
+                    cursor = Qt.CursorShape.PointingHandCursor
+                elif self._doc is not None:
+                    link = self._doc.link_at(item.pno, _to_point(page_point))
+                    if link is not None:
+                        cursor = Qt.CursorShape.PointingHandCursor
+                        hovered_link = link
+                    elif self._doc.has_text_near(item.pno, _to_point(page_point)):
+                        cursor = Qt.CursorShape.IBeamCursor
+        self._set_hover_link(hovered_link)
         if self.viewport().cursor().shape() != cursor:
             self.viewport().setCursor(cursor)
 
+    def leaveEvent(self, event) -> None:
+        self._set_hover_link(None)
+        super().leaveEvent(event)
+
     def wheelEvent(self, event: QWheelEvent) -> None:
+        self._stop_scroll_animation()
         if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
             steps = event.angleDelta().y() / 120.0
             if steps:
