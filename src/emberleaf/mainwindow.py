@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from pathlib import Path
 
 from PySide6.QtCore import QPoint, QRectF, QSize, Qt, QTimer, QUrl, Slot
@@ -119,6 +120,10 @@ log = logging.getLogger(__name__)
 ZOOM_PRESETS = ["Fit width", "Fit page", "50%", "75%", "100%", "125%", "150%", "200%", "400%"]
 #: How often the current page/zoom is flushed to SQLite while reading.
 STATE_FLUSH_MS = 4000
+#: Debounce delay before automatically saving annotations after the last edit.
+AUTOSAVE_DELAY_MS = 1500
+#: Upper bound on deferring autosave during continuous uninterrupted edits.
+AUTOSAVE_MAX_WAIT_MS = 6000
 
 
 class MainWindow(QMainWindow):
@@ -142,6 +147,9 @@ class MainWindow(QMainWindow):
         self._suppress_sync = False
         self._closing = False
         self._theme = "dark"
+        self._autosave_enabled = (self.store.get_setting("autosave", "1") or "1") == "1"
+        self.autosave_delay_ms = AUTOSAVE_DELAY_MS
+        self.autosave_max_wait_ms = AUTOSAVE_MAX_WAIT_MS
         self._page_layout = parse_page_layout(
             self.store.get_setting("page_layout", PageLayout.CONTINUOUS.value)
         )
@@ -276,7 +284,9 @@ class MainWindow(QMainWindow):
                 pno, xref, text, tab=target
             )
         )
-        view.editingChanged.connect(active(tab, self._on_editing_changed))
+        view.editingChanged.connect(
+            lambda editing, target=tab: self._on_tab_editing_changed(target, editing)
+        )
         view.uncommittedEditChanged.connect(active(tab, self._on_uncommitted_edit_changed))
         view.pageTextChanged.connect(
             lambda pno, block, text, target=tab: self._on_page_text_changed(
@@ -291,12 +301,17 @@ class MainWindow(QMainWindow):
                 pno, xref, before, after, before_target, tab=target
             )
         )
-        view.formEditingChanged.connect(active(tab, self._on_form_editing_changed))
+        view.formEditingChanged.connect(
+            lambda editing, target=tab: self._on_tab_form_editing_changed(target, editing)
+        )
         view.contextMenuRequested.connect(active(tab, self._on_canvas_context_menu))
         tab.undo_stack.pageDirty.connect(
             lambda pno, target=tab: self._on_page_dirty(pno, tab=target)
         )
         tab.undo_stack.changed.connect(active(tab, self._update_undo_actions))
+        tab.autosave_timer.timeout.connect(
+            lambda target=tab: self._autosave_tab(target)
+        )
         self.suite.connect_tab(tab)
         tab.nav_history.changed.connect(active(tab, self._update_nav_actions))
         # The chapter scan has to land even when its tab is in the background, so the
@@ -342,6 +357,14 @@ class MainWindow(QMainWindow):
         self.act_save_as = QAction("Save as...", self)
         self.act_save_as.setShortcut(QKeySequence.StandardKey.SaveAs)
         self.act_save_as.triggered.connect(self.save_as)
+
+        self.act_autosave = QAction("Autosave", self)
+        self.act_autosave.setCheckable(True)
+        self.act_autosave.setChecked(self._autosave_enabled)
+        self.act_autosave.setToolTip(
+            "Automatically save annotations into the PDF shortly after editing"
+        )
+        self.act_autosave.toggled.connect(self._on_autosave_toggled)
 
         self.act_print = QAction("Print", self)
         self.act_print.setShortcut(QKeySequence.StandardKey.Print)
@@ -877,6 +900,7 @@ class MainWindow(QMainWindow):
         self.file_menu.addSeparator()
         self.file_menu.addAction(self.act_save)
         self.file_menu.addAction(self.act_save_as)
+        self.file_menu.addAction(self.act_autosave)
         self.file_menu.addSeparator()
         self.file_menu.addMenu(self.print_menu)
         self.file_menu.addSeparator()
@@ -2043,6 +2067,7 @@ class MainWindow(QMainWindow):
         tab.chapters = []
         tab.chapters_source = "loading"
         tab.chapter_finder.start(tab.doc)
+        self._schedule_autosave(tab)
 
         if tab is not self.tab:
             return
@@ -2887,6 +2912,7 @@ class MainWindow(QMainWindow):
         for pno in affected_pages:
             tab.view.invalidate_page(pno)
         self._refresh_tab_title(tab)
+        self._schedule_autosave(tab)
 
         if tab is self.tab:
             for pno in affected_pages:
@@ -3008,6 +3034,14 @@ class MainWindow(QMainWindow):
             message += f" - it grew by {command.lines_added} {lines}"
         self.status_right.setText(message)
 
+    def _on_tab_editing_changed(self, tab: DocumentTab, editing: bool) -> None:
+        if editing:
+            tab.autosave_timer.stop()
+        else:
+            self._schedule_autosave(tab)
+        if tab is self.tab:
+            self._on_editing_changed(editing)
+
     @Slot(bool)
     def _on_editing_changed(self, editing: bool) -> None:
         """The editor has no chrome of its own, so the hint lives in the status bar."""
@@ -3024,6 +3058,14 @@ class MainWindow(QMainWindow):
     @Slot(bool)
     def _on_uncommitted_edit_changed(self, _dirty: bool) -> None:
         self._update_enabled()
+
+    def _on_tab_form_editing_changed(self, tab: DocumentTab, editing: bool) -> None:
+        if editing:
+            tab.autosave_timer.stop()
+        else:
+            self._schedule_autosave(tab)
+        if tab is self.tab:
+            self._on_form_editing_changed(editing)
 
     @Slot(bool)
     def _on_form_editing_changed(self, editing: bool) -> None:
@@ -3469,6 +3511,7 @@ class MainWindow(QMainWindow):
                 # Editing the page's text can add or remove hits on it.
                 self.search.refresh_page(pno)
         self._refresh_tab_title(tab)
+        self._schedule_autosave(tab)
         if tab is not self.tab:
             return
         self.suite.on_document_changed(pno)
@@ -3707,9 +3750,82 @@ class MainWindow(QMainWindow):
         self._update_title()
         self._refresh_tab_title(tab)
         self._update_enabled()
+        self._schedule_autosave(tab)
         if tab is self.tab:
             self.status_right.setText("Document properties updated")
         return True
+
+    @property
+    def autosave_enabled(self) -> bool:
+        return self._autosave_enabled
+
+    def set_autosave_enabled(self, enabled: bool) -> None:
+        """Enable or disable automatic saving of edits and persist the setting."""
+        value = bool(enabled)
+        self._autosave_enabled = value
+        self.store.set_setting("autosave", "1" if value else "0")
+        self._suppress_sync = True
+        self.act_autosave.setChecked(value)
+        self._suppress_sync = False
+        if value:
+            for tab in self.tabs.tabs():
+                self._schedule_autosave(tab)
+        else:
+            for tab in self.tabs.tabs():
+                tab.autosave_timer.stop()
+                tab.autosave_first_dirty = None
+
+    @Slot(bool)
+    def _on_autosave_toggled(self, checked: bool) -> None:
+        if self._suppress_sync:
+            return
+        self.set_autosave_enabled(checked)
+        self.status_right.setText("Autosave enabled" if checked else "Autosave disabled")
+
+    def _schedule_autosave(self, tab: DocumentTab | None) -> None:
+        """Arm (or reset) a tab's debounced autosave timer when it has unsaved changes."""
+        if tab is None:
+            return
+        if (
+            not self._autosave_enabled
+            or self._closing
+            or tab.doc is None
+            or tab.doc.closed
+            or tab.doc.path is None
+            or not tab.doc.dirty
+        ):
+            tab.autosave_timer.stop()
+            tab.autosave_first_dirty = None
+            return
+        if tab.view.text_editor_active or tab.view.form_editor_active:
+            tab.autosave_timer.stop()
+            return
+        now = time.monotonic()
+        if tab.autosave_first_dirty is None:
+            tab.autosave_first_dirty = now
+        elapsed_ms = (now - tab.autosave_first_dirty) * 1000.0
+        remaining_max = max(0, int(self.autosave_max_wait_ms - elapsed_ms))
+        delay = max(0, min(int(self.autosave_delay_ms), remaining_max))
+        tab.autosave_timer.start(delay)
+
+    def _autosave_tab(self, tab: DocumentTab | None) -> bool:
+        """Flush a single tab's dirty annotations to disk quietly and safely."""
+        if (
+            not self._autosave_enabled
+            or self._closing
+            or tab is None
+            or self.tabs.indexOf(tab) < 0
+            or tab.doc is None
+            or tab.doc.closed
+            or tab.doc.path is None
+            or not tab.doc.dirty
+        ):
+            if tab is not None:
+                tab.autosave_first_dirty = None
+            return False
+        if tab.view.text_editor_active or tab.view.form_editor_active:
+            return False
+        return self._write(tab.doc.path, tab, autosave=True)
 
     @Slot()
     def save(self) -> bool:
@@ -3739,13 +3855,23 @@ class MainWindow(QMainWindow):
             path += ".pdf"
         return self._write(path, tab)
 
-    def _write(self, path: str | Path, tab: DocumentTab | None = None) -> bool:
+    def _write(
+        self, path: str | Path, tab: DocumentTab | None = None, *, autosave: bool = False
+    ) -> bool:
         tab = tab or self.tab
         assert tab is not None and tab.doc is not None
-        self._commit_tab_editor(tab)
+        tab.autosave_timer.stop()
+        tab.autosave_first_dirty = None
+        if not autosave:
+            self._commit_tab_editor(tab)
         try:
-            xrefs_kept = tab.doc.save(path)
+            xrefs_kept = tab.doc.save(path, compact=not autosave)
         except PdfError as exc:
+            if autosave:
+                log.warning("autosave failed for %s: %s", path, exc)
+                if tab is self.tab:
+                    self.status_right.setText(f"Autosave failed: {exc}")
+                return False
             QMessageBox.critical(self, APP_NAME, f"Could not save:\n{exc}")
             return False
         if not xrefs_kept:
@@ -3757,17 +3883,22 @@ class MainWindow(QMainWindow):
                 self.annotations.set_document(tab.doc)
         else:
             tab.view.refresh_selection()
-        tab.renderer.invalidate()
-        tab.view.viewport().update()
+        if not autosave or not xrefs_kept:
+            tab.renderer.invalidate()
+            tab.view.viewport().update()
         self.persist_state(tab)
         self._update_title()
         self._refresh_tab_title(tab)
         self._update_enabled()
         self._save_session()
-        mode = "incremental" if xrefs_kept else "rewritten"
         if tab is self.tab:
-            self.status_right.setText(f"Saved ({mode})")
-            self.status_file.setText(str(tab.doc.path))
+            if autosave:
+                if self._link_hover_preview is None:
+                    self.status_right.setText("Autosaved")
+            else:
+                mode = "incremental" if xrefs_kept else "rewritten"
+                self.status_right.setText(f"Saved ({mode})")
+                self.status_file.setText(str(tab.doc.path))
         return True
 
     def maybe_save(self) -> bool:
@@ -3778,9 +3909,13 @@ class MainWindow(QMainWindow):
         """Ask about one tab's unsaved annotations. False aborts whatever prompted it."""
         if tab is None or tab.doc is None:
             return True
+        had_editor = tab.view.text_editor_active or tab.view.form_editor_active
         self._commit_tab_editor(tab)
         if not tab.doc.dirty:
             return True
+        if not had_editor and self._autosave_enabled and tab.doc.path is not None:
+            if self._write(tab.doc.path, tab, autosave=True):
+                return True
         if tab is not self.tab:
             # Make it obvious which document is being asked about.
             index = self.tabs.indexOf(tab)

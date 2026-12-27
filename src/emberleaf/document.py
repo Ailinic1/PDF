@@ -7,6 +7,7 @@ import logging
 import math
 import os
 import re
+import tempfile
 import threading
 import urllib.parse
 from collections.abc import Sequence
@@ -60,6 +61,10 @@ TEXT_INSET = 0.0
 #: PDF annotation flag bit 2: "do not display". Used while a note is being edited
 #: in place, so its baked-in appearance does not show through the live text.
 HIDDEN_FLAG = 1 << 1
+#: PDF annotation flag bit 3: include the annotation when printing.
+PRINT_FLAG = 1 << 2
+#: PDF annotation flag bit 6: do not render on screen.
+NO_VIEW_FLAG = 1 << 5
 
 #: Prefix of the resource names Emberleaf gives fonts it embeds to rewrite text
 #: with. The rest of the name is a digest of the font program, so one page can carry
@@ -529,6 +534,8 @@ class PdfDocument:
         self.embedded_fonts = False
         #: Whether structural page edits require a full rewrite with garbage collection.
         self._needs_full_rewrite = False
+        #: Whether permanent redactions were applied and must be garbage-collected on disk.
+        self._must_purge_redactions = False
         self.dirty = False
         #: The password the file was unlocked with, needed again whenever the
         #: document is re-read from memory (see :meth:`restore`).
@@ -1037,6 +1044,39 @@ class PdfDocument:
             self._touch(pno)
             return annot.xref
 
+    def _markup_quads(
+        self, page, rects: Sequence["pymupdf.Rect"]
+    ) -> list["pymupdf.Quad"]:
+        """Convert display-space rectangles into normalised unrotated quads. Lock held."""
+        page_rot = int(page.rotation) % 360
+        dm = page.derotation_matrix
+        quads: list[pymupdf.Quad] = []
+        for raw in rects:
+            box = pymupdf.Rect(raw).normalize()
+            if box.is_empty or box.width <= 0 or box.height <= 0:
+                continue
+            page_box = (box * dm).normalize() if page_rot else box
+            if page_box.is_empty:
+                continue
+            quads.append(page_box.quad)
+        if not quads:
+            raise PdfError("No valid rectangles for markup annotation.")
+        return quads
+
+    def _finalise_markup(
+        self, pno: int, annot, color: tuple[float, float, float], kind_label: str
+    ) -> int:
+        """Apply colour, visibility flags and appearance stream to a new markup. Lock held."""
+        if annot is None:
+            raise PdfError(f"Could not create {kind_label} annotation.")
+        annot.set_colors(stroke=color)
+        annot.set_info(title="Emberleaf")
+        flags = (annot.flags | PRINT_FLAG) & ~(HIDDEN_FLAG | NO_VIEW_FLAG)
+        annot.set_flags(flags)
+        annot.update()
+        self._touch(pno)
+        return annot.xref
+
     def add_highlight(
         self,
         pno: int,
@@ -1046,18 +1086,9 @@ class PdfDocument:
         """Insert a real Highlight annotation covering ``rects`` (display space); return its xref."""
         with self.lock:
             page = self.doc[pno]
-            page_rot = int(page.rotation) % 360
-            dm = page.derotation_matrix
-            quads = [
-                (pymupdf.Rect(r) * dm).quad if page_rot else pymupdf.Rect(r).quad
-                for r in rects
-            ]
+            quads = self._markup_quads(page, rects)
             annot = page.add_highlight_annot(quads=quads)
-            annot.set_colors(stroke=color)
-            annot.set_info(title="Emberleaf")
-            annot.update()
-            self._touch(pno)
-            return annot.xref
+            return self._finalise_markup(pno, annot, color, "highlight")
 
     def add_strikethrough(
         self,
@@ -1068,18 +1099,9 @@ class PdfDocument:
         """Insert a real StrikeOut annotation covering ``rects`` (display space); return its xref."""
         with self.lock:
             page = self.doc[pno]
-            page_rot = int(page.rotation) % 360
-            dm = page.derotation_matrix
-            quads = [
-                (pymupdf.Rect(r) * dm).quad if page_rot else pymupdf.Rect(r).quad
-                for r in rects
-            ]
+            quads = self._markup_quads(page, rects)
             annot = page.add_strikeout_annot(quads=quads)
-            annot.set_colors(stroke=color)
-            annot.set_info(title="Emberleaf")
-            annot.update()
-            self._touch(pno)
-            return annot.xref
+            return self._finalise_markup(pno, annot, color, "strikethrough")
 
     def add_strikeout(
         self,
@@ -1098,18 +1120,9 @@ class PdfDocument:
         """Insert a real Underline annotation covering ``rects`` (display space); return its xref."""
         with self.lock:
             page = self.doc[pno]
-            page_rot = int(page.rotation) % 360
-            dm = page.derotation_matrix
-            quads = [
-                (pymupdf.Rect(r) * dm).quad if page_rot else pymupdf.Rect(r).quad
-                for r in rects
-            ]
+            quads = self._markup_quads(page, rects)
             annot = page.add_underline_annot(quads=quads)
-            annot.set_colors(stroke=color)
-            annot.set_info(title="Emberleaf")
-            annot.update()
-            self._touch(pno)
-            return annot.xref
+            return self._finalise_markup(pno, annot, color, "underline")
 
     def add_squiggly(
         self,
@@ -1120,18 +1133,9 @@ class PdfDocument:
         """Insert a real Squiggly annotation covering ``rects`` (display space); return its xref."""
         with self.lock:
             page = self.doc[pno]
-            page_rot = int(page.rotation) % 360
-            dm = page.derotation_matrix
-            quads = [
-                (pymupdf.Rect(r) * dm).quad if page_rot else pymupdf.Rect(r).quad
-                for r in rects
-            ]
+            quads = self._markup_quads(page, rects)
             annot = page.add_squiggly_annot(quads=quads)
-            annot.set_colors(stroke=color)
-            annot.set_info(title="Emberleaf")
-            annot.update()
-            self._touch(pno)
-            return annot.xref
+            return self._finalise_markup(pno, annot, color, "squiggly")
 
     def add_redaction(
         self,
@@ -1291,6 +1295,7 @@ class PdfDocument:
                 self._touch(pno)
             if applied_total > 0:
                 self._needs_full_rewrite = True
+                self._must_purge_redactions = True
         return applied_total, affected_pages
 
     def delete_annot(self, pno: int, xref: int) -> bool:
@@ -1900,20 +1905,14 @@ class PdfDocument:
         """Underline or squiggly-underline text: ``kind`` is ``underline`` or ``squiggly``."""
         with self.lock:
             page = self.doc[pno]
-            page_rot = int(page.rotation) % 360
-            dm = page.derotation_matrix
-            quads = [
-                (pymupdf.Rect(r) * dm).quad if page_rot else pymupdf.Rect(r).quad
-                for r in rects
-            ]
+            quads = self._markup_quads(page, rects)
             if kind == "squiggly":
                 annot = page.add_squiggly_annot(quads=quads)
             elif kind == "underline":
                 annot = page.add_underline_annot(quads=quads)
             else:
                 raise ValueError(f"unknown text markup {kind!r}")
-            annot.set_colors(stroke=color)
-            return self._finish(pno, annot)
+            return self._finalise_markup(pno, annot, color, kind)
 
     def add_shape(
         self,
@@ -2222,10 +2221,7 @@ class PdfDocument:
         self._blocks.pop(pno, None)
         self.search_cache.pop(pno, None)
 
-    def _touch_all(self) -> None:
-        """Invalidate every per-page cache after a structural page edit."""
-        self.dirty = True
-        self._needs_full_rewrite = True
+    def _clear_caches(self) -> None:
         self._readings.clear()
         self._text_annots.clear()
         self._annots.clear()
@@ -2236,6 +2232,12 @@ class PdfDocument:
         self._form_fields.clear()
         self._blocks.clear()
         self.search_cache.clear()
+
+    def _touch_all(self) -> None:
+        """Invalidate every per-page cache after a structural page edit."""
+        self.dirty = True
+        self._needs_full_rewrite = True
+        self._clear_caches()
 
     # -- page organisation (reorder, insert, delete, extract) ---------------
 
@@ -2679,11 +2681,26 @@ class PdfDocument:
             except Exception:  # pragma: no cover - defensive
                 return False
 
-    def save(self, path: str | Path | None = None) -> bool:
-        """Save the document. Returns ``True`` if xrefs survived (incremental save).
+    def save(self, path: str | Path | None = None, *, compact: bool = True) -> bool:
+        """Atomically save the document and verify every annotation survived on disk.
 
-        A ``False`` return means the file was rewritten and object numbers may have
-        been renumbered, so any xref-keyed undo history must be discarded.
+        Returns ``True`` if object numbers (xrefs) survived verbatim, so xref-keyed
+        undo history and canvas selection remain valid. A ``False`` return means
+        objects were compacted/renumbered (e.g. Save As, font subsetting, structural
+        page edits, or redaction purging), so callers should discard xref-keyed undo
+        history.
+
+        Never uses un-reopened MuPDF incremental appends: in MuPDF 1.28+, calling
+        ``save(incremental=True)`` more than once on the same open ``Document``
+        overwrites earlier incremental saves from the original file offset and
+        silently drops earlier highlights and strikethroughs. Instead, every save
+        writes a clean, single-revision PDF to a temporary sibling file, fsyncs and
+        reopens it to verify page count and annotations, atomically swaps it into
+        place with ``os.replace``, and reopens the live document from the saved file.
+
+        When ``compact`` is ``False`` (used by autosave), ``garbage=0`` is preferred
+        unless permanent redactions must be purged, keeping xrefs and undo history
+        intact across autosaves.
         """
         target = Path(path).resolve() if path else self.path
         if target is None:
@@ -2692,76 +2709,184 @@ class PdfDocument:
         in_place = self.path is not None and target == self.path
         try:
             with self.lock:
-                if (
-                    in_place
-                    and not self.embedded_fonts
-                    and not self.from_memory
-                    and not self._needs_full_rewrite
-                    and self.can_save_incrementally()
-                ):
-                    self.doc.save(
-                        str(target), incremental=True, encryption=pymupdf.PDF_ENCRYPT_KEEP
-                    )
-                    self.dirty = False
-                    self.content_hash = file_hash(target)
-                    return True
+                if self.doc.is_closed:
+                    raise PdfError("Document is closed.")
 
-                if self.embedded_fonts:
-                    self._subset_fonts()
-                if in_place:
-                    # MuPDF will not rewrite the file it has open, and editing the
-                    # page's own text rules out an incremental save. Write beside it
-                    # and move the finished file into place: an interrupted save then
-                    # leaves the original untouched rather than half-written.
-                    scratch = target.with_name(f".{target.name}.emberleaf-save")
+                pw = self._password if self._password is not None else self.password
+                expected_pages, expected_counts, expected_xrefs = _annotation_inventory(
+                    self.doc
+                )
+                orig_mode: int | None = None
+                if target.exists():
                     try:
-                        self.doc.save(
-                            str(scratch),
-                            garbage=3,
-                            deflate=True,
-                            encryption=pymupdf.PDF_ENCRYPT_KEEP,
+                        orig_mode = target.stat().st_mode & 0o7777
+                    except OSError:
+                        orig_mode = None
+
+                preserve_xrefs = (
+                    in_place
+                    and not self._must_purge_redactions
+                    and (
+                        not compact
+                        or (
+                            not self.embedded_fonts
+                            and not self.from_memory
+                            and not self._needs_full_rewrite
                         )
-                        self.doc.close()
-                        os.replace(scratch, target)
-                    except Exception:
-                        scratch.unlink(missing_ok=True)
-                        raise
-                else:
-                    self.doc.save(
-                        str(target),
-                        garbage=3,
-                        deflate=True,
-                        encryption=pymupdf.PDF_ENCRYPT_KEEP,
                     )
-                    self.doc.close()
-                # Re-open from the file we just wrote so later in-place saves can be
-                # incremental again, and so our view of the xref table is accurate.
-                self.doc = pymupdf.open(str(target))
-                if self.doc.needs_pass:
-                    pw = self._password if self._password is not None else self.password
-                    if not pw or not self.doc.authenticate(pw):
-                        self.doc.close()
+                )
+
+                scratch = _make_scratch_path(target)
+                xrefs_kept = False
+                full_rewrite = not preserve_xrefs
+                try:
+                    if preserve_xrefs:
+                        verified = False
+                        xrefs_ok = False
+                        try:
+                            verified, xrefs_ok = self._write_and_verify(
+                                scratch,
+                                garbage=0,
+                                expected_pages=expected_pages,
+                                expected_counts=expected_counts,
+                                expected_xrefs=expected_xrefs,
+                                password=pw,
+                            )
+                        except Exception as exc:
+                            log.warning(
+                                "xref-preserving save failed for %s (%s); falling back to full rewrite",
+                                target,
+                                exc,
+                            )
+                            verified = False
+                        if verified:
+                            xrefs_kept = xrefs_ok
+                        else:
+                            scratch.unlink(missing_ok=True)
+                            scratch = _make_scratch_path(target)
+                            full_rewrite = True
+                            if self.embedded_fonts:
+                                self._subset_fonts()
+                            verified_full, _ = self._write_and_verify(
+                                scratch,
+                                garbage=3,
+                                expected_pages=expected_pages,
+                                expected_counts=expected_counts,
+                                expected_xrefs=expected_xrefs,
+                                password=pw,
+                            )
+                            if not verified_full:
+                                raise PdfError(
+                                    "Saved PDF failed annotation integrity verification; "
+                                    "original file was not modified."
+                                )
+                            xrefs_kept = False
+                    else:
+                        if self.embedded_fonts:
+                            self._subset_fonts()
+                        verified_full, _ = self._write_and_verify(
+                            scratch,
+                            garbage=3,
+                            expected_pages=expected_pages,
+                            expected_counts=expected_counts,
+                            expected_xrefs=expected_xrefs,
+                            password=pw,
+                        )
+                        if not verified_full:
+                            raise PdfError(
+                                "Saved PDF failed annotation integrity verification; "
+                                "original file was not modified."
+                            )
+                        xrefs_kept = False
+
+                    if orig_mode is not None:
+                        try:
+                            os.chmod(scratch, orig_mode)
+                        except OSError:
+                            pass
+
+                    os.replace(scratch, target)
+                except Exception:
+                    scratch.unlink(missing_ok=True)
+                    raise
+
+                # Reopen from the newly replaced file so MuPDF's internal file view
+                # matches disk exactly, then close the superseded handle.
+                fresh = pymupdf.open(str(target))
+                if fresh.needs_pass:
+                    if not pw or not fresh.authenticate(pw):
+                        fresh.close()
                         raise PdfError("Could not re-authenticate saved PDF.")
+                old = self.doc
+                self.doc = fresh
+                try:
+                    old.close()
+                except Exception:  # pragma: no cover - already closed
+                    pass
+
+                self.path = target
+                self.dirty = False
+                if full_rewrite:
+                    self.embedded_fonts = False
+                    self.from_memory = False
+                    self._needs_full_rewrite = False
+                    self._must_purge_redactions = False
+                self._clear_caches()
+                self.content_hash = file_hash(target)
+                return xrefs_kept
+        except PdfError:
+            raise
         except Exception as exc:
             raise PdfError(str(exc)) from exc
 
-        self.path = target
-        self.dirty = False
-        self.embedded_fonts = False
-        self.from_memory = False
-        self._needs_full_rewrite = False
-        self._readings.clear()
-        self._text_annots.clear()
-        self._annots.clear()
-        self._fields.clear()
-        self._markup_annots.clear()
-        self._redact_annots.clear()
-        self._links.clear()
-        self._form_fields.clear()
-        self._blocks.clear()
-        self.search_cache.clear()
-        self.content_hash = file_hash(target)
-        return False
+    def _write_and_verify(
+        self,
+        scratch: Path,
+        *,
+        garbage: int,
+        expected_pages: int,
+        expected_counts: dict[int, dict[str, int]],
+        expected_xrefs: dict[int, set[tuple[int, str]]],
+        password: str | None,
+    ) -> tuple[bool, bool]:
+        """Write ``self.doc`` to ``scratch``, fsync it, and verify annotations. Lock held."""
+        self.doc.save(
+            str(scratch),
+            garbage=garbage,
+            deflate=True,
+            encryption=pymupdf.PDF_ENCRYPT_KEEP,
+        )
+        _fsync_file(scratch)
+
+        verify = pymupdf.open(str(scratch))
+        try:
+            if verify.needs_pass:
+                if not password or not verify.authenticate(password):
+                    raise PdfError("Could not re-authenticate saved PDF.")
+            if verify.page_count != expected_pages:
+                log.warning(
+                    "saved PDF page count mismatch: expected %d, got %d",
+                    expected_pages,
+                    verify.page_count,
+                )
+                return False, False
+            _, actual_counts, actual_xrefs = _annotation_inventory(verify)
+            for pno, subtype_counts in expected_counts.items():
+                saved_page = actual_counts.get(pno, {})
+                for subtype, count in subtype_counts.items():
+                    if saved_page.get(subtype, 0) < count:
+                        log.warning(
+                            "saved PDF lost %s annotation(s) on page %d: expected %d, got %d",
+                            subtype,
+                            pno,
+                            count,
+                            saved_page.get(subtype, 0),
+                        )
+                        return False, False
+            xrefs_ok = actual_xrefs == expected_xrefs
+            return True, xrefs_ok
+        finally:
+            verify.close()
 
 
     def _subset_fonts(self) -> None:
@@ -3131,3 +3256,54 @@ def _field_owner_xref(doc: "pymupdf.Document", xref: int) -> int:
         except (ValueError, IndexError):
             return int(xref)
     return int(xref)
+
+
+def _make_scratch_path(target: Path) -> Path:
+    """Create a unique temporary sibling path in ``target.parent`` for atomic saves."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, raw = tempfile.mkstemp(
+        prefix=f".{target.name}.",
+        suffix=".emberleaf-save",
+        dir=str(target.parent),
+    )
+    os.close(fd)
+    return Path(raw)
+
+
+def _fsync_file(path: Path) -> None:
+    """Flush a saved file's bytes to stable storage before atomic replace."""
+    try:
+        fd = os.open(str(path), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError as exc:  # pragma: no cover - exotic filesystems
+        log.debug("could not fsync %s: %s", path, exc)
+
+
+def _annotation_inventory(
+    doc: "pymupdf.Document",
+) -> tuple[int, dict[int, dict[str, int]], dict[int, set[tuple[int, str]]]]:
+    """Collect per-page annotation subtype counts and live xrefs for save verification."""
+    page_count = doc.page_count
+    counts: dict[int, dict[str, int]] = {}
+    xrefs: dict[int, set[tuple[int, str]]] = {}
+    for pno in range(page_count):
+        page = doc[pno]
+        page_counts: dict[str, int] = {}
+        page_xrefs: set[tuple[int, str]] = set()
+        for annot in page.annots() or ():
+            subtype = str(annot.type[1])
+            if subtype in MARKUP_KINDS:
+                rect = pymupdf.Rect(annot.rect)
+                if rect.is_empty:
+                    continue
+            page_counts[subtype] = page_counts.get(subtype, 0) + 1
+            if subtype != "Popup":
+                page_xrefs.add((int(annot.xref), subtype))
+        if page_counts:
+            counts[pno] = page_counts
+        if page_xrefs:
+            xrefs[pno] = page_xrefs
+    return page_count, counts, xrefs

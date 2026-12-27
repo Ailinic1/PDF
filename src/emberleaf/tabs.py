@@ -88,6 +88,10 @@ class DocumentTab(QWidget):
         self.restored = False
         #: The group this tab belongs to, if any.
         self.group: TabGroup | None = None
+        #: Per-tab debounced autosave timer, driven by :class:`MainWindow`.
+        self.autosave_timer = QTimer(self)
+        self.autosave_timer.setSingleShot(True)
+        self.autosave_first_dirty: float | None = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -122,6 +126,8 @@ class DocumentTab(QWidget):
 
     def shutdown(self) -> None:
         """Stop this tab's threads and close its document."""
+        self.autosave_timer.stop()
+        self.autosave_first_dirty = None
         self.view.cancel_text()
         self.chapter_finder.shutdown()
         self.renderer.shutdown()
