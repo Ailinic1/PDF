@@ -25,6 +25,11 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         action="store_true",
         help="start with no tabs instead of reopening the last session",
     )
+    parser.add_argument(
+        "--no-update-check",
+        action="store_true",
+        help="skip scanning the repository for updates on startup",
+    )
     return parser.parse_args(argv)
 
 
@@ -61,13 +66,19 @@ def main(argv: list[str] | None = None) -> int:
     if lock is None:
         log.debug("handed %d file(s) to the running %s", len(files), APP_NAME)
         return 0
+    restart_request = None
     try:
-        return _run(args, files, lock)
+        exit_code, restart_request = _run(args, files, lock)
     finally:
         lock.release()
+    if restart_request is not None:
+        from .updater import spawn_restart
+
+        spawn_restart(restart_request)
+    return exit_code
 
 
-def _run(args: argparse.Namespace, files: list[str], lock: InstanceLock) -> int:
+def _run(args: argparse.Namespace, files: list[str], lock: InstanceLock) -> tuple[int, object]:
     from PySide6.QtGui import QIcon
     from PySide6.QtWidgets import QApplication
 
@@ -91,12 +102,15 @@ def _run(args: argparse.Namespace, files: list[str], lock: InstanceLock) -> int:
         app.setWindowIcon(QIcon(str(path)))
 
     store = StateStore()
-    window = MainWindow(store)
+    window = MainWindow(store, verbose=args.verbose)
     window.show()
 
     if not args.no_restore:
         window.restore_session()
     window.open_files(files)
+    window.show_post_update_notice()
+    if not args.no_update_check and os.environ.get("EMBERLEAF_NO_UPDATE_CHECK") != "1":
+        window.schedule_startup_update_check()
 
     listener = None
     if lock.server is not None:
@@ -104,7 +118,7 @@ def _run(args: argparse.Namespace, files: list[str], lock: InstanceLock) -> int:
         listener.filesReceived.connect(window.receive_launch)
 
     try:
-        return app.exec()
+        return app.exec(), window.restart_request
     finally:
         if listener is not None:
             listener.close()

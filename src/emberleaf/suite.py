@@ -314,6 +314,9 @@ class EditingSuite(QObject):
                 document.addSeparator() if action is None else document.addAction(action)
 
             help_menu = QMenu("&Help", w)
+            help_menu.addAction(w.act_check_updates)
+            help_menu.addAction(w.act_auto_updates)
+            help_menu.addSeparator()
             help_menu.addAction(w.act_about)
 
             w.app_bar.add_menu_button("Edit", edit)
@@ -447,6 +450,9 @@ class EditingSuite(QObject):
             document.addSeparator() if action is None else document.addAction(action)
 
         help_menu = bar.addMenu("&Help")
+        help_menu.addAction(w.act_check_updates)
+        help_menu.addAction(w.act_auto_updates)
+        help_menu.addSeparator()
         help_menu.addAction(w.act_about)
         self.menus = {
             "file": file_menu,

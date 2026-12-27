@@ -86,6 +86,17 @@ from .search import DocumentSearch, Match
 from .suite import EditingSuite
 from .groups import TabGroup
 from .tabs import DocumentTab, DocumentTabs, Workspace
+from .updater import (
+    STARTUP_CHECK_DELAY_MS,
+    RestartRequest,
+    UpdateBuildResult,
+    UpdateCheckResult,
+    UpdateCheckWorker,
+    UpdateDialog,
+    UpdateInfo,
+    detect_running_commit,
+    discover_repo_path,
+)
 from .textedit import EditFont
 from .theme import (
     DEFAULT_HIGHLIGHT_COLOR,
@@ -127,11 +138,25 @@ AUTOSAVE_MAX_WAIT_MS = 6000
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, store: StateStore, parent: QWidget | None = None):
+    def __init__(
+        self,
+        store: StateStore,
+        parent: QWidget | None = None,
+        *,
+        verbose: bool = False,
+    ):
         super().__init__(parent)
         # Before any widget has laid text out: see register_base14().
         register_base14()
         self.store = store
+        self._verbose = verbose
+        self.restart_request: RestartRequest | None = None
+        self._restart_confirmed = False
+        self._update_check_worker: UpdateCheckWorker | None = None
+        self._update_dialog: UpdateDialog | None = None
+        self._startup_update_timer: QTimer | None = None
+        self._running_repo: Path | None = discover_repo_path(store=self.store)
+        self._running_commit: str | None = detect_running_commit(self._running_repo)
         self.tabs = DocumentTabs(self)
         self.workspace = Workspace(self.tabs, self)
         self.chapters = ChaptersPanel(self)
@@ -704,6 +729,24 @@ class MainWindow(QMainWindow):
         self.act_theme.setToolTip("Switch between the dark and light gray themes")
         self.act_theme.toggled.connect(self._on_theme_toggled)
 
+        self.act_check_updates = QAction("Check for Updates...", self)
+        self.act_check_updates.setToolTip(
+            "Scan the Emberleaf repository for a newer version"
+        )
+        self.act_check_updates.triggered.connect(
+            lambda _checked=False: self.check_for_updates(interactive=True)
+        )
+
+        self.act_auto_updates = QAction("Check for Updates on Startup", self)
+        self.act_auto_updates.setCheckable(True)
+        self.act_auto_updates.setChecked(
+            (self.store.get_setting("auto_check_updates", "1") or "1") == "1"
+        )
+        self.act_auto_updates.setToolTip(
+            "Automatically scan the repository for updates when Emberleaf starts"
+        )
+        self.act_auto_updates.toggled.connect(self._on_auto_updates_toggled)
+
         self.act_about = QAction("About Emberleaf", self)
         self.act_about.triggered.connect(self._show_about)
 
@@ -878,6 +921,12 @@ class MainWindow(QMainWindow):
             self.act_next: ToolInfo("Next Page", "Ctrl+Right", "Jump to next page", "next_page"),
             self.act_theme: ToolInfo(
                 "Theme", "Ctrl+Shift+L", "Switch between dark and light themes", "theme_light"
+            ),
+            self.act_check_updates: ToolInfo(
+                "Check for Updates",
+                "",
+                "Scan the repository for a newer version and rebuild",
+                "update",
             ),
         }
         for action, info in self._tool_infos.items():
@@ -1510,7 +1559,7 @@ class MainWindow(QMainWindow):
         targets = [tab] if tab is not None else self.tabs.tabs()
         for target in targets:
             doc = target.doc
-            if doc is None or doc.path is None:
+            if doc is None or doc.path is None or not target.restored:
                 continue
             state = ViewState(
                 page=target.view.current_page,
@@ -4136,6 +4185,178 @@ class MainWindow(QMainWindow):
             "<p>Rendering and annotation by PyMuPDF; interface by Qt / PySide6.</p>",
         )
 
+    # -- self-updates -------------------------------------------------------
+
+    def show_post_update_notice(self) -> None:
+        """Show a status notice once after restarting into a newly built version."""
+        updated = (self.store.get_setting("just_updated_to", "") or "").strip()
+        if not updated:
+            return
+        self.store.set_setting("just_updated_to", "")
+        self.status_right.setText(f"Updated to {updated}")
+
+    @Slot(bool)
+    def _on_auto_updates_toggled(self, checked: bool) -> None:
+        self.store.set_setting("auto_check_updates", "1" if checked else "0")
+
+    def schedule_startup_update_check(
+        self,
+        delay_ms: int = STARTUP_CHECK_DELAY_MS,
+        repo_path: Path | None = None,
+    ) -> None:
+        """Schedule a non-blocking repository scan shortly after startup."""
+        if (self.store.get_setting("auto_check_updates", "1") or "1") != "1":
+            return
+        if self._startup_update_timer is not None:
+            self._startup_update_timer.stop()
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        timer.timeout.connect(
+            lambda: self.check_for_updates(interactive=False, repo_path=repo_path)
+        )
+        self._startup_update_timer = timer
+        timer.start(max(0, int(delay_ms)))
+
+    def check_for_updates(
+        self,
+        *,
+        interactive: bool = True,
+        repo_path: Path | None = None,
+        running_commit: str | None = None,
+        fetch: bool = True,
+    ) -> bool:
+        """Scan the Emberleaf repository in the background for a newer version."""
+        if self._closing:
+            return False
+        if self._update_check_worker is not None and self._update_check_worker.isRunning():
+            return False
+        if interactive:
+            self.status_right.setText("Checking for updates...")
+        effective_commit = running_commit
+        if effective_commit is None:
+            if repo_path is None or (
+                self._running_repo is not None
+                and repo_path.resolve() == self._running_repo.resolve()
+            ):
+                effective_commit = self._running_commit
+        worker = UpdateCheckWorker(
+            repo_path=repo_path,
+            store=self.store,
+            running_commit=effective_commit,
+            fetch=fetch,
+            parent=self,
+        )
+        worker.resultReady.connect(
+            lambda result, manual=interactive: self._on_update_check_done(
+                result, interactive=manual
+            )
+        )
+        self._update_check_worker = worker
+        worker.start()
+        return True
+
+    def _on_update_check_done(
+        self, result: UpdateCheckResult, *, interactive: bool
+    ) -> None:
+        if self._closing:
+            return
+        if result.status == "update_available" and result.update is not None:
+            skipped = (self.store.get_setting("skipped_update_commit", "") or "").strip()
+            if not interactive and skipped and skipped == result.update.target_commit:
+                log.debug("skipping update %s per user preference", skipped[:8])
+                return
+            self.status_right.setText(
+                f"Update available: {result.update.target_version}"
+            )
+            self.show_update_dialog(result.update)
+            return
+
+        if not interactive:
+            if result.status == "error":
+                log.debug("startup update check skipped: %s", result.error)
+            return
+
+        if result.status == "up_to_date":
+            short = result.current_commit[:8] if result.current_commit else ""
+            suffix = f" ({short})" if short else ""
+            self.status_right.setText("Up to date")
+            QMessageBox.information(
+                self,
+                f"Updates - {APP_NAME}",
+                f"{APP_NAME} {APP_VERSION}{suffix} is up to date.",
+            )
+        elif result.status == "no_repo":
+            self.status_right.setText("No repository found")
+            QMessageBox.information(
+                self,
+                f"Updates - {APP_NAME}",
+                "No Emberleaf Git repository was found.\n"
+                "Set EMBERLEAF_REPO to the repository directory to enable self-updates.",
+            )
+        else:
+            self.status_right.setText("Update check failed")
+            QMessageBox.warning(
+                self,
+                f"Updates - {APP_NAME}",
+                f"Could not check for updates:\n{result.error}",
+            )
+
+    def show_update_dialog(
+        self,
+        update: UpdateInfo,
+        *,
+        build_command: list[str] | None = None,
+        target_executable: Path | None = None,
+    ) -> bool:
+        """Display the update dialog and restart if the user builds the update."""
+        dialog = UpdateDialog(
+            update,
+            store=self.store,
+            build_command=build_command,
+            target_executable=target_executable,
+            verbose=self._verbose,
+            parent=self,
+        )
+        self._update_dialog = dialog
+        try:
+            accepted = dialog.exec() == QDialog.DialogCode.Accepted
+            # Sync the menu checkbox in case the user toggled it inside the dialog.
+            auto_enabled = (
+                self.store.get_setting("auto_check_updates", "1") or "1"
+            ) == "1"
+            if self.act_auto_updates.isChecked() != auto_enabled:
+                self.act_auto_updates.blockSignals(True)
+                self.act_auto_updates.setChecked(auto_enabled)
+                self.act_auto_updates.blockSignals(False)
+            if accepted and dialog.build_result is not None and dialog.build_result.success:
+                return self.restart_with_update(dialog.build_result)
+            return False
+        finally:
+            self._update_dialog = None
+
+    def restart_with_update(self, build_result: UpdateBuildResult) -> bool:
+        """Persist every open PDF and view state, then close so main() restarts."""
+        if not build_result.success or build_result.restart_request is None:
+            return False
+        for tab in self.tabs.tabs():
+            if not self._maybe_save_tab(tab):
+                return False
+        self.persist_state()
+        self._save_session()
+        self._save_geometry()
+        short = build_result.new_commit[:8] if build_result.new_commit else ""
+        label = (
+            f"{build_result.new_version} ({short})"
+            if short
+            else build_result.new_version
+        )
+        self.store.set_setting("just_updated_to", label)
+        self.store.set_setting("skipped_update_commit", "")
+        self.restart_request = build_result.restart_request
+        self._restart_confirmed = True
+        self.close()
+        return True
+
     # -- drag & drop --------------------------------------------------------
 
     def dragEnterEvent(self, event) -> None:
@@ -4154,11 +4375,17 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event) -> None:
         # Ask about every unsaved document, not just the one in front.
-        for tab in self.tabs.tabs():
-            if not self._maybe_save_tab(tab):
-                event.ignore()
-                return
+        if not self._restart_confirmed:
+            for tab in self.tabs.tabs():
+                if not self._maybe_save_tab(tab):
+                    event.ignore()
+                    return
         self._closing = True
+        if self._startup_update_timer is not None:
+            self._startup_update_timer.stop()
+        if self._update_check_worker is not None and self._update_check_worker.isRunning():
+            self._update_check_worker.cancel()
+            self._update_check_worker.wait(3000)
         self.persist_state()
         self._save_session()
         self._save_geometry()

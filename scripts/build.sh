@@ -53,14 +53,26 @@ fi
 echo "==> generating icons from resources/icon.svg"
 "$PY" scripts/gen_icons.py
 
-echo "==> building with PyInstaller"
-"$PY" -m PyInstaller packaging/emberleaf.spec --noconfirm --clean --log-level WARN
-
+BUNDLE_MODE="onefile"
 if [[ "${EMBERLEAF_BUNDLE:-}" == "onedir" ]]; then
-    BINARY="$ROOT/dist/emberleaf-bundle/emberleaf"
-    SIZE_OF="$ROOT/dist/emberleaf-bundle"
+    BUNDLE_MODE="onedir"
+fi
+echo "==> writing build metadata ($BUNDLE_MODE)"
+PYTHONPATH="$ROOT/src" "$PY" -m emberleaf.updater \
+    --write-build-info "$ROOT/build/build_info.json" \
+    --repo "$ROOT" \
+    --bundle-mode "$BUNDLE_MODE"
+
+DISTPATH="${EMBERLEAF_DISTPATH:-$ROOT/dist}"
+echo "==> building with PyInstaller"
+"$PY" -m PyInstaller packaging/emberleaf.spec \
+    --noconfirm --clean --log-level WARN --distpath "$DISTPATH"
+
+if [[ "$BUNDLE_MODE" == "onedir" ]]; then
+    BINARY="$DISTPATH/emberleaf-bundle/emberleaf"
+    SIZE_OF="$DISTPATH/emberleaf-bundle"
 else
-    BINARY="$ROOT/dist/emberleaf"
+    BINARY="$DISTPATH/emberleaf"
     SIZE_OF="$BINARY"
 fi
 if [[ ! -x "$BINARY" ]]; then
@@ -68,6 +80,6 @@ if [[ ! -x "$BINARY" ]]; then
     exit 1
 fi
 echo "==> built $BINARY ($(du -sh "$SIZE_OF" | cut -f1))"
-if [[ "${EMBERLEAF_BUNDLE:-}" != "onedir" ]]; then
+if [[ "$BUNDLE_MODE" != "onedir" && "$DISTPATH" == "$ROOT/dist" ]]; then
     echo "    install it with: ./scripts/install.sh"
 fi

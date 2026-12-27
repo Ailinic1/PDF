@@ -21,6 +21,9 @@ datas = [
     (str(RESOURCES / "icons"), "resources/icons"),
     (str(RESOURCES / "theme"), "resources/theme"),
 ]
+BUILD_INFO = ROOT / "build" / "build_info.json"
+if BUILD_INFO.is_file():
+    datas.append((str(BUILD_INFO), "resources"))
 
 # Libraries the host is missing that Qt needs anyway, dropped in by build.sh. They go
 # to the bundle root, which PyInstaller puts on the library search path at startup.

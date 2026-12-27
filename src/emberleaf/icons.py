@@ -48,6 +48,7 @@ ICON_CATEGORY: dict[str, str] = {
     "print": "file",
     "properties": "file",
     "file": "file",
+    "update": "view",
     # History / Clipboard / Box actions
     "undo": "history",
     "redo": "history",
@@ -358,6 +359,12 @@ GLYPHS: dict[str, list[GlyphPart]] = {
     "theme_dark": [
         ("M19 14.5A7 7 0 1 1 9.5 5a5.5 5.5 0 0 0 9.5 9.5z", True),
         "M19 14.5A7 7 0 1 1 9.5 5a5.5 5.5 0 0 0 9.5 9.5z",
+    ],
+    "update": [
+        "M20 11a8 8 0 0 0-14.5-4.5L4 8",
+        "M4 4v4h4",
+        "M4 13a8 8 0 0 0 14.5 4.5L20 16",
+        "M20 20v-4h-4",
     ],
     # ---- Chrome ------------------------------------------------------------
     "more": [

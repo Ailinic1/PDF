@@ -35,7 +35,7 @@ for test in tests/test_theme.py tests/smoke_viewer.py tests/test_state_memory.py
             tests/test_ops.py tests/test_cli.py tests/test_editing_suite.py \
             tests/test_forms_and_dialogs.py tests/test_printing.py \
             tests/test_page_layouts.py tests/test_redaction_tool.py \
-            tests/test_autosave_and_persistence.py; do
+            tests/test_autosave_and_persistence.py tests/test_self_update.py; do
     echo
     echo "==> $test"
     if "$PY" "$test"; then
