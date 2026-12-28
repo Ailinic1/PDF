@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .document import PdfDocument
+from .document import PdfDocument, pymupdf
 from .widgets import swatch_icon
 
 #: Roles used to attach annotation metadata to tree items.
@@ -79,25 +79,56 @@ def _preview_text(text: str, limit: int = _PREVIEW_LIMIT) -> str:
     return collapsed[: limit - 3].rstrip() + "..."
 
 
+def _reading_sort_key(
+    doc: PdfDocument,
+    pno: int,
+    entry: AnnotEntry,
+    anchor_rect: "pymupdf.Rect",
+) -> tuple[float, int, float, float, int]:
+    """Sort key ordering annotations by multi-column reading order on ``pno``."""
+    ey = round(entry.y, 1)
+    ex = round(entry.x, 1)
+    cols = doc.columns(pno)
+    multi = [c for c in cols if c.column_count >= 2]
+    if not multi:
+        return (ey, -1, ey, ex, entry.xref)
+    ay = float(anchor_rect.y0) + min(4.0, max(0.0, float(anchor_rect.height) / 2.0))
+    col = doc.column_at(
+        pno,
+        pymupdf.Point(
+            (float(anchor_rect.x0) + float(anchor_rect.x1)) / 2.0,
+            ay,
+        ),
+    )
+    if col is None:
+        return (ey, -1, ey, ex, entry.xref)
+    # Full-width boxes explicitly spanning across a gutter stay at their own y.
+    if (
+        float(anchor_rect.x0) < col.zone_x0 - 8.0
+        or float(anchor_rect.x1) > col.zone_x1 + 8.0
+    ):
+        return (ey, -1, ey, ex, entry.xref)
+    return (round(col.band_top, 1), col.column_index, ey, ex, entry.xref)
+
+
 def collect_page_annotations(doc: PdfDocument | None, pno: int) -> list[AnnotEntry]:
-    """Collect all supported annotations on ``pno``, sorted in page order."""
+    """Collect all supported annotations on ``pno``, sorted in reading order."""
     if doc is None or doc.closed or not (0 <= pno < doc.page_count):
         return []
 
-    entries: list[AnnotEntry] = []
+    keyed: list[tuple[tuple[float, int, float, float, int], AnnotEntry]] = []
     for annot in doc.text_annots(pno):
-        entries.append(
-            AnnotEntry(
-                pno=pno,
-                xref=annot.xref,
-                kind="FreeText",
-                label=KIND_LABELS["FreeText"],
-                text=annot.text,
-                color=annot.color,
-                y=float(annot.rect.y0),
-                x=float(annot.rect.x0),
-            )
+        entry = AnnotEntry(
+            pno=pno,
+            xref=annot.xref,
+            kind="FreeText",
+            label=KIND_LABELS["FreeText"],
+            text=annot.text,
+            color=annot.color,
+            y=float(annot.rect.y0),
+            x=float(annot.rect.x0),
         )
+        keyed.append((_reading_sort_key(doc, pno, entry, annot.rect), entry))
 
     markups = doc.markup_annots(pno)
     for annot in markups:
@@ -107,18 +138,18 @@ def collect_page_annotations(doc: PdfDocument | None, pno: int) -> list[AnnotEnt
             text = f"{covered} - {note}"
         else:
             text = covered or note
-        entries.append(
-            AnnotEntry(
-                pno=pno,
-                xref=annot.xref,
-                kind=annot.kind,
-                label=KIND_LABELS.get(annot.kind, annot.kind),
-                text=text,
-                color=annot.color,
-                y=float(annot.rect.y0),
-                x=float(annot.rect.x0),
-            )
+        anchor = annot.rects[0] if annot.rects else annot.rect
+        entry = AnnotEntry(
+            pno=pno,
+            xref=annot.xref,
+            kind=annot.kind,
+            label=KIND_LABELS.get(annot.kind, annot.kind),
+            text=text,
+            color=annot.color,
+            y=float(annot.rect.y0),
+            x=float(annot.rect.x0),
         )
+        keyed.append((_reading_sort_key(doc, pno, entry, anchor), entry))
 
     for annot in doc.redact_annots(pno):
         covered = doc.text_in_rects(pno, (annot.rect,))
@@ -127,21 +158,20 @@ def collect_page_annotations(doc: PdfDocument | None, pno: int) -> list[AnnotEnt
             text = f"{covered} - {note}"
         else:
             text = covered or note or "Area redaction"
-        entries.append(
-            AnnotEntry(
-                pno=pno,
-                xref=annot.xref,
-                kind="Redact",
-                label=KIND_LABELS["Redact"],
-                text=text,
-                color=annot.fill_color,
-                y=float(annot.rect.y0),
-                x=float(annot.rect.x0),
-            )
+        entry = AnnotEntry(
+            pno=pno,
+            xref=annot.xref,
+            kind="Redact",
+            label=KIND_LABELS["Redact"],
+            text=text,
+            color=annot.fill_color,
+            y=float(annot.rect.y0),
+            x=float(annot.rect.x0),
         )
+        keyed.append((_reading_sort_key(doc, pno, entry, annot.rect), entry))
 
-    entries.sort(key=lambda entry: (round(entry.y, 1), round(entry.x, 1), entry.xref))
-    return entries
+    keyed.sort(key=lambda item: item[0])
+    return [entry for _key, entry in keyed]
 
 
 def collect_annotations(doc: PdfDocument | None) -> list[AnnotEntry]:

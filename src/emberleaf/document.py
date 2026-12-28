@@ -21,7 +21,7 @@ except ImportError:  # pragma: no cover - older PyMuPDF
 
 from . import ops, sysfonts
 from .config import file_hash
-from .reading import Reading, read
+from .reading import ColumnBox, Reading, read
 from .textedit import (
     EditFont,
     EditResult,
@@ -74,6 +74,9 @@ EMBED_ALIAS = "EmberleafEdit"
 
 #: Words closer than this (in points) to the drag point are treated as "hit".
 _SNAP_SLOP = 36.0
+#: Vertical reach above or below a multi-column band where clicks and drags still
+#: associate with that band's columns (when no full-width text intervenes).
+_COLUMN_VERTICAL_SLOP = 42.0
 #: A text line whose direction leans further than this (the sine of its angle) from
 #: the horizontal runs sideways.
 _LEVEL = 0.1
@@ -519,6 +522,7 @@ class PdfDocument:
         self._password: str | None = None
         self._password_protected = False
         self._readings: dict[int, Reading] = {}
+        self._display_columns: dict[int, list[ColumnBox]] = {}
         self._text_annots: dict[int, list[TextAnnot]] = {}
         self._annots: dict[int, list[AnnotInfo]] = {}
         self._fields: dict[int, list[FormField]] = {}
@@ -801,9 +805,54 @@ class PdfDocument:
         if cached is None:
             with self.lock:
                 page = self.doc[pno]
+                page_rot = int(page.rotation) % 360
+                rm = page.rotation_matrix
+                dm = page.derotation_matrix
                 textpage = page.get_textpage(flags=pymupdf.TEXTFLAGS_WORDS)
                 found = page.get_text("words", textpage=textpage)
                 layout = page.get_text("dict", textpage=textpage)
+
+            if page_rot != 0 and found:
+                unrot_horiz = 0
+                disp_horiz = 0
+                disp_sideways: set[tuple[int, int]] = set()
+                for block in layout["blocks"]:
+                    b_no = block.get("number", -1)
+                    for index, line in enumerate(block.get("lines", ())):
+                        dx, dy = line["dir"]
+                        if dx > 0.9 and abs(dy) <= _LEVEL:
+                            unrot_horiz += 1
+                        ddx = dx * rm.a + dy * rm.c
+                        ddy = dx * rm.b + dy * rm.d
+                        if ddx > 0.9 and abs(ddy) <= _LEVEL:
+                            disp_horiz += 1
+                        if abs(ddy) > _LEVEL:
+                            disp_sideways.add((b_no, index))
+                if disp_horiz > unrot_horiz:
+                    disp_words = []
+                    for x0, y0, x1, y1, *rest in found:
+                        r = (pymupdf.Rect(x0, y0, x1, y1) * rm).normalize()
+                        disp_words.append((r.x0, r.y0, r.x1, r.y1, *rest))
+                    disp_reading = read(disp_words, disp_sideways)
+                    self._display_columns[pno] = list(disp_reading.column_boxes)
+                    unrot_words = []
+                    for x0, y0, x1, y1, *rest in disp_reading.words:
+                        r = (pymupdf.Rect(x0, y0, x1, y1) * dm).normalize()
+                        unrot_words.append((r.x0, r.y0, r.x1, r.y1, *rest))
+                    unrot_cols = []
+                    for cx0, cy0, cx1, cy1 in disp_reading.columns:
+                        r = (pymupdf.Rect(cx0, cy0, cx1, cy1) * dm).normalize()
+                        unrot_cols.append((r.x0, r.y0, r.x1, r.y1))
+                    unrot_boxes = _transform_column_boxes(disp_reading.column_boxes, dm)
+                    cached = Reading(
+                        unrot_words,
+                        unrot_cols,
+                        disp_reading.upright,
+                        tuple(unrot_boxes),
+                    )
+                    self._readings[pno] = cached
+                    return cached
+
             sideways = {
                 (block["number"], index)
                 for block in layout["blocks"]
@@ -813,6 +862,137 @@ class PdfDocument:
             cached = read(found, sideways)
             self._readings[pno] = cached
         return cached
+
+    def columns(self, pno: int) -> list[ColumnBox]:
+        """Detected horizontal text columns on ``pno`` in rotated display space."""
+        cached = self._display_columns.get(pno)
+        if cached is not None:
+            return list(cached)
+        reading = self.reading(pno)
+        cached = self._display_columns.get(pno)
+        if cached is not None:
+            return list(cached)
+        with self.lock:
+            page = self.doc[pno]
+            page_rot = int(page.rotation) % 360
+            rm = page.rotation_matrix
+        if page_rot == 0:
+            boxes = list(reading.column_boxes)
+        elif page_rot == 180:
+            boxes = _transform_column_boxes(reading.column_boxes, rm)
+        else:
+            # At 90/270 degrees, unrotated horizontal lines run vertically on screen,
+            # so they do not form horizontal display-space columns for typing.
+            boxes = []
+        self._display_columns[pno] = boxes
+        return list(boxes)
+
+    def _matched_multi_column_band(
+        self, pno: int, py: float
+    ) -> list[ColumnBox] | None:
+        """Return the multi-column band on ``pno`` governing display y-coordinate ``py``."""
+        cols = self.columns(pno)
+        if not any(c.column_count >= 2 for c in cols):
+            return None
+        by_band: dict[int, list[ColumnBox]] = {}
+        for col in cols:
+            by_band.setdefault(col.band_index, []).append(col)
+        bands: list[tuple[float, float, list[ColumnBox]]] = []
+        for members in by_band.values():
+            members.sort(key=lambda c: c.column_index)
+            bands.append((members[0].band_top, members[0].band_bottom, members))
+        bands.sort(key=lambda item: item[0])
+
+        direct = [item for item in bands if item[0] <= py <= item[1]]
+        if direct:
+            chosen = min(direct, key=lambda item: item[1] - item[0])[2]
+            return chosen if chosen[0].column_count >= 2 else None
+
+        best: tuple[float, float, list[ColumnBox]] | None = None
+        best_gap = _COLUMN_VERTICAL_SLOP
+        for item in bands:
+            gap = min(abs(py - item[0]), abs(py - item[1]))
+            if gap <= best_gap:
+                best = item
+                best_gap = gap
+        if best is None or best[2][0].column_count < 2:
+            return None
+
+        band_top, band_bottom, band_cols = best
+        upright_count = self.reading(pno).upright
+        disp_words = self.words(pno)[:upright_count]
+        for _x0, wy0, _x1, wy1, *_rest in disp_words:
+            ymid = (wy0 + wy1) / 2.0
+            if py < band_top and (py - 8.0 <= ymid < band_top - 1.0):
+                return None
+            if py > band_bottom and (band_bottom + 1.0 < ymid <= py + 8.0):
+                return None
+        return band_cols
+
+    def column_at(self, pno: int, point: "pymupdf.Point") -> ColumnBox | None:
+        """Return the multi-column :class:`ColumnBox` at display-space ``point``, or ``None``."""
+        band_cols = self._matched_multi_column_band(pno, float(point.y))
+        if not band_cols:
+            return None
+        px = float(point.x)
+        if px < band_cols[0].x0 - 18.0 or px > band_cols[-1].x1 + 18.0:
+            return None
+        return min(
+            band_cols,
+            key=lambda c: max(c.zone_x0 - px, 0.0, px - c.zone_x1),
+        )
+
+    def column_wrap_bounds(
+        self, pno: int, point: "pymupdf.Point", min_width: float = 36.0
+    ) -> tuple[float, float] | None:
+        """Horizontal ``(left, right)`` display-space bounds to wrap an annotation at ``point``.
+
+        Returns ``None`` on single-column pages or in full-width single-column sections
+        (such as a paper's title, abstract, or full-width figure caption), allowing the
+        annotation to use the full page width. Inside a multi-column section, returns
+        the appropriate column's horizontal limits so the annotation wraps strictly
+        within that column without bleeding across the gutter.
+        """
+        band_cols = self._matched_multi_column_band(pno, float(point.y))
+        if not band_cols:
+            return None
+        page_box = self.page_rect(pno)
+        px = float(point.x)
+        need = max(float(min_width), 36.0)
+        margin_need = max(need, 48.0)
+
+        first_col = band_cols[0]
+        last_col = band_cols[-1]
+        if px < first_col.x0:
+            margin_right = first_col.x0 - 4.0
+            if (
+                first_col.x0 - px >= 18.0
+                and margin_right - max(float(page_box.x0), px) >= margin_need
+            ):
+                return (float(page_box.x0), margin_right)
+            right_bound = _column_wrap_right(band_cols, 0)
+            return (max(float(page_box.x0), min(px, first_col.x0)), right_bound)
+
+        if px > last_col.x1:
+            margin_left = last_col.x1 + 4.0
+            if (
+                px - last_col.x1 >= 18.0
+                and float(page_box.x1) - max(px, margin_left) >= margin_need
+            ):
+                return (margin_left, float(page_box.x1))
+            return (
+                last_col.x0,
+                min(float(page_box.x1), max(last_col.x1, px)),
+            )
+
+        idx = min(
+            range(len(band_cols)),
+            key=lambda i: max(
+                band_cols[i].zone_x0 - px, 0.0, px - band_cols[i].zone_x1
+            ),
+        )
+        col = band_cols[idx]
+        return (col.x0, _column_wrap_right(band_cols, idx))
 
     def page_text_dict(self, pno: int) -> dict:
         """Full layout dictionary for a page. Locked per call so long scans interleave."""
@@ -828,19 +1008,24 @@ class PdfDocument:
         """Words merged into per-line rectangles, in reading order.
 
         Highlighting whole lines (rather than individual word boxes) is what makes the
-        result look like a real marker pen: the gaps between words get covered too.
+        result look like a real marker pen: the gaps between words get covered too,
+        while never merging across a multi-column gutter.
         """
+        disp_words = self.words(pno)
+        if not disp_words:
+            return []
+        cuts = _band_gutter_cuts(self.columns(pno))
         spans: list[LineSpan] = []
-        current_key: tuple[int, int] | None = None
-        for x0, y0, x1, y1, word, block, line, _wno in self.words(pno):
-            key = (block, line)
+        prev_word: tuple | None = None
+        for entry in disp_words:
+            x0, y0, x1, y1, word, *_rest = entry
             rect = pymupdf.Rect(x0, y0, x1, y1)
-            if key != current_key:
+            if prev_word is None or not _same_visual_line(prev_word, entry, cuts):
                 spans.append(LineSpan(rect, word))
-                current_key = key
             else:
                 previous = spans[-1]
                 spans[-1] = LineSpan(previous.rect | rect, f"{previous.text} {word}")
+            prev_word = entry
         return spans
 
     def has_text_near(self, pno: int, point: "pymupdf.Point") -> bool:
@@ -849,7 +1034,16 @@ class PdfDocument:
         if not reading.words:
             return False
         u_point = self.to_page_point(pno, point)
-        return _nearest_word(reading.words, u_point, reading.columns, reading.upright) is not None
+        return (
+            _nearest_word(
+                reading.words,
+                u_point,
+                reading.columns,
+                reading.upright,
+                reading.column_boxes,
+            )
+            is not None
+        )
 
     def has_text_at(self, pno: int, point: "pymupdf.Point", pad: float = 6.0) -> bool:
         """Whether ``point`` (in display space) lies on or closely adjacent to a word."""
@@ -877,33 +1071,23 @@ class PdfDocument:
             return [], ""
         u_start = self.to_page_point(pno, start)
         u_end = self.to_page_point(pno, end)
-        first = _nearest_word(words, u_start, reading.columns, reading.upright)
-        last = _nearest_word(words, u_end, reading.columns, reading.upright)
-        if first is None or last is None:
+        first = _nearest_word(
+            words, u_start, reading.columns, reading.upright, reading.column_boxes
+        )
+        if first is None:
+            return [], ""
+        last = _nearest_word(
+            words,
+            u_end,
+            reading.columns,
+            reading.upright,
+            reading.column_boxes,
+            allow_column_overshoot=True,
+        )
+        if last is None:
             return [], ""
         low, high = sorted((first, last))
-        selected = words[low : high + 1]
-
-        rects: list["pymupdf.Rect"] = []
-        lines: list[list[str]] = []
-        current_key: tuple[int, int] | None = None
-        for x0, y0, x1, y1, word, block, line, _wno in selected:
-            key = (block, line)
-            rect = pymupdf.Rect(x0, y0, x1, y1)
-            if key != current_key:
-                rects.append(rect)
-                lines.append([word])
-                current_key = key
-            else:
-                rects[-1] = rects[-1] | rect
-                lines[-1].append(word)
-        text = "\n".join(" ".join(line_words) for line_words in lines)
-        with self.lock:
-            page = self.doc[pno]
-            if int(page.rotation) % 360 == 0:
-                return rects, text
-            matrix = page.rotation_matrix
-        return [rect * matrix for rect in rects], text
+        return self._words_to_display_selection(pno, words[low : high + 1], reading)
 
     def snap_selection(
         self, pno: int, start: "pymupdf.Point", end: "pymupdf.Point"
@@ -912,31 +1096,37 @@ class PdfDocument:
 
         ``start`` and ``end`` are in display space, and the returned rectangles are in
         display space too. Finds the word nearest each endpoint, takes every word in
-        between in reading order, then merges them per line. Returns ``[]`` when the
-        page has no text near the drag (scanned pages); callers fall back to a plain
-        rectangle.
+        between in reading order, then merges them per line within their column.
+        Returns ``[]`` when the page has no text near the drag (scanned pages);
+        callers fall back to a plain rectangle.
         """
         return self.snap_selection_with_text(pno, start, end)[0]
 
     def _words_to_display_selection(
-        self, pno: int, selected: Sequence[tuple]
+        self,
+        pno: int,
+        selected: Sequence[tuple],
+        reading: Reading | None = None,
     ) -> tuple[list["pymupdf.Rect"], str]:
         """Convert reading-order word tuples into display-space line rects and text."""
         if not selected:
             return [], ""
+        if reading is None:
+            reading = self.reading(pno)
+        cuts = _band_gutter_cuts(reading.column_boxes)
         rects: list["pymupdf.Rect"] = []
         lines: list[list[str]] = []
-        current_key: tuple[int, int] | None = None
-        for x0, y0, x1, y1, word, block, line, _wno in selected:
-            key = (block, line)
+        prev_word: tuple | None = None
+        for entry in selected:
+            x0, y0, x1, y1, word, *_rest = entry
             rect = pymupdf.Rect(x0, y0, x1, y1)
-            if key != current_key:
+            if prev_word is None or not _same_visual_line(prev_word, entry, cuts):
                 rects.append(rect)
                 lines.append([word])
-                current_key = key
             else:
                 rects[-1] = rects[-1] | rect
                 lines[-1].append(word)
+            prev_word = entry
         text = "\n".join(" ".join(line_words) for line_words in lines)
         with self.lock:
             page = self.doc[pno]
@@ -954,10 +1144,12 @@ class PdfDocument:
         if not words:
             return [], ""
         u_point = self.to_page_point(pno, point)
-        index = _nearest_word(words, u_point, reading.columns, reading.upright)
+        index = _nearest_word(
+            words, u_point, reading.columns, reading.upright, reading.column_boxes
+        )
         if index is None:
             return [], ""
-        return self._words_to_display_selection(pno, [words[index]])
+        return self._words_to_display_selection(pno, [words[index]], reading)
 
     def line_selection_at(
         self, pno: int, point: "pymupdf.Point"
@@ -968,12 +1160,25 @@ class PdfDocument:
         if not words:
             return [], ""
         u_point = self.to_page_point(pno, point)
-        index = _nearest_word(words, u_point, reading.columns, reading.upright)
+        index = _nearest_word(
+            words, u_point, reading.columns, reading.upright, reading.column_boxes
+        )
         if index is None:
             return [], ""
-        target_key = (words[index][5], words[index][6])
-        line_words = [w for w in words if (w[5], w[6]) == target_key]
-        return self._words_to_display_selection(pno, line_words)
+        cuts = _band_gutter_cuts(reading.column_boxes)
+        start_idx = index
+        while start_idx > 0 and _same_visual_line(
+            words[start_idx - 1], words[start_idx], cuts
+        ):
+            start_idx -= 1
+        end_idx = index
+        while end_idx + 1 < len(words) and _same_visual_line(
+            words[end_idx], words[end_idx + 1], cuts
+        ):
+            end_idx += 1
+        return self._words_to_display_selection(
+            pno, words[start_idx : end_idx + 1], reading
+        )
 
     def all_page_text_selection(self, pno: int) -> tuple[list["pymupdf.Rect"], str]:
         """Select every word on ``pno`` in multi-column reading order."""
@@ -2211,6 +2416,7 @@ class PdfDocument:
     def _touch(self, pno: int) -> None:
         self.dirty = True
         self._readings.pop(pno, None)
+        self._display_columns.pop(pno, None)
         self._text_annots.pop(pno, None)
         self._annots.pop(pno, None)
         self._fields.pop(pno, None)
@@ -2223,6 +2429,7 @@ class PdfDocument:
 
     def _clear_caches(self) -> None:
         self._readings.clear()
+        self._display_columns.clear()
         self._text_annots.clear()
         self._annots.clear()
         self._fields.clear()
@@ -3040,20 +3247,163 @@ def _redaction_rect(
     return pymupdf.Rect(rect.x0 - pad, top, rect.x1 + pad, bottom)
 
 
+def _transform_column_boxes(
+    boxes: Sequence[ColumnBox], matrix: "pymupdf.Matrix"
+) -> list[ColumnBox]:
+    """Transform :class:`ColumnBox` entries by ``matrix`` and re-order bands and columns."""
+    if not boxes:
+        return []
+    by_band: dict[int, list[tuple[pymupdf.Rect, pymupdf.Rect, pymupdf.Rect]]] = {}
+    for b in boxes:
+        ink = (pymupdf.Rect(b.x0, b.y0, b.x1, b.y1) * matrix).normalize()
+        zone = (pymupdf.Rect(b.zone_x0, b.band_top, b.zone_x1, b.band_bottom) * matrix).normalize()
+        band_r = (pymupdf.Rect(b.x0, b.band_top, b.x1, b.band_bottom) * matrix).normalize()
+        by_band.setdefault(b.band_index, []).append((ink, zone, band_r))
+
+    ordered_bands = sorted(
+        by_band.values(),
+        key=lambda items: min(band_r.y0 for _ink, _zone, band_r in items),
+    )
+    out: list[ColumnBox] = []
+    for new_band_idx, items in enumerate(ordered_bands):
+        items.sort(key=lambda entry: (entry[1].x0 + entry[1].x1) / 2.0)
+        b_top = min(band_r.y0 for _ink, _zone, band_r in items)
+        b_bot = max(band_r.y1 for _ink, _zone, band_r in items)
+        count = len(items)
+        for col_idx, (ink, zone, _band_r) in enumerate(items):
+            out.append(
+                ColumnBox(
+                    x0=ink.x0,
+                    y0=ink.y0,
+                    x1=ink.x1,
+                    y1=ink.y1,
+                    zone_x0=zone.x0,
+                    zone_x1=zone.x1,
+                    band_top=b_top,
+                    band_bottom=b_bot,
+                    band_index=new_band_idx,
+                    column_index=col_idx,
+                    column_count=count,
+                )
+            )
+    return out
+
+
+def _column_wrap_right(band_cols: Sequence[ColumnBox], idx: int) -> float:
+    """Right horizontal wrap limit for column ``idx`` in ``band_cols``."""
+    col = band_cols[idx]
+    if idx + 1 < len(band_cols):
+        next_col = band_cols[idx + 1]
+        return max(col.x1, min(col.zone_x1 - 4.0, next_col.x0 - 12.0))
+    return col.x1
+
+
+def _band_gutter_cuts(
+    column_boxes: Sequence[ColumnBox],
+) -> list[tuple[float, float, float]]:
+    """Return ``(band_top, band_bottom, cut_x)`` for every multi-column gutter."""
+    cuts: list[tuple[float, float, float]] = []
+    by_band: dict[int, list[ColumnBox]] = {}
+    for box in column_boxes:
+        if box.column_count >= 2:
+            by_band.setdefault(box.band_index, []).append(box)
+    for members in by_band.values():
+        members.sort(key=lambda b: b.column_index)
+        for left_col in members[:-1]:
+            cuts.append((left_col.band_top, left_col.band_bottom, left_col.zone_x1))
+    return cuts
+
+
+def _same_visual_line(
+    prev_word: tuple,
+    curr_word: tuple,
+    gutter_cuts: Sequence[tuple[float, float, float]],
+) -> bool:
+    """Whether two words belong to the same single-column visual line."""
+    if (prev_word[5], prev_word[6]) != (curr_word[5], curr_word[6]):
+        return False
+    if curr_word[0] < prev_word[0] - 2.0:
+        return False
+    if gutter_cuts:
+        ymid = ((prev_word[1] + prev_word[3]) + (curr_word[1] + curr_word[3])) / 4.0
+        left_end = prev_word[2]
+        right_start = curr_word[0]
+        for b_top, b_bot, cut_x in gutter_cuts:
+            if (b_top - 2.0) <= ymid <= (b_bot + 2.0) and left_end <= cut_x <= right_start:
+                return False
+    return True
+
+
+def _extended_column_box(
+    words: list[tuple],
+    upright: int,
+    point: "pymupdf.Point",
+    column_boxes: Sequence[ColumnBox],
+    *,
+    max_vertical_gap: float = _SNAP_SLOP,
+) -> tuple[float, float, float, float] | None:
+    """Find the column zone owning ``point`` when ``point`` overshoots margins or band ends."""
+    multi = [b for b in column_boxes if b.column_count >= 2]
+    if not multi:
+        return None
+    by_band: dict[int, list[ColumnBox]] = {}
+    for b in column_boxes:
+        by_band.setdefault(b.band_index, []).append(b)
+    bands: list[tuple[float, float, list[ColumnBox]]] = []
+    for members in by_band.values():
+        members.sort(key=lambda b: b.column_index)
+        bands.append((members[0].band_top, members[0].band_bottom, members))
+    bands.sort(key=lambda item: item[0])
+
+    px, py = float(point.x), float(point.y)
+    # 1. Horizontally in outer margin beside a multi-column band at the same y.
+    for b_top, b_bot, members in bands:
+        if b_top <= py <= b_bot:
+            if members[0].column_count < 2:
+                return None
+            col = min(members, key=lambda c: max(c.zone_x0 - px, 0.0, px - c.zone_x1))
+            return (col.zone_x0, b_top, col.zone_x1, b_bot)
+
+    # 2. Above or below a multi-column band with no intervening upright words.
+    best: tuple[float, float, list[ColumnBox]] | None = None
+    best_gap = max_vertical_gap
+    for item in bands:
+        gap = min(abs(py - item[0]), abs(py - item[1]))
+        if gap <= best_gap:
+            best = item
+            best_gap = gap
+    if best is None or best[2][0].column_count < 2:
+        return None
+    b_top, b_bot, members = best
+    for index in range(upright):
+        _wx0, wy0, _wx1, wy1, *_rest = words[index]
+        ymid = (wy0 + wy1) / 2.0
+        if py < b_top and (py - 8.0 <= ymid < b_top - 1.0):
+            return None
+        if py > b_bot and (b_bot + 1.0 < ymid <= py + 8.0):
+            return None
+    col = min(members, key=lambda c: max(c.zone_x0 - px, 0.0, px - c.zone_x1))
+    return (col.zone_x0, b_top, col.zone_x1, b_bot)
+
+
 def _nearest_word(
     words: list[tuple],
     point: "pymupdf.Point",
     columns: Sequence[tuple[float, float, float, float]] = (),
     upright: int | None = None,
+    column_boxes: Sequence[ColumnBox] = (),
+    *,
+    allow_column_overshoot: bool = False,
 ) -> int | None:
     """Index of the word whose rectangle is closest to ``point``, or ``None``.
 
     A point inside a word wins outright; otherwise the closest word within
     :data:`_SNAP_SLOP` points is used, preferring words on the same text line. A
-    point inside one of ``columns`` only snaps to that column's words: dragging past
-    the short last line of a paragraph must not land in the column beside it. Words
-    from ``upright`` on run sideways and are only taken when the point is on one -
-    a drag starting in the margin is not after arXiv's stamp.
+    point inside (or overshooting directly above/below/beside) one of ``columns``
+    only snaps to that column's words: dragging past the short last line or bottom of
+    a column must not land in the column beside it. Words from ``upright`` on run
+    sideways and are only taken when the point is on one - a drag starting in the
+    margin is not after arXiv's stamp.
     """
     upright = len(words) if upright is None else upright
     for index in range(upright, len(words)):
@@ -3062,33 +3412,55 @@ def _nearest_word(
             return index
     candidates: Sequence[int] = range(upright)
     inside = [box for box in columns if box[0] <= point.x <= box[2] and box[1] <= point.y <= box[3]]
+    locked_to_column = False
+    target_box: tuple[float, float, float, float] | None = None
     if inside:
-        x0, y0, x1, y1 = min(inside, key=lambda box: (box[2] - box[0]) * (box[3] - box[1]))
+        target_box = min(inside, key=lambda box: (box[2] - box[0]) * (box[3] - box[1]))
+    elif column_boxes:
+        target_box = _extended_column_box(
+            words,
+            upright,
+            point,
+            column_boxes,
+            max_vertical_gap=float("inf") if allow_column_overshoot else _SNAP_SLOP,
+        )
+    if target_box is not None:
+        x0, y0, x1, y1 = target_box
         own = [
             index
             for index, word in enumerate(words[:upright])
             if x0 <= (word[0] + word[2]) / 2 <= x1 and y0 <= (word[1] + word[3]) / 2 <= y1
         ]
-        candidates = own or candidates
-    best_index: int | None = None
-    best_score = (True, float("inf"))
-    for index in candidates:
-        x0, y0, x1, y1, *_rest = words[index]
-        dx = max(x0 - point.x, 0.0, point.x - x1)
-        dy = max(y0 - point.y, 0.0, point.y - y1)
-        if dx == 0.0 and dy == 0.0:
-            return index
-        if dy > _SNAP_SLOP or (dx > _SNAP_SLOP * 4 and dy > 0.0 and not inside):
-            continue
-        # The pointed-at line wins outright: past the end of a short line means that
-        # line, however far short of the column's edge it stops, not the one below
-        # that happens to reach further. Between lines,
-        # vertical distance dominates, so the pointer stays on the nearer line.
-        score = (dy > 0.0, dx if dy == 0.0 else (dy * 4.0) ** 2 + dx**2)
-        if score < best_score:
-            best_score = score
-            best_index = index
-    return best_index
+        if own:
+            candidates = own
+            locked_to_column = True
+
+    def pick(relax_dy: bool) -> int | None:
+        best_idx: int | None = None
+        best_sc = (True, float("inf"))
+        for index in candidates:
+            wx0, wy0, wx1, wy1, *_rest = words[index]
+            dx = max(wx0 - point.x, 0.0, point.x - wx1)
+            dy = max(wy0 - point.y, 0.0, point.y - wy1)
+            if dx == 0.0 and dy == 0.0:
+                return index
+            if not relax_dy and (
+                dy > _SNAP_SLOP or (dx > _SNAP_SLOP * 4 and dy > 0.0 and not locked_to_column)
+            ):
+                continue
+            # The pointed-at line wins outright: past the end of a short line means that
+            # line, however far short of the column's edge it stops, not the one below
+            # that happens to reach further. Between lines, vertical distance dominates.
+            score = (dy > 0.0, dx if dy == 0.0 else (dy * 4.0) ** 2 + dx**2)
+            if score < best_sc:
+                best_sc = score
+                best_idx = index
+        return best_idx
+
+    chosen = pick(relax_dy=False)
+    if chosen is None and allow_column_overshoot:
+        chosen = pick(relax_dy=True)
+    return chosen
 
 
 def _resolve_target_y(doc: "pymupdf.Document", target_pno: int, to_point) -> float | None:

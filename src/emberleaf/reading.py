@@ -24,16 +24,20 @@ a set of columns keeps the top-to-bottom, left-to-right order.
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from statistics import median
 
-#: Words a line needs to count as running text when finding columns.
+#: Words a line needs to count as running text when finding columns. Shorter lines
+#: of two or three longer words in narrow columns also qualify (see ``_Line.prose``).
 PROSE_WORDS = 4
-#: Narrowest gutter, as a share of the typical line height. LaTeX's default column gap
-#: is 10 pt against a 12 pt line; word gaps never reach this, since PyMuPDF already
-#: breaks a line where the text jumps.
-MIN_GUTTER = 0.6
+#: Minimum non-space character counts for 2-word and 3-word lines in narrow columns.
+PROSE_CHARS_TWO = 13
+PROSE_CHARS_THREE = 9
+#: Narrowest gutter, as a share of the typical word-box height (~1.38x font size).
+#: Supports tight 5-10 pt academic, newspaper, and multi-column gutters while staying
+#: well wider than ordinary inter-word spaces.
+MIN_GUTTER = 0.35
 #: Lines sharing this much of their height are on the same row.
 ROW_SHARE = 0.5
 #: Empty space, in line heights, that ends a band even with a gutter on both sides: a
@@ -41,16 +45,16 @@ ROW_SHARE = 0.5
 BAND_BREAK = 2.5
 #: A heading or an equation this close (in line heights) above or below a set of
 #: columns is filed into the column it sits over.
-NEAR = 1.5
+NEAR = 1.8
 #: In a band with no gutter yet, a row that starts this far in from the band's left
 #: edge (as a share of its width) might be the first row of a set of columns. One
 #: that only stops short is a paragraph's last line.
 EDGE_SLACK = 0.25
-#: Columns are at least this share of their band's width - a three-column page gives
-#: about a third, the cells of most tables much less. A narrower strip still counts
-#: beside a column of running text, down to SIDE_SHARE: a sidebar of editors and
-#: dates next to an abstract, say.
-COLUMN_SHARE = 0.28
+#: Columns are at least this share of their band's width - supporting two-, three-,
+#: and four-column layouts while keeping narrow table cells out. A narrower strip
+#: still counts beside a column of running text, down to SIDE_SHARE: a sidebar of
+#: editors and dates next to an abstract, say.
+COLUMN_SHARE = 0.18
 SIDE_SHARE = 0.15
 #: A strip beside the columns is read on its own - a sidebar - when this share of its
 #: lines sit beside the column's, and no more than one of its items starts level with
@@ -69,13 +73,19 @@ TABLE_SHARE = 0.75
 #: margin, say - is read last, so it can neither hold a band together nor end one.
 SIDEWAYS = 3.0
 #: Running text: at least TEXT_LINES lines, most of them (TEXT_FULL) reaching across
-#: TEXT_FILL of the column. Paragraphs' last lines and headings are the exceptions.
+#: TEXT_FILL of the column, or ragged-right continuation lines reaching RAGGED_FILL.
 TEXT_LINES = 3
 TEXT_FULL = 0.6
 TEXT_FILL = 0.7
+RAGGED_FILL = 0.52
+RAGGED_FULL = 0.65
 #: A line set this far in from both sides of its text, as a share of the width, is
 #: centred - a title, an author list, a displayed equation - rather than running text.
 CENTRED = 0.05
+#: Slight overhang allowed across a gutter midpoint for a long URL or equation that
+#: clearly belongs to one column rather than spanning across columns.
+OVERHANG_COL_SHARE = 0.15
+OVERHANG_LINE_SHARE = 0.85
 
 
 @dataclass(eq=False)
@@ -101,8 +111,19 @@ class _Line:
         return (self.y0 + self.y1) / 2
 
     @property
+    def chars(self) -> int:
+        return sum(len(str(w[4])) for w in self.words)
+
+    @property
     def prose(self) -> bool:
-        return len(self.words) >= PROSE_WORDS
+        count = len(self.words)
+        if count >= PROSE_WORDS:
+            return True
+        if count == 3:
+            return self.chars >= PROSE_CHARS_THREE
+        if count == 2:
+            return self.chars >= PROSE_CHARS_TWO
+        return False
 
 
 @dataclass(eq=False)
@@ -124,16 +145,35 @@ class _Region:
         """0 for the left strip, 1.. for the columns, then the right strip.
 
         ``None`` when the line crosses a gutter: a full-width line ends the columns.
-        Overhanging an outer edge is fine; an equation or a URL often does.
+        Overhanging an outer edge or poking slightly past a gutter midpoint (such as a
+        long URL in one column) stays in the column that holds the body of the line.
         """
         if line.x1 <= self.edges[0]:
             return 0
         if line.x0 >= self.edges[-1]:
             return len(self.edges)
         inner = self.edges[1:-1]
-        if any(line.x0 < cut < line.x1 for cut in inner):
-            return None
-        return 1 + sum(1 for cut in inner if line.x0 >= cut)
+        crossed = [idx for idx, cut in enumerate(inner) if line.x0 < cut < line.x1]
+        if not crossed:
+            return 1 + sum(1 for cut in inner if line.x0 >= cut)
+        if len(crossed) == 1 and line.width > 0:
+            idx = crossed[0]
+            cut = inner[idx]
+            left_col_w = max(cut - self.edges[idx], 1.0)
+            right_col_w = max(self.edges[idx + 2] - cut, 1.0)
+            in_left = cut - line.x0
+            in_right = line.x1 - cut
+            if (
+                in_left >= OVERHANG_LINE_SHARE * line.width
+                and in_right <= OVERHANG_COL_SHARE * right_col_w
+            ):
+                return idx + 1
+            if (
+                in_right >= OVERHANG_LINE_SHARE * line.width
+                and in_left <= OVERHANG_COL_SHARE * left_col_w
+            ):
+                return idx + 2
+        return None
 
     @property
     def columns(self) -> int:
@@ -141,17 +181,55 @@ class _Region:
 
 
 @dataclass(frozen=True)
+class ColumnBox:
+    """One detected column within a horizontal band on a page.
+
+    ``x0, y0, x1, y1`` bound the column's actual text margins (ink bounds).
+    ``zone_x0, zone_x1`` reach to the gutter midpoints on either side (or the band's
+    outer text edges for outer columns). ``band_top, band_bottom`` bound the vertical
+    span of the whole band. ``band_index`` identifies the band, ``column_index`` is
+    the 0-based left-to-right column position within that band, and ``column_count``
+    is the total number of side-by-side columns (including sidebars) in that band.
+    """
+
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+    zone_x0: float
+    zone_x1: float
+    band_top: float
+    band_bottom: float
+    band_index: int
+    column_index: int
+    column_count: int
+
+
+@dataclass(frozen=True)
 class Reading:
     """A page's words in reading order, and where its columns are.
 
-    ``columns`` are ``(x0, y0, x1, y1)`` boxes, one per column of running text,
-    reaching to the middle of the gutters either side. The first ``upright`` words
-    run left to right; any after them run sideways.
+    ``columns`` are ``(x0, y0, x1, y1)`` boxes, one per column of running text (or
+    sidebar), reaching to the middle of the gutters either side. ``column_boxes``
+    carries the full per-band geometry (both ink margins and gutter zones) used to
+    constrain and wrap annotations inside the appropriate column. The first
+    ``upright`` words run left to right; any after them run sideways.
     """
 
     words: list[tuple]
     columns: list[tuple[float, float, float, float]]
     upright: int
+    column_boxes: tuple[ColumnBox, ...] = ()
+
+
+def _make_line(members: list[tuple]) -> _Line:
+    return _Line(
+        min(w[0] for w in members),
+        min(w[1] for w in members),
+        max(w[2] for w in members),
+        max(w[3] for w in members),
+        members,
+    )
 
 
 def read(words: list[tuple], sideways: Collection[tuple[int, int]] = ()) -> Reading:
@@ -166,17 +244,9 @@ def read(words: list[tuple], sideways: Collection[tuple[int, int]] = ()) -> Read
     lines = []
     for members in grouped.values():
         members.sort(key=lambda w: w[7])
-        lines.append(
-            _Line(
-                min(w[0] for w in members),
-                min(w[1] for w in members),
-                max(w[2] for w in members),
-                max(w[3] for w in members),
-                members,
-            )
-        )
+        lines.append(_make_line(members))
     if not lines:
-        return Reading([], [], 0)
+        return Reading([], [], 0, ())
     turned = [line for line in lines if (line.words[0][5], line.words[0][6]) in sideways]
     level = [line for line in lines if (line.words[0][5], line.words[0][6]) not in sideways]
     height = median(line.height for line in level or lines) or 1.0
@@ -184,14 +254,153 @@ def read(words: list[tuple], sideways: Collection[tuple[int, int]] = ()) -> Read
     for line in level:
         tall = line.height > max(SIDEWAYS * height, line.width)
         (turned if tall else upright).append(line)
+    upright = _split_merged_lines(upright, height)
     columns: list[tuple[float, float, float, float]] = []
-    ordered = _arrange(upright, height, columns)
+    column_boxes: list[ColumnBox] = []
+    band_seq = [0]
+    ordered = _arrange(upright, height, columns, column_boxes, band_seq)
     count = sum(len(line.words) for line in ordered)
     ordered += _rows(turned)
-    return Reading([word for line in ordered for word in line.words], columns, count)
+    return Reading(
+        [word for line in ordered for word in line.words],
+        columns,
+        count,
+        tuple(column_boxes),
+    )
 
 
-def _arrange(lines: list[_Line], height: float, columns: list) -> list[_Line]:
+def _word_gutters(words: list[tuple], height: float) -> list[tuple[float, float]]:
+    """Vertical strips no individual word box crosses, at least ``MIN_GUTTER`` wide."""
+    gutters: list[tuple[float, float]] = []
+    reach = None
+    for word in sorted(words, key=lambda w: w[0]):
+        if reach is not None and word[0] - reach >= MIN_GUTTER * height:
+            gutters.append((reach, word[0]))
+        reach = word[2] if reach is None else max(reach, word[2])
+    return gutters
+
+
+def _split_line_at_cuts(line: _Line, cuts: Sequence[float]) -> list[_Line]:
+    """Split ``line`` wherever consecutive words jump across one of ``cuts``."""
+    if not cuts or len(line.words) < 2:
+        return [line]
+    ordered_words = sorted(line.words, key=lambda w: (w[0], w[7]))
+    buckets: dict[int, list[tuple]] = defaultdict(list)
+    for word in ordered_words:
+        mid = (word[0] + word[2]) / 2.0
+        col_idx = sum(1 for cut in cuts if mid >= cut)
+        buckets[col_idx].append(word)
+    if len(buckets) <= 1:
+        return [line]
+    out: list[_Line] = []
+    for col_idx in sorted(buckets):
+        members = buckets[col_idx]
+        members.sort(key=lambda w: (w[0], w[7]))
+        out.append(_make_line(members))
+    return out
+
+
+def _split_merged_lines(lines: list[_Line], height: float) -> list[_Line]:
+    """Break lines where PyMuPDF merged side-by-side columns across a tight gutter.
+
+    A single line with wide word spaces (such as an author row or loose justification)
+    is never split: a split only happens across a persistent vertical word-free gutter
+    spanning at least :data:`TEXT_LINES` consecutive rows whose separated halves form
+    genuine non-table columns.
+    """
+    if len(lines) < TEXT_LINES:
+        return lines
+    rows = _slices(lines)
+    if len(rows) < TEXT_LINES:
+        return lines
+
+    # Group consecutive rows that have no vertical band break and contain at least one
+    # internal word gap wide enough to be a tight column gutter.
+    min_gap = MIN_GUTTER * height
+
+    def row_has_internal_gap(row: list[_Line]) -> bool:
+        for line in row:
+            ws = sorted(line.words, key=lambda w: w[0])
+            if any(ws[k + 1][0] - ws[k][2] >= min_gap for k in range(len(ws) - 1)):
+                return True
+        return False
+
+    result: list[_Line] = []
+    idx = 0
+    n_rows = len(rows)
+    while idx < n_rows:
+        if not row_has_internal_gap(rows[idx]):
+            result.extend(rows[idx])
+            idx += 1
+            continue
+        # Grow a maximal run of vertically close rows sharing at least one word gutter.
+        run_end = idx
+        best_end = -1
+        best_gutters: list[tuple[float, float]] = []
+        run_words: list[tuple] = []
+        prev_bottom = max(l.y1 for l in rows[idx])
+        while run_end < n_rows:
+            row_top = min(l.y0 for l in rows[run_end])
+            if run_end > idx and row_top - prev_bottom > BAND_BREAK * height:
+                break
+            new_words = [w for l in rows[run_end] for w in l.words]
+            candidate_words = run_words + new_words
+            wg = _word_gutters(candidate_words, height)
+            if not wg:
+                break
+            run_words = candidate_words
+            prev_bottom = max(prev_bottom, max(l.y1 for l in rows[run_end]))
+            if run_end - idx + 1 >= TEXT_LINES:
+                best_end = run_end
+                best_gutters = wg
+            run_end += 1
+
+        if best_end < 0:
+            result.extend(rows[idx])
+            idx += 1
+            continue
+
+        span_lines = [l for r in rows[idx : best_end + 1] for l in r]
+        # Only split across word gutters that actually divide merged lines into real
+        # columns (not tables or random aligned spaces).
+        all_cuts = [(g0 + g1) / 2.0 for g0, g1 in best_gutters]
+        needs_split = any(
+            any(l.x0 < cut < l.x1 for cut in all_cuts) for l in span_lines
+        )
+        if needs_split:
+            trial_lines = [
+                sub for l in span_lines for sub in _split_line_at_cuts(l, all_cuts)
+            ]
+            prose_trial = [l for l in trial_lines if l.prose]
+            if len(prose_trial) >= TEXT_LINES and len(_columns(prose_trial, height)) >= 2:
+                col_groups = _columns(prose_trial, height)
+                valid_cuts = [
+                    (max(l.x1 for l in left) + min(l.x0 for l in right)) / 2.0
+                    for left, right in zip(col_groups, col_groups[1:])
+                ]
+                for l in span_lines:
+                    result.extend(_split_line_at_cuts(l, valid_cuts))
+                idx = best_end + 1
+                continue
+
+        for r in rows[idx : best_end + 1]:
+            result.extend(r)
+        idx = best_end + 1
+
+    return result
+
+
+def _arrange(
+    lines: list[_Line],
+    height: float,
+    columns: list,
+    column_boxes: list[ColumnBox] | None = None,
+    band_seq: list[int] | None = None,
+) -> list[_Line]:
+    if column_boxes is None:
+        column_boxes = []
+    if band_seq is None:
+        band_seq = [0]
     regions = _regions(lines, height)
     loose: list[_Line] = []
     near: list[tuple[_Line, _Region]] = []
@@ -228,12 +437,19 @@ def _arrange(lines: list[_Line], height: float, columns: list) -> list[_Line]:
             continue
         ordered.extend(_rows(run))
         run = []
-        ordered.extend(_read(item, len(lines), height, columns))
+        ordered.extend(_read(item, len(lines), height, columns, column_boxes, band_seq))
     ordered.extend(_rows(run))
     return ordered
 
 
-def _read(region: _Region, total: int, height: float, columns: list) -> list[_Line]:
+def _read(
+    region: _Region,
+    total: int,
+    height: float,
+    columns: list,
+    column_boxes: list[ColumnBox],
+    band_seq: list[int],
+) -> list[_Line]:
     """A region's lines: its strips and columns, left to right, each read through."""
     slots: list[list[_Line]] = [[] for _ in range(region.columns + 2)]
     for line in region.lines:
@@ -243,18 +459,89 @@ def _read(region: _Region, total: int, height: float, columns: list) -> list[_Li
         if slots[strip] and not _sidebar(slots[strip], slots[column], edge, region.lines):
             slots[column] = slots[column] + slots[strip]
             slots[strip] = []
+
     top = min(line.y0 for line in region.lines)
     bottom = max(line.y1 for line in region.lines)
-    for left, right in zip(region.edges, region.edges[1:]):
-        columns.append((left, top, right, bottom))
+
+    active = [idx for idx, slot in enumerate(slots) if slot]
+    col_count = len(active)
+    band_id = band_seq[0]
+    band_seq[0] += 1
+
+    # Compute zone boundaries (reaching to the gutter midpoints between active slots).
+    zone_cuts: list[float] = []
+    if active:
+        first_slot = slots[active[0]]
+        first_left = min(l.x0 for l in first_slot)
+        zone_cuts.append(min(first_left, region.edges[0]) if active[0] == 0 else region.edges[0])
+        for left_idx, right_idx in zip(active, active[1:]):
+            if 0 < left_idx < right_idx <= region.columns and right_idx == left_idx + 1:
+                zone_cuts.append(region.edges[left_idx])
+            else:
+                left_reach = max(l.x1 for l in slots[left_idx])
+                right_start = min(l.x0 for l in slots[right_idx])
+                zone_cuts.append((left_reach + right_start) / 2.0)
+        last_slot = slots[active[-1]]
+        last_right = max(l.x1 for l in last_slot)
+        zone_cuts.append(
+            max(last_right, region.edges[-1])
+            if active[-1] == len(slots) - 1
+            else region.edges[-1]
+        )
+
     ordered: list[_Line] = []
+    pos_map = {idx: pos for pos, idx in enumerate(active)}
     for index, slot in enumerate(slots):
-        column = 0 < index <= region.columns
-        if column and region.columns > 1 and len(slot) < total:
-            # A column can hold columns of its own.
-            ordered.extend(_arrange(slot, height, columns))
+        if not slot:
+            continue
+        pos = pos_map[index]
+        z_left, z_right = zone_cuts[pos], zone_cuts[pos + 1]
+        within = [
+            l
+            for l in slot
+            if (pos == 0 or l.x0 >= z_left) and (pos + 1 == col_count or l.x1 <= z_right)
+        ]
+        x_lines = within if len(within) >= 2 else slot
+        ix0 = min(l.x0 for l in x_lines)
+        iy0 = min(l.y0 for l in slot)
+        ix1 = max(l.x1 for l in x_lines)
+        iy1 = max(l.y1 for l in slot)
+        if pos > 0 and ix1 > z_left:
+            ix0 = max(ix0, z_left)
+        if pos + 1 < col_count and ix0 < z_right:
+            ix1 = min(ix1, z_right)
+
+        is_main_col = 0 < index <= region.columns
+        if is_main_col and region.columns > 1 and len(slot) < total:
+            # A column can hold sub-columns of its own.
+            sub_cols: list[tuple[float, float, float, float]] = []
+            sub_boxes: list[ColumnBox] = []
+            sub_ordered = _arrange(slot, height, sub_cols, sub_boxes, band_seq)
+            if any(b.column_count >= 2 for b in sub_boxes):
+                columns.extend(sub_cols)
+                column_boxes.extend(sub_boxes)
+                ordered.extend(sub_ordered)
+                continue
+            ordered.extend(sub_ordered)
         else:
             ordered.extend(_rows(slot))
+
+        columns.append((z_left, top, z_right, bottom))
+        column_boxes.append(
+            ColumnBox(
+                x0=ix0,
+                y0=iy0,
+                x1=ix1,
+                y1=iy1,
+                zone_x0=z_left,
+                zone_x1=z_right,
+                band_top=top,
+                band_bottom=bottom,
+                band_index=band_id,
+                column_index=pos,
+                column_count=col_count,
+            )
+        )
     return ordered
 
 
@@ -292,17 +579,44 @@ def _starts(lines: list[_Line]) -> list[_Line]:
     return starts
 
 
+def _trim_outer_outliers(col: list[_Line], height: float) -> list[_Line]:
+    """Drop a 1-2 line narrow margin outlier separated by a gutter from a prose column,
+    so ``region.edges`` hugs the column and ``_sidebar`` can inspect the whole strip."""
+    gutters = _gutters(col, height)
+    if not gutters:
+        return col
+    parts: list[list[_Line]] = [[] for _ in range(len(gutters) + 1)]
+    for line in col:
+        idx = sum(1 for _left, right in gutters if line.x0 >= right)
+        parts[idx].append(line)
+    while len(parts) > 1 and len(parts[0]) < TEXT_LINES and _is_text(
+        [l for p in parts[1:] for l in p]
+    ):
+        parts.pop(0)
+    while len(parts) > 1 and len(parts[-1]) < TEXT_LINES and _is_text(
+        [l for p in parts[:-1] for l in p]
+    ):
+        parts.pop()
+    return [l for p in parts for l in p]
+
+
 def _regions(lines: list[_Line], height: float) -> list[_Region]:
     """Where the running text is set in columns, cut short by any line crossing them."""
     regions: list[_Region] = []
     for band in _bands([line for line in lines if line.prose], height):
         columns = _columns(band, height)
-        if len(columns) < 2 and not _is_text(band):
-            continue
-        edges = [min(line.x0 for line in band)]
+        if len(columns) < 2:
+            trimmed = _trim_outer_outliers(band, height)
+            if not _is_text(trimmed):
+                continue
+            columns = [trimmed]
+        else:
+            columns[0] = _trim_outer_outliers(columns[0], height) or columns[0]
+            columns[-1] = _trim_outer_outliers(columns[-1], height) or columns[-1]
+        edges = [min(line.x0 for line in columns[0])]
         for left, right in zip(columns, columns[1:]):
             edges.append((max(line.x1 for line in left) + min(line.x0 for line in right)) / 2)
-        edges.append(max(line.x1 for line in band))
+        edges.append(max(line.x1 for line in columns[-1]))
         top = min(line.y0 for line in band)
         bottom = max(line.y1 for line in band)
         region = _Region(top, bottom, edges)
@@ -320,7 +634,35 @@ def _regions(lines: list[_Line], height: float) -> list[_Region]:
             region = _Region(max(region.top, cutter.y1), bottom, edges)
         if region.top < region.bottom:
             regions.append(region)
-    return regions
+    # Rejoin adjacent multi-column regions sharing the same gutters when only a
+    # slightly overhanging column line (not a full-width cutter) sat between them.
+    merged: list[_Region] = []
+    for region in sorted(regions, key=lambda r: r.top):
+        if (
+            merged
+            and merged[-1].columns == region.columns >= 2
+            and 0.0 <= region.top - merged[-1].bottom <= BAND_BREAK * height
+            and all(
+                abs(a - b) <= 1.5 * height
+                for a, b in zip(merged[-1].edges[1:-1], region.edges[1:-1])
+            )
+        ):
+            prev = merged[-1]
+            combined_edges = [
+                min(prev.edges[0], region.edges[0]),
+                *((a + b) / 2.0 for a, b in zip(prev.edges[1:-1], region.edges[1:-1])),
+                max(prev.edges[-1], region.edges[-1]),
+            ]
+            candidate = _Region(prev.top, region.bottom, combined_edges)
+            has_cutter = any(
+                prev.bottom <= line.middle <= region.top and candidate.slot(line) is None
+                for line in lines
+            )
+            if not has_cutter:
+                merged[-1] = candidate
+                continue
+        merged.append(region)
+    return merged
 
 
 def _home(line: _Line, regions: list[_Region], height: float) -> tuple[_Region | None, bool]:
@@ -445,16 +787,35 @@ def _extent(lines: list[_Line]) -> float:
 
 
 def _is_text(lines: list[_Line]) -> bool:
-    """Whether most lines fill the width, leaving out centred ones: a title over an
-    abstract does not make it any less a paragraph."""
+    """Whether most lines fill the width (justified or ragged-right), leaving out
+    centred ones: a title over an abstract does not make it any less a paragraph."""
     left = min(line.x0 for line in lines)
     right = max(line.x1 for line in lines)
-    inset = CENTRED * (right - left)
+    span = right - left
+    if span <= 0:
+        return False
+    inset = CENTRED * span
     body = [line for line in lines if line.x0 - left <= inset or right - line.x1 <= inset]
     if len(body) < TEXT_LINES:
         return False
-    full = sum(1 for line in body if line.width >= TEXT_FILL * (right - left))
-    return full >= TEXT_FULL * len(body)
+    full = sum(1 for line in body if line.width >= TEXT_FILL * span)
+    if full >= TEXT_FULL * len(body):
+        return True
+    ordered = sorted(body, key=lambda line: line.y0)
+    para_starts = set(_starts(ordered))
+    indent = max(inset, 0.18 * span)
+    wrapped = [
+        ordered[i]
+        for i in range(len(ordered) - 1)
+        if ordered[i + 1] not in para_starts
+        and ordered[i + 1].x0 - left <= indent
+        and ordered[i].x0 - left <= indent
+    ]
+    if len(wrapped) >= 2:
+        ragged_full = sum(1 for line in wrapped if line.width >= RAGGED_FILL * span)
+        if ragged_full >= RAGGED_FULL * len(wrapped):
+            return True
+    return False
 
 
 def _rows(band: list[_Line]) -> list[_Line]:

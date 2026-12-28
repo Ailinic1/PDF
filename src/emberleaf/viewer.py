@@ -465,6 +465,7 @@ class PdfView(QGraphicsView):
         self._new_box_start = QPointF()
         self._new_box_origin = QPointF()
         self._new_box_rect: QRectF | None = None
+        self._new_box_bounds: QRectF | None = None
         self._edit_target: tuple[int, int] | None = None
         self._editor: InlineTextItem | None = None
         self._editor_initial_text: str | None = None
@@ -1319,16 +1320,70 @@ class PdfView(QGraphicsView):
             )
             editor.activate()
 
+    def _column_bounds_at(self, item: PageItem, page_point: QPointF) -> QRectF | None:
+        """Horizontal column limits for wrapping a text annotation on ``item``."""
+        if self._doc is None:
+            return None
+        min_w = max(MIN_BOX_W, 5.5 * float(self.text_fontsize))
+        bounds = self._doc.column_wrap_bounds(
+            item.pno, _to_point(page_point), min_width=min_w
+        )
+        if bounds is None:
+            return None
+        page = item.boundingRect()
+        left = max(page.left(), min(bounds[0], page.right()))
+        right = max(left, min(bounds[1], page.right()))
+        if right - left < MIN_BOX_W:
+            return None
+        return QRectF(left, page.top(), right - left, page.height())
+
+    def _compute_new_box_rect(
+        self,
+        item: PageItem,
+        viewport_pos,
+        modifiers: Qt.KeyboardModifier = Qt.KeyboardModifier.NoModifier,
+    ) -> QRectF:
+        """Compute the candidate new text-box rectangle, clamped to its column unless Shift is held."""
+        end = self._clamp_to_page(item, item.mapFromScene(self.mapToScene(viewport_pos)))
+        bounds = (
+            None
+            if (modifiers & Qt.KeyboardModifier.ShiftModifier)
+            else self._new_box_bounds
+        )
+        if bounds is not None:
+            end.setX(min(max(end.x(), bounds.left()), bounds.right()))
+        return QRectF(self._new_box_start, end).normalized()
+
     def begin_text(self, item: PageItem, viewport_pos, page_rect: QRectF | None = None) -> None:
-        """Open an editable text box, either at a click point or in a dragged rectangle."""
+        """Open an editable text box, either at a click point or in a dragged rectangle.
+
+        On multi-column pages, a click inside (or aligned with) a column sizes and
+        clamps the box horizontally to that column so the annotation wraps strictly
+        within the appropriate column rather than bleeding across the gutter.
+        """
         if page_rect is None:
             origin = self._clamp_to_page(item, item.mapFromScene(self.mapToScene(viewport_pos)))
             page = item.boundingRect()
-            width = min(DEFAULT_BOX_WIDTH_PT, max(page.right() - origin.x(), MIN_BOX_W))
-            page_rect = QRectF(
-                origin, QSizeF(width, LINE_FACTOR * float(self.text_fontsize))
-            )
-            page_rect = _clamp_rect(page_rect, page)
+            col_bounds = self._column_bounds_at(item, origin)
+            if col_bounds is not None:
+                min_w = min(
+                    col_bounds.width(),
+                    max(MIN_BOX_W, 5.5 * float(self.text_fontsize)),
+                )
+                width = min(
+                    DEFAULT_BOX_WIDTH_PT,
+                    max(col_bounds.right() - origin.x(), min_w),
+                )
+                page_rect = QRectF(
+                    origin, QSizeF(width, LINE_FACTOR * float(self.text_fontsize))
+                )
+                page_rect = _clamp_rect(page_rect, col_bounds)
+            else:
+                width = min(DEFAULT_BOX_WIDTH_PT, max(page.right() - origin.x(), MIN_BOX_W))
+                page_rect = QRectF(
+                    origin, QSizeF(width, LINE_FACTOR * float(self.text_fontsize))
+                )
+                page_rect = _clamp_rect(page_rect, page)
         self._text_page = item.pno
         self._edit_target = None
         self._editor_initial_text = ""
@@ -2504,6 +2559,18 @@ class PdfView(QGraphicsView):
                 )
                 self._new_box_origin = position
                 self._new_box_rect = None
+                self._new_box_bounds = (
+                    None
+                    if (event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+                    else self._column_bounds_at(item, self._new_box_start)
+                )
+                if self._new_box_bounds is not None:
+                    self._new_box_start.setX(
+                        min(
+                            max(self._new_box_start.x(), self._new_box_bounds.left()),
+                            self._new_box_bounds.right(),
+                        )
+                    )
                 event.accept()
                 return
         elif self._tool is Tool.PAGE_TEXT:
@@ -2670,8 +2737,9 @@ class PdfView(QGraphicsView):
             return
         if self._new_box_page is not None and event.buttons() & Qt.MouseButton.LeftButton:
             item = self._items[self._new_box_page]
-            end = self._clamp_to_page(item, item.mapFromScene(self.mapToScene(position)))
-            self._new_box_rect = QRectF(self._new_box_start, end).normalized()
+            self._new_box_rect = self._compute_new_box_rect(
+                item, position, event.modifiers()
+            )
             item.update()
             event.accept()
             return
@@ -2744,7 +2812,7 @@ class PdfView(QGraphicsView):
             event.accept()
             return
         if self._new_box_page is not None:
-            self._end_new_box(position)
+            self._end_new_box(position, event.modifiers())
             event.accept()
             return
         if self._hl_page is not None:
@@ -2876,17 +2944,28 @@ class PdfView(QGraphicsView):
             return  # a plain click: selection only
         self.annotGeometryChanged.emit(selected.pno, selected.xref, old_rect, new_rect)
 
-    def _end_new_box(self, position) -> None:
+    def _end_new_box(
+        self,
+        position,
+        modifiers: Qt.KeyboardModifier = Qt.KeyboardModifier.NoModifier,
+    ) -> None:
         pno = self._new_box_page
-        rect = self._new_box_rect
         origin = self._new_box_origin
-        self._new_box_page = None
-        self._new_box_rect = None
         if pno is None:
+            self._new_box_rect = None
+            self._new_box_bounds = None
             return
         item = self._items[pno]
-        item.update()
         travel = max(abs(position.x() - origin.x()), abs(position.y() - origin.y()))
+        rect = (
+            self._compute_new_box_rect(item, position, modifiers)
+            if travel >= DRAG_SLOP_PX
+            else self._new_box_rect
+        )
+        self._new_box_page = None
+        self._new_box_rect = None
+        self._new_box_bounds = None
+        item.update()
         if rect is not None and travel >= DRAG_SLOP_PX and rect.width() >= MIN_BOX_W:
             self.begin_text(item, origin, page_rect=rect)
         else:
