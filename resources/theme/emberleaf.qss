@@ -1,13 +1,13 @@
-/* Emberleaf theme template - IndependentCAD flat, dense, square-cornered look.
+/* Emberleaf theme template - Writex/Capital slate-gray palette and rounded chrome.
  *
  * Placeholders written as an at-sign plus a palette key are substituted at runtime
  * from emberleaf.theme.PALETTES, so the dark and light themes share one stylesheet
  * and cannot drift apart.
  *
- * Design principles adopted from IndependentCAD (assets/main.css):
- *   - Square corners everywhere (border-radius: 0px) except circular radio dots.
- *   - Flat surfaces separated by thin 1px low-contrast borders rather than gradients.
- *   - Maroon accent reserved strictly for active/selected states.
+ * Design principles adopted from Writex (web/css/theme.css & window.css):
+ *   - Softly rounded controls (6px radius on buttons, inputs, menus, popups).
+ *   - Clean 1px borders separating layered slate-gray surfaces.
+ *   - Ribbon tool icon color-coding and hover readout remain preserved as-is.
  */
 
 QWidget {
@@ -52,8 +52,8 @@ QFrame#appBarDivider {
 QToolButton#appMenuButton {
     background: transparent;
     color: @text_dim;
-    border: 1px solid @border;
-    border-radius: 0px;
+    border: 1px solid @border_soft;
+    border-radius: 6px;
     padding: 2px 8px;
     font-size: 12px;
 }
@@ -74,8 +74,8 @@ QToolButton#appMenuButton:open {
 QToolButton#appQuickButton {
     background: transparent;
     color: @text_dim;
-    border: 1px solid @border;
-    border-radius: 0px;
+    border: 1px solid transparent;
+    border-radius: 6px;
     padding: 2px 4px;
 }
 
@@ -99,8 +99,8 @@ QToolButton#appQuickButton:disabled {
 QToolButton#appPrintButton {
     background: transparent;
     color: @text_dim;
-    border: 1px solid @border;
-    border-radius: 0px;
+    border: 1px solid transparent;
+    border-radius: 6px;
     padding: 2px 12px 2px 4px;
 }
 
@@ -132,8 +132,8 @@ QToolButton#appPrintButton::menu-arrow {
 
 QToolButton#colorSwatchButton {
     background: @surface_alt;
-    border: 1px solid @border;
-    border-radius: 0px;
+    border: 1px solid @border_soft;
+    border-radius: 6px;
     padding: 0px;
 }
 
@@ -164,11 +164,10 @@ QPushButton#ribbonTab {
     color: @text_dim;
     border: 1px solid transparent;
     border-bottom: 2px solid transparent;
-    border-radius: 0px;
+    border-radius: 6px 6px 0px 0px;
     padding: 4px 12px 3px 12px;
-    font-size: 11px;
-    font-weight: 600;
-    letter-spacing: 1px;
+    font-size: 12px;
+    font-weight: 500;
 }
 
 QPushButton#ribbonTab:hover {
@@ -178,8 +177,9 @@ QPushButton#ribbonTab:hover {
 
 QPushButton#ribbonTab:checked {
     background: transparent;
-    color: @text;
+    color: @accent;
     border-bottom: 2px solid @accent;
+    font-weight: 600;
 }
 
 /* Dedicated tool name hover area in the ribbon tab strip */
@@ -276,8 +276,8 @@ QToolButton#ribbonTool:disabled {
 QToolButton#ribbonMoreButton {
     background: @surface_alt;
     color: @text_dim;
-    border: 1px solid @border;
-    border-radius: 0px;
+    border: 1px solid @border_soft;
+    border-radius: 6px;
     padding: 2px 6px;
     font-size: 10px;
 }
@@ -306,8 +306,8 @@ QToolBar::separator {
 QToolButton {
     background: @surface_alt;
     color: @text;
-    border: 1px solid @border;
-    border-radius: 0px;
+    border: 1px solid @border_soft;
+    border-radius: 6px;
     padding: 3px 6px;
 }
 
@@ -355,8 +355,8 @@ QComboBox, QSpinBox, QDoubleSpinBox, QLineEdit, QPlainTextEdit, QTextEdit {
     background: @base;
     color: @text;
     border: 1px solid @border;
-    border-radius: 0px;
-    padding: 2px 5px;
+    border-radius: 6px;
+    padding: 2px 6px;
     selection-background-color: @accent;
     selection-color: @accent_text;
 }
@@ -464,7 +464,7 @@ QCheckBox::indicator, QRadioButton::indicator {
 }
 
 QCheckBox::indicator {
-    border-radius: 0px;
+    border-radius: 4px;
 }
 
 QRadioButton::indicator {
@@ -512,7 +512,7 @@ QPushButton {
     background: @surface_alt;
     color: @text;
     border: 1px solid @border;
-    border-radius: 0px;
+    border-radius: 6px;
     padding: 4px 12px;
 }
 
@@ -551,13 +551,13 @@ QMenu {
     background: @surface;
     color: @text;
     border: 1px solid @border;
-    border-radius: 0px;
-    padding: 2px;
+    border-radius: 6px;
+    padding: 4px;
 }
 
 QMenu::item {
     padding: 4px 24px 4px 10px;
-    border-radius: 0px;
+    border-radius: 4px;
 }
 
 QMenu::item:selected {
@@ -621,11 +621,11 @@ QTabBar {
 QTabBar::tab {
     background: @base;
     color: @text_dim;
-    border: 1px solid @border;
+    border: 1px solid @border_soft;
     border-bottom: none;
-    border-radius: 0px;
+    border-radius: 6px 6px 0px 0px;
     padding: 4px 10px;
-    margin-right: -1px;
+    margin-right: 2px;
     max-width: 220px;
 }
 
@@ -643,7 +643,7 @@ QTabBar::tab:selected {
 QToolButton#tabClose {
     background: transparent;
     border: none;
-    border-radius: 0px;
+    border-radius: 4px;
     padding: 0;
 }
 
@@ -652,17 +652,17 @@ QToolButton#tabClose:hover {
     color: @accent_text;
 }
 
-/* The popup a tab group's chip opens: square frame matching IndependentCAD. */
+/* The popup a tab group's chip opens: rounded frame matching Writex. */
 QFrame#groupEditor {
     background: @surface;
     border: 1px solid @border;
-    border-radius: 0px;
+    border-radius: 6px;
 }
 
 QToolButton#groupSwatch {
     background: transparent;
     border: 2px solid transparent;
-    border-radius: 0px;
+    border-radius: 4px;
     padding: 1px;
 }
 
@@ -679,7 +679,7 @@ QPushButton#groupEditorItem {
     background: transparent;
     color: @text;
     border: 1px solid transparent;
-    border-radius: 0px;
+    border-radius: 4px;
     padding: 4px 10px;
     text-align: left;
 }
@@ -711,22 +711,22 @@ QGraphicsView {
 /* ---- scrollbars ------------------------------------------------------- */
 
 QScrollBar:vertical {
-    background: @window;
-    width: 10px;
+    background: transparent;
+    width: 11px;
     margin: 0;
     border: none;
 }
 
 QScrollBar:horizontal {
-    background: @window;
-    height: 10px;
+    background: transparent;
+    height: 11px;
     margin: 0;
     border: none;
 }
 
 QScrollBar::handle:vertical, QScrollBar::handle:horizontal {
     background: @border;
-    border-radius: 0px;
+    border-radius: 4px;
     min-height: 28px;
     min-width: 28px;
     margin: 2px;
@@ -755,14 +755,14 @@ QScrollBar::add-page, QScrollBar::sub-page {
 QProgressBar {
     background: @base;
     border: 1px solid @border;
-    border-radius: 0px;
+    border-radius: 6px;
     text-align: center;
     color: @text;
 }
 
 QProgressBar::chunk {
     background: @accent;
-    border-radius: 0px;
+    border-radius: 5px;
 }
 
 /* ---- chapters panel --------------------------------------------------- */
@@ -798,8 +798,8 @@ QDockWidget::close-button:hover, QDockWidget::float-button:hover {
 QTreeWidget#chapterTree,
 QTreeWidget#annotationsTree {
     background: @base;
-    border: 1px solid @border;
-    border-radius: 0px;
+    border: 1px solid @border_soft;
+    border-radius: 6px;
     outline: none;
     padding: 2px;
     show-decoration-selected: 0;
@@ -832,7 +832,7 @@ QLineEdit#chapterFilter,
 QLineEdit#annotationsFilter {
     background: @base;
     border: 1px solid @border;
-    border-radius: 0px;
+    border-radius: 6px;
     padding: 4px 6px;
 }
 
@@ -853,8 +853,8 @@ QLabel#thumbnailsStatus {
 
 QListWidget#thumbnailsList {
     background: @base;
-    border: 1px solid @border;
-    border-radius: 0px;
+    border: 1px solid @border_soft;
+    border-radius: 6px;
     outline: none;
     padding: 4px;
 }
@@ -867,8 +867,8 @@ QListWidget#thumbnailsList::item {
 QToolButton#thumbAction {
     background: @surface_alt;
     color: @text_dim;
-    border: 1px solid @border;
-    border-radius: 0px;
+    border: 1px solid @border_soft;
+    border-radius: 6px;
     padding: 3px;
 }
 
@@ -901,8 +901,8 @@ QToolTip {
     background: @surface;
     color: @text;
     border: 1px solid @border;
-    border-radius: 0px;
-    padding: 3px 6px;
+    border-radius: 6px;
+    padding: 4px 8px;
 }
 
 /* ---- find bar ---------------------------------------------------------- */
@@ -935,8 +935,8 @@ QLabel#passwordError {
 /* ---- document properties dialog ---------------------------------------- */
 
 QDialog#propertiesDialog QGroupBox {
-    border: 1px solid @border;
-    border-radius: 0px;
+    border: 1px solid @border_soft;
+    border-radius: 6px;
     margin-top: 10px;
     padding: 10px 10px 8px 10px;
     background: @surface;
