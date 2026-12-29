@@ -580,6 +580,24 @@ class UpdateFormField:
             self._apply(self.pno, self.xref, self.before)
 
 
+@dataclass
+class UpdateXfaField:
+    """Change the value of one XFA form field, with undo/redo support."""
+
+    doc: "PdfDocument"
+    data_path: tuple[tuple[str, int], ...]
+    before: str
+    after: str
+    label: str = "Edit XFA field"
+    affected_pages: tuple[int, ...] = ()
+
+    def do(self) -> None:
+        self.doc.set_xfa_field_value(self.data_path, self.after)
+
+    def undo(self) -> None:
+        self.doc.set_xfa_field_value(self.data_path, self.before)
+
+
 class UndoStack(QObject):
     """A plain two-list undo stack; emits which page needs re-rendering."""
 

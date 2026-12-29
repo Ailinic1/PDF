@@ -20,9 +20,13 @@ from pathlib import Path
 from PySide6.QtCore import QPoint, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
     QLabel,
     QMenu,
+    QPushButton,
     QStackedLayout,
+    QStackedWidget,
     QTabBar,
     QTabWidget,
     QToolButton,
@@ -38,6 +42,7 @@ from .outline import Chapter, ChapterFinder
 from .render import PageRenderer
 from .viewer import PdfView
 from .widgets import swatch_icon
+from .xfa_view import XfaFormView
 
 log = logging.getLogger(__name__)
 
@@ -93,12 +98,56 @@ class DocumentTab(QWidget):
         self.autosave_timer.setSingleShot(True)
         self.autosave_first_dirty: float | None = None
 
+        self.xfa_view: XfaFormView | None = None
+        self._xfa_banner: QFrame | None = None
+        self._stack: QStackedWidget | None = None
+
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(self.view)
+        layout.setSpacing(0)
 
         self.renderer.set_document(doc)
         self.view.set_document(doc, self.renderer)
+
+        if doc.has_xfa:
+            self._stack = QStackedWidget(self)
+
+            # Page 0: standard PDF canvas with a slim banner to open XFA Form View
+            pdf_page = QWidget(self._stack)
+            pdf_layout = QVBoxLayout(pdf_page)
+            pdf_layout.setContentsMargins(0, 0, 0, 0)
+            pdf_layout.setSpacing(0)
+
+            banner = QFrame(pdf_page)
+            banner.setObjectName("xfaPdfBanner")
+            b_layout = QHBoxLayout(banner)
+            b_layout.setContentsMargins(12, 6, 12, 6)
+            msg = (
+                "Dynamic XFA form detected (such as FDA eSTAR). Use XFA Form View to fill all fields."
+                if doc.is_dynamic_xfa
+                else "This PDF contains an XFA form."
+            )
+            b_label = QLabel(msg, banner)
+            b_btn = QPushButton("Open XFA Form View", banner)
+            b_btn.clicked.connect(lambda: self.toggle_xfa_view(True))
+            b_layout.addWidget(b_label, 1)
+            b_layout.addWidget(b_btn)
+            pdf_layout.addWidget(banner)
+            pdf_layout.addWidget(self.view, 1)
+            self._xfa_banner = banner
+
+            # Page 1: interactive XFA form editor
+            self.xfa_view = XfaFormView(doc, self._stack)
+            self.xfa_view.switchToPdfRequested.connect(
+                lambda: self.toggle_xfa_view(False)
+            )
+
+            self._stack.addWidget(pdf_page)
+            self._stack.addWidget(self.xfa_view)
+            self._stack.setCurrentIndex(1 if doc.is_dynamic_xfa else 0)
+            layout.addWidget(self._stack)
+        else:
+            layout.addWidget(self.view)
 
     # -- identity -----------------------------------------------------------
 
@@ -117,6 +166,30 @@ class DocumentTab(QWidget):
         return self.doc is not None and self.doc.dirty
 
     # -- lifecycle ----------------------------------------------------------
+
+    @property
+    def showing_xfa(self) -> bool:
+        return self._stack is not None and self._stack.currentIndex() == 1
+
+    def toggle_xfa_view(self, show_xfa: bool) -> None:
+        if self._stack is None or self.xfa_view is None:
+            return
+        if not show_xfa:
+            self.xfa_view.commit_active_edit()
+        self._stack.setCurrentIndex(1 if show_xfa else 0)
+
+    def apply_colors(self, colors: dict[str, str]) -> None:
+        self.view.apply_colors(colors)
+        if self.xfa_view is not None:
+            self.xfa_view.apply_colors(colors)
+        if self._xfa_banner is not None:
+            surface = colors.get("surface", colors.get("panel", "#252526"))
+            border = colors.get("border", "#3c3c3c")
+            text = colors.get("text", "#e0e0e0")
+            self._xfa_banner.setStyleSheet(
+                f"QFrame#xfaPdfBanner {{ background: {surface}; color: {text}; "
+                f"border-bottom: 1px solid {border}; }}"
+            )
 
     def set_active(self, active: bool) -> None:
         """Give the visible tab the page cache; leave the others a small one."""

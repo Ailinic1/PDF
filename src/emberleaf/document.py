@@ -20,6 +20,7 @@ except ImportError:  # pragma: no cover - older PyMuPDF
     import fitz as pymupdf
 
 from . import ops, sysfonts
+from .xfa import DataPath, XfaDocument, detect_xfa_packets, is_dynamic_xfa_pdf
 from .config import file_hash
 from .reading import ColumnBox, Reading, read
 from .textedit import (
@@ -531,6 +532,8 @@ class PdfDocument:
         self._links: dict[int, list[PdfLink]] = {}
         self._form_fields: dict[int, list[FormField]] = {}
         self._blocks: dict[int, list[TextBlock]] = {}
+        self._xfa_doc: XfaDocument | None = None
+        self._xfa_loaded = False
         #: Per-page search text, owned by :mod:`emberleaf.search`.
         self.search_cache: dict[int, object] = {}
         #: Whether an edit has embedded a whole font program, which is worth cutting
@@ -2888,6 +2891,143 @@ class PdfDocument:
             except Exception:  # pragma: no cover - defensive
                 return False
 
+    # -- XFA forms & embedded attachments -----------------------------------
+
+    @property
+    def has_xfa(self) -> bool:
+        """Return ``True`` if this PDF contains an ``/AcroForm /XFA`` form."""
+        with self.lock:
+            if self.doc.is_closed:
+                return False
+            return bool(detect_xfa_packets(self.doc))
+
+    @property
+    def is_dynamic_xfa(self) -> bool:
+        """Return ``True`` if this PDF is a Dynamic XFA form (e.g. FDA eSTAR)."""
+        with self.lock:
+            if self.doc.is_closed:
+                return False
+            return is_dynamic_xfa_pdf(self.doc)
+
+    def xfa(self) -> XfaDocument | None:
+        """Parse and cache the document's XFA template and datasets."""
+        with self.lock:
+            if self.doc.is_closed:
+                return None
+            if not self._xfa_loaded:
+                self._xfa_doc = XfaDocument.from_pdf(self.doc)
+                self._xfa_loaded = True
+            return self._xfa_doc
+
+    def set_xfa_field_value(self, data_path: DataPath, value: str) -> bool:
+        """Update one XFA field value and write the datasets XML into memory."""
+        with self.lock:
+            xfa_doc = self.xfa()
+            if xfa_doc is None:
+                return False
+            if not xfa_doc.set_value(data_path, value):
+                return False
+            xfa_doc.apply_to_pdf(self.doc)
+            self.dirty = True
+            return True
+
+    def add_xfa_instance(self, group_data_path: DataPath) -> int:
+        """Append a repeating XFA subform instance and update the PDF stream."""
+        with self.lock:
+            xfa_doc = self.xfa()
+            if xfa_doc is None:
+                return -1
+            idx = xfa_doc.add_instance(group_data_path)
+            if idx >= 0:
+                xfa_doc.apply_to_pdf(self.doc)
+                self.dirty = True
+            return idx
+
+    def remove_xfa_instance(self, group_data_path: DataPath) -> bool:
+        """Remove a repeating XFA subform instance and update the PDF stream."""
+        with self.lock:
+            xfa_doc = self.xfa()
+            if xfa_doc is None:
+                return False
+            if not xfa_doc.remove_instance(group_data_path):
+                return False
+            xfa_doc.apply_to_pdf(self.doc)
+            self.dirty = True
+            return True
+
+    def export_xfa_data(self) -> bytes:
+        """Export the current XFA ``datasets`` XML as UTF-8 bytes."""
+        with self.lock:
+            xfa_doc = self.xfa()
+            if xfa_doc is None:
+                raise PdfError("Document does not contain an XFA form.")
+            return xfa_doc.export_data_xml()
+
+    def import_xfa_data(self, xml_bytes: bytes) -> int:
+        """Import XFA ``datasets`` XML into the form and mark the PDF dirty."""
+        with self.lock:
+            xfa_doc = self.xfa()
+            if xfa_doc is None:
+                raise PdfError("Document does not contain an XFA form.")
+            count = xfa_doc.import_data_xml(xml_bytes)
+            xfa_doc.apply_to_pdf(self.doc)
+            self.dirty = True
+            return count
+
+    def embedded_files(self) -> list[dict[str, object]]:
+        """List files embedded inside the PDF (e.g. eSTAR attachments)."""
+        with self.lock:
+            if self.doc.is_closed:
+                return []
+            out: list[dict[str, object]] = []
+            for name in self.doc.embfile_names():
+                info = self.doc.embfile_info(name) or {}
+                out.append(
+                    {
+                        "name": name,
+                        "filename": info.get("filename", name),
+                        "size": info.get("size", 0),
+                        "desc": info.get("desc", ""),
+                    }
+                )
+            return out
+
+    def add_embedded_file(
+        self, name: str, data: bytes, description: str = ""
+    ) -> str:
+        """Embed a file inside the PDF and mark the document dirty."""
+        with self.lock:
+            if self.doc.is_closed:
+                raise PdfError("Document is closed.")
+            clean_name = name.strip() or "attachment"
+            existing = set(self.doc.embfile_names())
+            if clean_name in existing:
+                self.doc.embfile_upd(clean_name, buffer_=data, desc=description)
+            else:
+                self.doc.embfile_add(
+                    clean_name, data, filename=clean_name, desc=description
+                )
+            self.dirty = True
+            return clean_name
+
+    def get_embedded_file(self, name: str) -> bytes:
+        """Return the raw bytes of an embedded file by name."""
+        with self.lock:
+            if self.doc.is_closed:
+                raise PdfError("Document is closed.")
+            return bytes(self.doc.embfile_get(name))
+
+    def remove_embedded_file(self, name: str) -> bool:
+        """Delete an embedded file by name and mark the document dirty."""
+        with self.lock:
+            if self.doc.is_closed:
+                return False
+            if name not in self.doc.embfile_names():
+                return False
+            self.doc.embfile_del(name)
+            self.dirty = True
+            return True
+
     def save(self, path: str | Path | None = None, *, compact: bool = True) -> bool:
         """Atomically save the document and verify every annotation survived on disk.
 
@@ -2920,6 +3060,8 @@ class PdfDocument:
                     raise PdfError("Document is closed.")
 
                 pw = self._password if self._password is not None else self.password
+                if self._xfa_doc is not None and self._xfa_doc.dirty:
+                    self._xfa_doc.apply_to_pdf(self.doc)
                 expected_pages, expected_counts, expected_xrefs = _annotation_inventory(
                     self.doc
                 )
@@ -3038,6 +3180,9 @@ class PdfDocument:
                     self.from_memory = False
                     self._needs_full_rewrite = False
                     self._must_purge_redactions = False
+                if self._xfa_doc is not None:
+                    self._xfa_doc.refresh_packet_xrefs(self.doc)
+                    self._xfa_doc.dirty = False
                 self._clear_caches()
                 self.content_hash = file_hash(target)
                 return xrefs_kept

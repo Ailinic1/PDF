@@ -52,6 +52,7 @@ from .commands import (
     RotatePage,
     UndoStack,
     UpdateFormField,
+    UpdateXfaField,
     UpdateFreeText,
     UpdateMarkup,
     UpdateRedaction,
@@ -334,6 +335,18 @@ class MainWindow(QMainWindow):
             lambda pno, target=tab: self._on_page_dirty(pno, tab=target)
         )
         tab.undo_stack.changed.connect(active(tab, self._update_undo_actions))
+        if tab.xfa_view is not None:
+            tab.xfa_view.fieldChanged.connect(
+                lambda data_path, before, after, label, target=tab: self._on_xfa_field_changed(
+                    data_path, before, after, label, tab=target
+                )
+            )
+            tab.xfa_view.structureChanged.connect(
+                lambda msg, target=tab: self._on_xfa_structure_changed(msg, tab=target)
+            )
+            tab.undo_stack.changed.connect(
+                lambda target=tab: target.xfa_view.refresh_values() if target.xfa_view is not None else None
+            )
         tab.autosave_timer.timeout.connect(
             lambda target=tab: self._autosave_tab(target)
         )
@@ -1442,7 +1455,7 @@ class MainWindow(QMainWindow):
             return False
 
         tab = DocumentTab(doc, self)
-        tab.view.apply_colors(palette(self._theme))
+        tab.apply_colors(palette(self._theme))
         tab.view.set_page_layout(self._page_layout, cover_page=self._cover_page)
         self._connect_tab(tab)
         index = self.tabs.add_document(tab)
@@ -2515,7 +2528,7 @@ class MainWindow(QMainWindow):
         colors = apply_theme(QApplication.instance(), name)
         self.tabs.set_colors(colors)
         for tab in self.tabs.tabs():
-            tab.view.apply_colors(colors)
+            tab.apply_colors(colors)
             tab.renderer.invalidate()
             tab.view.viewport().update()
         self.store.set_setting("theme", name)
@@ -3172,6 +3185,51 @@ class MainWindow(QMainWindow):
                 f"Updated form field '{name}'" if name else "Form field updated"
             )
 
+    def _on_xfa_field_changed(
+        self,
+        data_path: tuple[tuple[str, int], ...],
+        before: str,
+        after: str,
+        label: str,
+        tab: DocumentTab | None = None,
+    ) -> None:
+        """Record an XFA form field edit on the tab's undo stack."""
+        tab = tab or self.tab
+        if tab is None or tab.doc is None or before == after:
+            return
+        tab.undo_stack.push(
+            UpdateXfaField(
+                doc=tab.doc,
+                data_path=data_path,
+                before=before,
+                after=after,
+                label=f"Edit '{label}'" if label else "Edit XFA field",
+            )
+        )
+        self.tabs.refresh_title(tab)
+        self._schedule_autosave(tab)
+        if tab is self.tab:
+            self._update_title()
+            self._update_enabled()
+            self.status_right.setText(
+                f"Updated XFA field '{label}'" if label else "XFA field updated"
+            )
+
+    def _on_xfa_structure_changed(
+        self, message: str, tab: DocumentTab | None = None
+    ) -> None:
+        """Refresh window dirty/autosave state after structural XFA edits."""
+        tab = tab or self.tab
+        if tab is None or tab.doc is None:
+            return
+        self.tabs.refresh_title(tab)
+        self._schedule_autosave(tab)
+        if tab is self.tab:
+            self._update_title()
+            self._update_enabled()
+            if message:
+                self.status_right.setText(message)
+
     @Slot(int, int, QRectF, QRectF)
     def _on_annot_geometry_changed(
         self, pno: int, xref: int, old: QRectF, new: QRectF
@@ -3598,6 +3656,8 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def undo(self) -> None:
+        if self.tab is not None and self.tab.xfa_view is not None:
+            self.tab.xfa_view.commit_active_edit()
         if self.view is not None and self.view.form_editor_active:
             self.view.commit_form_field()
         stack = self.undo_stack
@@ -3606,6 +3666,8 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def redo(self) -> None:
+        if self.tab is not None and self.tab.xfa_view is not None:
+            self.tab.xfa_view.commit_active_edit()
         if self.view is not None and self.view.form_editor_active:
             self.view.commit_form_field()
         stack = self.undo_stack
@@ -3771,6 +3833,8 @@ class MainWindow(QMainWindow):
             tab.view.commit_text()
         if tab.view.form_editor_active:
             tab.view.commit_form_field()
+        if tab.xfa_view is not None:
+            tab.xfa_view.commit_active_edit()
 
     @Slot()
     def show_properties(self) -> bool:
