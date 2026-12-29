@@ -12,9 +12,11 @@ Design summary
   packets ``N 0 R``.
 - **Template parsing**: walks the ``template`` XML packet to build top-level
   :class:`XfaSection` objects containing :class:`XfaGroup`, :class:`XfaField`,
-  and :class:`XfaTextBlock` nodes. Preserves human-readable captions, tooltips,
-  dropdown display/save option pairs, checkbox on/off values, radio groups
-  (``exclGroup``), and repeating subform cardinality (``occur``).
+  :class:`XfaTextBlock`, and :class:`XfaImageBlock` nodes. Preserves visual
+  metadata (XFA colors, fonts, alignment, rich HTML ``exData``, embedded images,
+  ``layout`` hints, and ``presence``) alongside human-readable captions,
+  tooltips, dropdown display/save option pairs, checkbox on/off values, radio
+  groups (``exclGroup``), and repeating subform cardinality (``occur``).
 - **Datasets binding**: reads and mutates the ``datasets`` XML packet
   (``<xfa:datasets><xfa:data>...</xfa:data></xfa:datasets>``) using exact
   occurrence-indexed paths so edits round-trip cleanly into both Emberleaf and
@@ -53,6 +55,10 @@ _XFA_ARRAY_PAIR_RE = re.compile(r"\(([^)]+)\)\s*(\d+)\s+\d+\s+R")
 _XREF_RE = re.compile(r"(\d+)\s+\d+\s+R")
 _CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 _WS_RE = re.compile(r"\s+")
+_MEASURE_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*(mm|cm|in|pt|px)?\s*$", re.I)
+_RGB_RE = re.compile(r"^\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*$")
+_NS_PREFIX_TAG_RE = re.compile(r"<(/?)(?:[a-zA-Z0-9_-]+:)")
+_XMLNS_ATTR_RE = re.compile(r'\s+xmlns(?::[a-zA-Z0-9_-]+)?="[^"]*"')
 
 #: Known Adobe LiveCycle placeholder phrases shown when a PDF viewer lacks XFA.
 _PLACEHOLDER_MARKERS = (
@@ -101,6 +107,98 @@ def _humanize_name(name: str) -> str:
     return _WS_RE.sub(" ", cleaned).strip() or name
 
 
+def _parse_measure_px(raw: str | None) -> int:
+    """Convert an XFA length (``mm``, ``in``, ``pt``, ``cm``) to 96-DPI pixels."""
+    if not raw:
+        return 0
+    m = _MEASURE_RE.match(raw)
+    if not m:
+        return 0
+    val = float(m.group(1))
+    unit = (m.group(2) or "pt").lower()
+    if unit == "mm":
+        return max(1, round(val * 96.0 / 25.4))
+    if unit == "cm":
+        return max(1, round(val * 96.0 / 2.54))
+    if unit == "in":
+        return max(1, round(val * 96.0))
+    if unit == "pt":
+        return max(1, round(val * 96.0 / 72.0))
+    return max(1, round(val))
+
+
+def _parse_rgb_hex(raw: str | None) -> str:
+    """Convert an XFA ``"R,G,B"`` color string to ``"#rrggbb"`` (or ``""``)."""
+    if not raw:
+        return ""
+    m = _RGB_RE.match(raw)
+    if not m:
+        return ""
+    r, g, b = (min(255, max(0, int(x))) for x in m.groups())
+    return f"#{r:02x}{g:02x}{b:02x}"
+
+
+def _extract_bg_color(el: ET.Element, ns_prefix: str) -> str:
+    """Return ``#rrggbb`` from ``<border><fill><color>`` or ``<fill><color>``."""
+    for path in (
+        f"{ns_prefix}border/{ns_prefix}fill/{ns_prefix}color",
+        f"{ns_prefix}fill/{ns_prefix}color",
+    ):
+        col = el.find(path)
+        if col is not None:
+            hx = _parse_rgb_hex(col.attrib.get("value"))
+            if hx:
+                return hx
+    return ""
+
+
+def _extract_font_style(el: ET.Element, ns_prefix: str) -> tuple[float, str, str]:
+    """Return ``(size_pt, weight, color_hex)`` from an element's ``<font>`` child."""
+    font = el.find(f"{ns_prefix}font")
+    if font is None:
+        return 0.0, "", ""
+    size_pt = 0.0
+    raw_size = font.attrib.get("size", "")
+    m = _MEASURE_RE.match(raw_size)
+    if m:
+        size_pt = float(m.group(1))
+    weight = font.attrib.get("weight", "")
+    color_hex = ""
+    col = font.find(f"{ns_prefix}fill/{ns_prefix}color")
+    if col is not None:
+        color_hex = _parse_rgb_hex(col.attrib.get("value"))
+    return size_pt, weight, color_hex
+
+
+def _extract_halign(el: ET.Element, ns_prefix: str) -> str:
+    para = el.find(f"{ns_prefix}para")
+    if para is not None:
+        return para.attrib.get("hAlign", "")
+    return ""
+
+
+def _extract_exdata_html(ex_data: ET.Element) -> str:
+    """Convert an XFA XHTML ``<exData contentType="text/html">`` to clean Qt HTML."""
+    body = None
+    for child in ex_data:
+        if _short_tag(child.tag) == "body":
+            body = child
+            break
+    if body is None:
+        return ""
+    raw = ET.tostring(body, encoding="unicode")
+    # Strip namespace prefixes (e.g. html:p -> p, ns1:span -> span) and xmlns attrs
+    cleaned = _NS_PREFIX_TAG_RE.sub(r"<\1", raw)
+    cleaned = _XMLNS_ATTR_RE.sub("", cleaned)
+    # Remove outer <body>...</body> wrapper so QLabel wraps it in our styled container
+    cleaned = re.sub(r"^<body[^>]*>", "", cleaned, flags=re.I)
+    cleaned = re.sub(r"</body>\s*$", "", cleaned, flags=re.I)
+    # Strip XFA-specific CSS rules that Qt ignores or mis-renders
+    cleaned = cleaned.replace("letter-spacing:0in", "")
+    cleaned = cleaned.replace("xfa-spacerun:yes", "")
+    return cleaned.strip()
+
+
 def _extract_caption(el: ET.Element, ns_prefix: str) -> str:
     """Extract clean plain text from an element's ``<caption>`` child."""
     cap = el.find(f"{ns_prefix}caption")
@@ -109,7 +207,6 @@ def _extract_caption(el: ET.Element, ns_prefix: str) -> str:
     val = cap.find(f"{ns_prefix}value")
     if val is None:
         return ""
-    # Skip image captions
     if val.find(f"{ns_prefix}image") is not None:
         return ""
     return _clean_text("".join(val.itertext()))
@@ -131,22 +228,48 @@ def _extract_tooltip(el: ET.Element, ns_prefix: str) -> str:
     return ""
 
 
-def _extract_draw_text(el: ET.Element, ns_prefix: str) -> str:
-    """Extract visible text from a ``<draw>`` element, ignoring embedded images."""
+def _extract_draw_content(
+    el: ET.Element, ns_prefix: str
+) -> tuple[str, str]:
+    """Return ``(plain_text, html_content)`` from a ``<draw>`` or static ``<field>``."""
     val = el.find(f"{ns_prefix}value")
     if val is None:
-        return ""
+        return "", ""
     if val.find(f"{ns_prefix}image") is not None:
-        return ""
+        return "", ""
     if val.find(f"{ns_prefix}line") is not None or val.find(f"{ns_prefix}rectangle") is not None:
-        return ""
-    text_el = val.find(f"{ns_prefix}text")
-    if text_el is not None:
-        return _clean_text("".join(text_el.itertext()))
+        return "", ""
     ex_data = val.find(f"{ns_prefix}exData")
     if ex_data is not None:
-        return _clean_text("".join(ex_data.itertext()))
-    return ""
+        plain = _clean_text("".join(ex_data.itertext()))
+        html_str = (
+            _extract_exdata_html(ex_data)
+            if ex_data.attrib.get("contentType", "").lower() == "text/html"
+            else ""
+        )
+        return plain, html_str
+    text_el = val.find(f"{ns_prefix}text")
+    if text_el is not None:
+        return _clean_text("".join(text_el.itertext())), ""
+    return "", ""
+
+
+def _extract_draw_image(el: ET.Element, ns_prefix: str) -> "XfaImageBlock | None":
+    """Extract an embedded base64 ``<value><image>`` from a ``<draw>`` element."""
+    val = el.find(f"{ns_prefix}value")
+    if val is None:
+        return None
+    img = val.find(f"{ns_prefix}image")
+    if img is None or not (img.text and img.text.strip()):
+        return None
+    return XfaImageBlock(
+        name=el.attrib.get("name", ""),
+        data_b64="".join(img.text.split()),
+        content_type=img.attrib.get("contentType", "image/png"),
+        width_px=_parse_measure_px(el.attrib.get("w")),
+        height_px=_parse_measure_px(el.attrib.get("h")),
+        presence=el.attrib.get("presence", "visible"),
+    )
 
 
 def _extract_default_value(el: ET.Element, ns_prefix: str) -> str:
@@ -194,7 +317,7 @@ def _parse_bind(el: ET.Element, ns_prefix: str) -> tuple[str, str]:
 
 
 def _is_decorative_draw(name: str, text: str) -> bool:
-    """Filter out borders, spacers, and tiny decorative strings from draw blocks."""
+    """Filter out tiny spacers and decorative indicator glyphs."""
     if not text:
         return True
     low = text.lower()
@@ -219,12 +342,31 @@ class XfaOption:
 
 
 @dataclass
+class XfaImageBlock:
+    """Embedded image (such as a header monogram/logo) from an XFA ``<draw>``."""
+
+    name: str
+    data_b64: str
+    content_type: str = "image/png"
+    width_px: int = 0
+    height_px: int = 0
+    presence: str = "visible"
+
+
+@dataclass
 class XfaTextBlock:
-    """Static heading or instructional text extracted from an XFA ``<draw>``."""
+    """Static heading, banner, divider, or rich-text block from an XFA ``<draw>``."""
 
     text: str
     is_heading: bool = False
     presence: str = "visible"
+    html_content: str = ""
+    font_size_pt: float = 0.0
+    font_weight: str = ""
+    font_color: str = ""
+    bg_color: str = ""
+    h_align: str = ""
+    is_divider: bool = False
 
 
 @dataclass
@@ -259,6 +401,9 @@ class XfaField:
         return bool(self.value and self.value.strip())
 
 
+XfaItem = "XfaField | XfaTextBlock | XfaImageBlock | XfaGroup"
+
+
 @dataclass
 class XfaGroup:
     """A nested subsection or repeating subform instance inside an XFA section."""
@@ -272,7 +417,11 @@ class XfaGroup:
     instance_index: int = 0
     instance_count: int = 1
     presence: str = "visible"
-    items: list[XfaField | XfaTextBlock | XfaGroup] = field(default_factory=list)
+    layout: str = "tb"
+    bg_color: str = ""
+    items: list[XfaField | XfaTextBlock | XfaImageBlock | XfaGroup] = field(
+        default_factory=list
+    )
     #: Template XML element kept privately so new repeating instances can be materialized.
     _template_el: ET.Element | None = field(default=None, repr=False, compare=False)
 
@@ -293,7 +442,9 @@ class XfaSection:
     name: str
     title: str
     presence: str = "visible"
-    items: list[XfaField | XfaTextBlock | XfaGroup] = field(default_factory=list)
+    items: list[XfaField | XfaTextBlock | XfaImageBlock | XfaGroup] = field(
+        default_factory=list
+    )
 
     def all_fields(self) -> list[XfaField]:
         out: list[XfaField] = []
@@ -448,7 +599,6 @@ class XfaDocument:
         self.is_dynamic = is_dynamic
         self.dirty = False
 
-        # Namespace prefix from template root (e.g. "{http://www.xfa.org/schema/xfa-template/3.3/}")
         if "}" in template_root.tag:
             self._ns_prefix = template_root.tag.split("}", 1)[0] + "}"
         else:
@@ -544,7 +694,6 @@ class XfaDocument:
         ]
 
         if not direct_subforms:
-            # Flat form with fields directly under top subform
             items = self._build_children(self._top_subform, root_path)
             if items:
                 self.sections.append(
@@ -576,34 +725,16 @@ class XfaDocument:
 
     def _build_children(
         self, parent_el: ET.Element, parent_path: DataPath
-    ) -> list[XfaField | XfaTextBlock | XfaGroup]:
-        items: list[XfaField | XfaTextBlock | XfaGroup] = []
-        # Track unnamed/duplicate child names at the same template level
+    ) -> list[XfaField | XfaTextBlock | XfaImageBlock | XfaGroup]:
+        items: list[XfaField | XfaTextBlock | XfaImageBlock | XfaGroup] = []
         child_name_counts: dict[str, int] = {}
 
         for child in parent_el:
             tag = _short_tag(child.tag)
             if tag == "draw":
-                text = _extract_draw_text(child, self._ns_prefix)
-                name = child.attrib.get("name", "")
-                if not _is_decorative_draw(name, text):
-                    # Heuristic: short draws in bold or heading-named elements
-                    is_heading = (
-                        len(text) <= 90
-                        and (
-                            "title" in name.lower()
-                            or "header" in name.lower()
-                            or "heading" in name.lower()
-                            or self._has_bold_font(child)
-                        )
-                    )
-                    items.append(
-                        XfaTextBlock(
-                            text=text,
-                            is_heading=is_heading,
-                            presence=child.attrib.get("presence", "visible"),
-                        )
-                    )
+                block = self._build_draw(child)
+                if block is not None:
+                    items.append(block)
             elif tag == "field":
                 f = self._build_field(child, parent_path, child_name_counts)
                 if f is not None:
@@ -617,24 +748,68 @@ class XfaDocument:
                 items.extend(groups)
         return items
 
-    def _has_bold_font(self, el: ET.Element) -> bool:
-        font = el.find(f"{self._ns_prefix}font")
-        if font is not None and font.attrib.get("weight") == "bold":
-            return True
-        return False
+    def _build_draw(self, child: ET.Element) -> XfaTextBlock | XfaImageBlock | None:
+        name = child.attrib.get("name", "")
+        presence = child.attrib.get("presence", "visible")
+
+        # 1. Embedded image (e.g. FDA monogram)
+        img = _extract_draw_image(child, self._ns_prefix)
+        if img is not None:
+            return img
+
+        bg_color = _extract_bg_color(child, self._ns_prefix)
+
+        # 2. Horizontal divider bar (e.g. TopBorder)
+        if name.lower() in ("topborder", "bottomborder") and bg_color:
+            return XfaTextBlock(
+                text="",
+                presence=presence,
+                bg_color=bg_color,
+                is_divider=True,
+            )
+
+        # 3. Text or rich HTML draw
+        plain, html_str = _extract_draw_content(child, self._ns_prefix)
+        if _is_decorative_draw(name, plain):
+            return None
+
+        size_pt, weight, font_color = _extract_font_style(child, self._ns_prefix)
+        h_align = _extract_halign(child, self._ns_prefix)
+        is_heading = (
+            len(plain) <= 120
+            and (
+                "title" in name.lower()
+                or "header" in name.lower()
+                or "heading" in name.lower()
+                or weight == "bold"
+                or size_pt >= 13.0
+                or bool(bg_color)
+            )
+        )
+        return XfaTextBlock(
+            text=plain,
+            is_heading=is_heading,
+            presence=presence,
+            html_content=html_str,
+            font_size_pt=size_pt,
+            font_weight=weight,
+            font_color=font_color,
+            bg_color=bg_color,
+            h_align=h_align,
+        )
 
     def _build_subform(
         self, sf: ET.Element, parent_path: DataPath
-    ) -> list[XfaField | XfaTextBlock | XfaGroup]:
+    ) -> list[XfaField | XfaTextBlock | XfaImageBlock | XfaGroup]:
         sf_name = sf.attrib.get("name", "")
         sf_pres = sf.attrib.get("presence", "visible")
+        sf_layout = sf.attrib.get("layout", "tb")
+        sf_bg = _extract_bg_color(sf, self._ns_prefix)
         repeatable, min_occur, max_occur = _parse_occur(sf, self._ns_prefix)
 
-        # Unnamed layout subform: transparent to data binding, flatten children
         if not sf_name:
             return self._build_children(sf, parent_path)
 
-        # Check how many instances currently exist in datasets
         parent_data_el = _get_dataset_element(self._data_root, parent_path, create=False)
         existing_count = (
             len(_children_named(parent_data_el, sf_name))
@@ -644,7 +819,7 @@ class XfaDocument:
 
         if repeatable:
             instance_count = max(existing_count, max(1, min_occur))
-            groups: list[XfaField | XfaTextBlock | XfaGroup] = []
+            groups: list[XfaField | XfaTextBlock | XfaImageBlock | XfaGroup] = []
             for idx in range(instance_count):
                 inst_path = parent_path + ((sf_name, idx),)
                 children = self._build_children(sf, inst_path)
@@ -661,6 +836,8 @@ class XfaDocument:
                         instance_index=idx,
                         instance_count=instance_count,
                         presence=sf_pres,
+                        layout=sf_layout,
+                        bg_color=sf_bg,
                         items=children,
                         _template_el=sf,
                     )
@@ -682,6 +859,8 @@ class XfaDocument:
                 instance_index=0,
                 instance_count=1,
                 presence=sf_pres,
+                layout=sf_layout,
+                bg_color=sf_bg,
                 items=children,
                 _template_el=sf,
             )
@@ -692,20 +871,36 @@ class XfaDocument:
         el: ET.Element,
         parent_path: DataPath,
         sibling_counts: dict[str, int],
-    ) -> XfaField | None:
+    ) -> XfaField | XfaTextBlock | None:
         ui = el.find(f"{self._ns_prefix}ui")
         if ui is None or len(ui) == 0:
             return None
         ui_child = ui[0]
         ui_tag = _short_tag(ui_child.tag)
 
-        # Skip action buttons (JS triggers like "Add Row", "Help", "Validate")
         if ui_tag == "button":
             return None
 
         bind_match, _bind_ref = _parse_bind(el, self._ns_prefix)
         name = el.attrib.get("name", "")
+        presence = el.attrib.get("presence", "visible")
+
+        # Unbound rich-text/static display fields (e.g. eSTAR FAQ & Version History)
         if bind_match == "none" or not name:
+            plain, html_str = _extract_draw_content(el, self._ns_prefix)
+            if plain:
+                size_pt, weight, font_color = _extract_font_style(el, self._ns_prefix)
+                return XfaTextBlock(
+                    text=plain,
+                    is_heading=False,
+                    presence=presence,
+                    html_content=html_str,
+                    font_size_pt=size_pt,
+                    font_weight=weight,
+                    font_color=font_color,
+                    bg_color=_extract_bg_color(el, self._ns_prefix),
+                    h_align=_extract_halign(el, self._ns_prefix),
+                )
             return None
 
         occ = sibling_counts.get(name, 0)
@@ -714,7 +909,6 @@ class XfaDocument:
 
         access = el.attrib.get("access", "open")
         read_only = access in ("readOnly", "protected", "nonInteractive")
-        presence = el.attrib.get("presence", "visible")
         label = _extract_caption(el, self._ns_prefix)
         tooltip = _extract_tooltip(el, self._ns_prefix)
 
@@ -759,7 +953,6 @@ class XfaDocument:
         else:
             kind = "text"
 
-        # Resolve initial value from datasets, falling back to template default
         bound_val = self._read_dataset_value(data_path, bind_match, name)
         if bound_val is None:
             bound_val = _extract_default_value(el, self._ns_prefix)
@@ -940,13 +1133,11 @@ class XfaDocument:
 
         existing = _children_named(parent_el, seg_name)
         if existing:
-            # Insert right after the last sibling of the same name so XML order stays clean
             last_idx = list(parent_el).index(existing[-1])
             new_el = ET.Element(seg_name)
             parent_el.insert(last_idx + 1, new_el)
             new_occ = len(existing)
         else:
-            # Ensure instance 0 exists first, then add instance 1
             ET.SubElement(parent_el, seg_name)
             ET.SubElement(parent_el, seg_name)
             new_occ = 1
@@ -1003,7 +1194,6 @@ class XfaDocument:
                 self._datasets_root, self.root_name
             )
         else:
-            # Bare form root element (e.g. <root>...</root>)
             self._datasets_root = ET.Element(f"{{{XFA_DATA_NS}}}datasets")
             data_el = ET.SubElement(self._datasets_root, f"{{{XFA_DATA_NS}}}data")
             data_el.append(copy.deepcopy(imported))
