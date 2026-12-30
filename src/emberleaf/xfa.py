@@ -107,24 +107,99 @@ def _humanize_name(name: str) -> str:
     return _WS_RE.sub(" ", cleaned).strip() or name
 
 
-def _parse_measure_px(raw: str | None) -> int:
-    """Convert an XFA length (``mm``, ``in``, ``pt``, ``cm``) to 96-DPI pixels."""
+def _parse_measure_pt(raw: str | None) -> float:
+    """Convert an XFA length (``mm``, ``in``, ``pt``, ``cm``, ``px``) to points (1/72 in)."""
     if not raw:
-        return 0
+        return 0.0
     m = _MEASURE_RE.match(raw)
     if not m:
-        return 0
+        return 0.0
     val = float(m.group(1))
     unit = (m.group(2) or "pt").lower()
     if unit == "mm":
-        return max(1, round(val * 96.0 / 25.4))
+        return val * 72.0 / 25.4
     if unit == "cm":
-        return max(1, round(val * 96.0 / 2.54))
+        return val * 72.0 / 2.54
     if unit == "in":
-        return max(1, round(val * 96.0))
-    if unit == "pt":
-        return max(1, round(val * 96.0 / 72.0))
-    return max(1, round(val))
+        return val * 72.0
+    if unit == "px":
+        return val * 72.0 / 96.0
+    return val
+
+
+def _parse_measure_px(raw: str | None) -> int:
+    """Convert an XFA length (``mm``, ``in``, ``pt``, ``cm``) to 96-DPI pixels."""
+    pt = _parse_measure_pt(raw)
+    if pt <= 0.0:
+        return 0
+    return max(1, round(pt * 96.0 / 72.0))
+
+
+_JS_STR_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
+_JS_HELP_IGNORE = {
+    "dialog", "view", "cluster", "ok", "cancel", "static_text", "edit_text",
+    "align_left", "align_center", "align_right", "align_fill", "align_top",
+    "align_row", "align_children", "button", "link_text", "bold", "italic",
+    "application/x-javascript", "visible", "hidden", "",
+}
+
+
+def _extract_button_help_text(el: ET.Element, ns_prefix: str) -> str:
+    """Extract human-readable help text from a button's XFA click script or tooltip."""
+    script_text = ""
+    for ev in el.findall(f"{ns_prefix}event"):
+        if ev.attrib.get("activity", "") in ("click", ""):
+            sc = ev.find(f"{ns_prefix}script")
+            if sc is not None and sc.text:
+                script_text = sc.text
+                break
+    if script_text:
+        joined = re.sub(r"\\\r?\n\s*", " ", script_text)
+        parts: list[str] = []
+        seen: set[str] = set()
+        for raw_lit in _JS_STR_RE.findall(joined):
+            decoded = (
+                raw_lit.replace("\\n", "\n")
+                .replace("\\r", "")
+                .replace("\\t", " ")
+                .replace('\\"', '"')
+                .replace("\\\\", "\\")
+            )
+            cleaned = decoded.strip()
+            low = cleaned.lower()
+            if (
+                len(cleaned) < 4
+                or low in _JS_HELP_IGNORE
+                or (low.startswith("http") and " " not in cleaned and len(parts) == 0)
+                or re.fullmatch(r"[a-zA-Z0-9_.-]+", cleaned)
+            ):
+                continue
+            if cleaned not in seen:
+                seen.add(cleaned)
+                parts.append(cleaned)
+        if parts:
+            return "\n\n".join(parts)
+    return _extract_tooltip(el, ns_prefix)
+
+
+def _extract_caption_layout(el: ET.Element, ns_prefix: str) -> tuple[str, float]:
+    """Return ``(placement, reserve_pt)`` from an element's ``<caption>``."""
+    cap = el.find(f"{ns_prefix}caption")
+    if cap is None:
+        return "left", 0.0
+    placement = cap.attrib.get("placement", "left")
+    reserve_pt = _parse_measure_pt(cap.attrib.get("reserve"))
+    return placement, reserve_pt
+
+
+def _extract_border_visible(el: ET.Element, ns_prefix: str) -> bool:
+    border = el.find(f"{ns_prefix}border")
+    if border is None:
+        return False
+    edges = border.findall(f"{ns_prefix}edge")
+    if not edges:
+        return False
+    return any(e.attrib.get("presence", "visible") == "visible" for e in edges)
 
 
 def _parse_rgb_hex(raw: str | None) -> str:
@@ -269,6 +344,10 @@ def _extract_draw_image(el: ET.Element, ns_prefix: str) -> "XfaImageBlock | None
         width_px=_parse_measure_px(el.attrib.get("w")),
         height_px=_parse_measure_px(el.attrib.get("h")),
         presence=el.attrib.get("presence", "visible"),
+        x_pt=_parse_measure_pt(el.attrib.get("x")),
+        y_pt=_parse_measure_pt(el.attrib.get("y")),
+        w_pt=_parse_measure_pt(el.attrib.get("w")),
+        h_pt=_parse_measure_pt(el.attrib.get("h")),
     )
 
 
@@ -351,11 +430,15 @@ class XfaImageBlock:
     width_px: int = 0
     height_px: int = 0
     presence: str = "visible"
+    x_pt: float = 0.0
+    y_pt: float = 0.0
+    w_pt: float = 0.0
+    h_pt: float = 0.0
 
 
 @dataclass
 class XfaTextBlock:
-    """Static heading, banner, divider, or rich-text block from an XFA ``<draw>``."""
+    """Static heading, banner, divider, indicator bar, or rich-text block from ``<draw>``."""
 
     text: str
     is_heading: bool = False
@@ -367,6 +450,31 @@ class XfaTextBlock:
     bg_color: str = ""
     h_align: str = ""
     is_divider: bool = False
+    is_indicator: bool = False
+    name: str = ""
+    x_pt: float = 0.0
+    y_pt: float = 0.0
+    w_pt: float = 0.0
+    h_pt: float = 0.0
+    border_visible: bool = False
+
+
+@dataclass
+class XfaButton:
+    """Interactive XFA button (Help ``?``, ``Add Attachment``, repeating row add/delete)."""
+
+    name: str
+    caption: str
+    action_kind: str = "generic"
+    help_text: str = ""
+    bg_color: str = ""
+    border_visible: bool = False
+    presence: str = "visible"
+    x_pt: float = 0.0
+    y_pt: float = 0.0
+    w_pt: float = 0.0
+    h_pt: float = 0.0
+    target_path: DataPath = ()
 
 
 @dataclass
@@ -389,6 +497,13 @@ class XfaField:
     required: bool = False
     bind_match: str = "once"
     presence: str = "visible"
+    x_pt: float = 0.0
+    y_pt: float = 0.0
+    w_pt: float = 0.0
+    h_pt: float = 0.0
+    caption_placement: str = "left"
+    caption_reserve_pt: float = 0.0
+    font_size_pt: float = 0.0
 
     @property
     def display_label(self) -> str:
@@ -401,7 +516,7 @@ class XfaField:
         return bool(self.value and self.value.strip())
 
 
-XfaItem = "XfaField | XfaTextBlock | XfaImageBlock | XfaGroup"
+XfaItem = "XfaField | XfaTextBlock | XfaImageBlock | XfaButton | XfaGroup"
 
 
 @dataclass
@@ -417,9 +532,13 @@ class XfaGroup:
     instance_index: int = 0
     instance_count: int = 1
     presence: str = "visible"
-    layout: str = "tb"
+    layout: str = "position"
     bg_color: str = ""
-    items: list[XfaField | XfaTextBlock | XfaImageBlock | XfaGroup] = field(
+    x_pt: float = 0.0
+    y_pt: float = 0.0
+    w_pt: float = 0.0
+    h_pt: float = 0.0
+    items: list[XfaField | XfaTextBlock | XfaImageBlock | XfaButton | XfaGroup] = field(
         default_factory=list
     )
     #: Template XML element kept privately so new repeating instances can be materialized.
@@ -442,7 +561,9 @@ class XfaSection:
     name: str
     title: str
     presence: str = "visible"
-    items: list[XfaField | XfaTextBlock | XfaImageBlock | XfaGroup] = field(
+    layout: str = "lr-tb"
+    w_pt: float = 576.0
+    items: list[XfaField | XfaTextBlock | XfaImageBlock | XfaButton | XfaGroup] = field(
         default_factory=list
     )
 
@@ -613,12 +734,52 @@ class XfaDocument:
         self._top_subform = top_subform
         self._data_root = _find_or_create_data_root(self._datasets_root, self.root_name)
 
+        self.page_w_pt: float = 612.0
+        self.page_h_pt: float = 792.0
+        self.content_w_pt: float = 576.0
+        self.content_h_pt: float = 756.0
+        self.margin_x_pt: float = 18.0
+        self.margin_y_pt: float = 18.0
+        self._parse_page_geometry()
+
         self.sections: list[XfaSection] = []
         self._fields_by_path: dict[DataPath, list[XfaField]] = {}
         self._global_fields_by_name: dict[str, list[XfaField]] = {}
         self._id_counter = 0
 
         self._rebuild_sections()
+
+    def _parse_page_geometry(self) -> None:
+        if self._top_subform is None:
+            return
+        pa = self._top_subform.find(
+            f"{self._ns_prefix}pageSet/{self._ns_prefix}pageArea"
+        )
+        if pa is None:
+            return
+        med = pa.find(f"{self._ns_prefix}medium")
+        if med is not None:
+            sw = _parse_measure_pt(med.attrib.get("short"))
+            lh = _parse_measure_pt(med.attrib.get("long"))
+            if sw > 100 and lh > 100:
+                if med.attrib.get("orientation") == "landscape":
+                    self.page_w_pt, self.page_h_pt = lh, sw
+                else:
+                    self.page_w_pt, self.page_h_pt = sw, lh
+        ca = pa.find(f"{self._ns_prefix}contentArea")
+        if ca is not None:
+            cw = _parse_measure_pt(ca.attrib.get("w"))
+            ch = _parse_measure_pt(ca.attrib.get("h"))
+            cx = _parse_measure_pt(ca.attrib.get("x"))
+            cy = _parse_measure_pt(ca.attrib.get("y"))
+            if cw > 100:
+                self.content_w_pt = cw
+            if ch > 100:
+                self.content_h_pt = ch
+            if cx > 0:
+                self.margin_x_pt = cx
+            if cy > 0:
+                self.margin_y_pt = cy
 
     # -- construction from PyMuPDF ------------------------------------------
 
@@ -719,6 +880,8 @@ class XfaDocument:
                     name=sf_name or "Section",
                     title=title,
                     presence=sf_pres,
+                    layout=sf.attrib.get("layout", "position"),
+                    w_pt=_parse_measure_pt(sf.attrib.get("w")) or self.content_w_pt,
                     items=items,
                 )
             )
@@ -751,6 +914,10 @@ class XfaDocument:
     def _build_draw(self, child: ET.Element) -> XfaTextBlock | XfaImageBlock | None:
         name = child.attrib.get("name", "")
         presence = child.attrib.get("presence", "visible")
+        x_pt = _parse_measure_pt(child.attrib.get("x"))
+        y_pt = _parse_measure_pt(child.attrib.get("y"))
+        w_pt = _parse_measure_pt(child.attrib.get("w"))
+        h_pt = _parse_measure_pt(child.attrib.get("h"))
 
         # 1. Embedded image (e.g. FDA monogram)
         img = _extract_draw_image(child, self._ns_prefix)
@@ -758,17 +925,40 @@ class XfaDocument:
             return img
 
         bg_color = _extract_bg_color(child, self._ns_prefix)
+        border_visible = _extract_border_visible(child, self._ns_prefix)
+        low_name = name.lower()
 
-        # 2. Horizontal divider bar (e.g. TopBorder)
-        if name.lower() in ("topborder", "bottomborder") and bg_color:
+        # 2. Horizontal divider bar (e.g. TopBorder, BottomBorder)
+        if low_name in ("topborder", "bottomborder") and bg_color:
             return XfaTextBlock(
                 text="",
                 presence=presence,
                 bg_color=bg_color,
                 is_divider=True,
+                name=name,
+                x_pt=x_pt,
+                y_pt=y_pt,
+                w_pt=w_pt,
+                h_pt=h_pt,
             )
 
-        # 3. Text or rich HTML draw
+        # 3. Indicator bars & layout spacers (YesIndicator, NoIndicator, OptionalIndicator, Fill)
+        if "indicator" in low_name or low_name == "fill":
+            if w_pt > 0 or h_pt > 0:
+                return XfaTextBlock(
+                    text="",
+                    presence=presence,
+                    bg_color=bg_color,
+                    is_indicator=True,
+                    name=name,
+                    x_pt=x_pt,
+                    y_pt=y_pt,
+                    w_pt=w_pt,
+                    h_pt=h_pt,
+                )
+            return None
+
+        # 4. Text or rich HTML draw
         plain, html_str = _extract_draw_content(child, self._ns_prefix)
         if _is_decorative_draw(name, plain):
             return None
@@ -778,9 +968,9 @@ class XfaDocument:
         is_heading = (
             len(plain) <= 120
             and (
-                "title" in name.lower()
-                or "header" in name.lower()
-                or "heading" in name.lower()
+                "title" in low_name
+                or "header" in low_name
+                or "heading" in low_name
                 or weight == "bold"
                 or size_pt >= 13.0
                 or bool(bg_color)
@@ -796,6 +986,12 @@ class XfaDocument:
             font_color=font_color,
             bg_color=bg_color,
             h_align=h_align,
+            name=name,
+            x_pt=x_pt,
+            y_pt=y_pt,
+            w_pt=w_pt,
+            h_pt=h_pt,
+            border_visible=border_visible,
         )
 
     def _build_subform(
@@ -803,8 +999,12 @@ class XfaDocument:
     ) -> list[XfaField | XfaTextBlock | XfaImageBlock | XfaGroup]:
         sf_name = sf.attrib.get("name", "")
         sf_pres = sf.attrib.get("presence", "visible")
-        sf_layout = sf.attrib.get("layout", "tb")
+        sf_layout = sf.attrib.get("layout", "position")
         sf_bg = _extract_bg_color(sf, self._ns_prefix)
+        sf_x = _parse_measure_pt(sf.attrib.get("x"))
+        sf_y = _parse_measure_pt(sf.attrib.get("y"))
+        sf_w = _parse_measure_pt(sf.attrib.get("w"))
+        sf_h = _parse_measure_pt(sf.attrib.get("h"))
         repeatable, min_occur, max_occur = _parse_occur(sf, self._ns_prefix)
 
         if not sf_name:
@@ -838,6 +1038,10 @@ class XfaDocument:
                         presence=sf_pres,
                         layout=sf_layout,
                         bg_color=sf_bg,
+                        x_pt=sf_x,
+                        y_pt=sf_y,
+                        w_pt=sf_w,
+                        h_pt=sf_h,
                         items=children,
                         _template_el=sf,
                     )
@@ -861,6 +1065,10 @@ class XfaDocument:
                 presence=sf_pres,
                 layout=sf_layout,
                 bg_color=sf_bg,
+                x_pt=sf_x,
+                y_pt=sf_y,
+                w_pt=sf_w,
+                h_pt=sf_h,
                 items=children,
                 _template_el=sf,
             )
@@ -878,8 +1086,63 @@ class XfaDocument:
         ui_child = ui[0]
         ui_tag = _short_tag(ui_child.tag)
 
+        x_pt = _parse_measure_pt(el.attrib.get("x"))
+        y_pt = _parse_measure_pt(el.attrib.get("y"))
+        w_pt = _parse_measure_pt(el.attrib.get("w"))
+        h_pt = _parse_measure_pt(el.attrib.get("h"))
+
         if ui_tag == "button":
-            return None
+            btn_name = el.attrib.get("name", "")
+            btn_pres = el.attrib.get("presence", "visible")
+            raw_cap = _extract_caption(el, self._ns_prefix)
+            low_name = btn_name.lower()
+            low_cap = raw_cap.lower()
+            bg_col = _extract_bg_color(el, self._ns_prefix)
+            b_vis = _extract_border_visible(el, self._ns_prefix)
+
+            if raw_cap.startswith("?") or "tips" in low_name or "helptext" in low_name:
+                action_kind = "help"
+                cap_disp = "?"
+                help_txt = _extract_button_help_text(el, self._ns_prefix)
+            elif "addattachment" in low_name or "add attachment" in low_cap:
+                action_kind = "add_attachment"
+                cap_disp = raw_cap or "Add Attachment"
+                help_txt = ""
+            elif "openattachment" in low_name or "open attachment" in low_cap:
+                action_kind = "open_attachment"
+                cap_disp = raw_cap or "Open Attachment"
+                help_txt = ""
+            elif "deleteattachment" in low_name or "delete attachment" in low_cap:
+                action_kind = "delete_attachment"
+                cap_disp = raw_cap or "Delete Attachment"
+                help_txt = ""
+            elif low_name.startswith("add") or low_cap.startswith("add "):
+                action_kind = "add_instance"
+                cap_disp = raw_cap or _humanize_name(btn_name)
+                help_txt = ""
+            elif low_name.startswith("delete") or low_name.startswith("remove") or low_cap.startswith("delete "):
+                action_kind = "remove_instance"
+                cap_disp = raw_cap or _humanize_name(btn_name)
+                help_txt = ""
+            else:
+                action_kind = "generic"
+                cap_disp = raw_cap or _humanize_name(btn_name)
+                help_txt = _extract_button_help_text(el, self._ns_prefix)
+
+            return XfaButton(
+                name=btn_name,
+                caption=cap_disp,
+                action_kind=action_kind,
+                help_text=help_txt,
+                bg_color=bg_col,
+                border_visible=b_vis,
+                presence=btn_pres,
+                x_pt=x_pt,
+                y_pt=y_pt,
+                w_pt=w_pt,
+                h_pt=h_pt,
+                target_path=parent_path,
+            )
 
         bind_match, _bind_ref = _parse_bind(el, self._ns_prefix)
         name = el.attrib.get("name", "")
@@ -900,6 +1163,11 @@ class XfaDocument:
                     font_color=font_color,
                     bg_color=_extract_bg_color(el, self._ns_prefix),
                     h_align=_extract_halign(el, self._ns_prefix),
+                    name=name,
+                    x_pt=x_pt,
+                    y_pt=y_pt,
+                    w_pt=w_pt,
+                    h_pt=h_pt,
                 )
             return None
 
@@ -957,6 +1225,8 @@ class XfaDocument:
         if bound_val is None:
             bound_val = _extract_default_value(el, self._ns_prefix)
 
+        cap_placement, cap_reserve_pt = _extract_caption_layout(el, self._ns_prefix)
+        f_size_pt, _, _ = _extract_font_style(el, self._ns_prefix)
         xfa_field = XfaField(
             field_id=self._next_id(name),
             name=name,
@@ -974,6 +1244,13 @@ class XfaDocument:
             required=required,
             bind_match=bind_match,
             presence=presence,
+            x_pt=x_pt,
+            y_pt=y_pt,
+            w_pt=w_pt,
+            h_pt=h_pt,
+            caption_placement=cap_placement,
+            caption_reserve_pt=cap_reserve_pt,
+            font_size_pt=f_size_pt,
         )
         self._register_field(xfa_field)
         return xfa_field
@@ -1031,6 +1308,10 @@ class XfaDocument:
             read_only=read_only,
             bind_match=bind_match,
             presence=presence,
+            x_pt=_parse_measure_pt(eg.attrib.get("x")),
+            y_pt=_parse_measure_pt(eg.attrib.get("y")),
+            w_pt=_parse_measure_pt(eg.attrib.get("w")),
+            h_pt=_parse_measure_pt(eg.attrib.get("h")),
         )
         self._register_field(xfa_field)
         return xfa_field
