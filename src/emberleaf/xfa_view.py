@@ -1,10 +1,9 @@
 """Interactive PySide6 form editor for XFA (XML Forms Architecture) PDFs.
 
-Renders Dynamic XFA forms (such as FDA eSTAR templates) as a centered white
-document sheet on Emberleaf's canvas—preserving embedded images (logos), rich
-HTML ``exData`` blocks, XFA typography, section banners, dividers, and
-Adobe-style tinted fillable controls—while saving every edit back into the
-PDF's ``/AcroForm /XFA`` ``datasets`` XML packet via
+Renders Dynamic XFA forms (such as FDA eSTAR templates) as a continuous,
+multi-page vertical stack of white PDF page sheets on Emberleaf's canvas—with
+the left sidebar acting as a jump-to-section Table of Contents—while saving
+every edit back into the PDF's ``/AcroForm /XFA`` ``datasets`` XML packet via
 :class:`~emberleaf.document.PdfDocument`.
 """
 
@@ -14,7 +13,7 @@ import base64
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -28,6 +27,7 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QLabel,
+    QLayout,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
@@ -202,7 +202,7 @@ class XfaAttachmentsDialog(QDialog):
 
 
 class XfaFormView(QWidget):
-    """Document-style interactive form editor for XFA PDFs."""
+    """Continuous multi-page document-style interactive form editor for XFA PDFs."""
 
     #: ``(data_path, before, after, label)``
     fieldChanged = Signal(object, str, str, str)
@@ -218,11 +218,13 @@ class XfaFormView(QWidget):
         self._xfa: XfaDocument | None = doc.xfa()
         self._colors: dict[str, str] = {}
         self._suppress_signals = False
-        self._current_section_index = 0
+        self._syncing_sidebar = False
         self._search_text = ""
         self._show_hidden = False
 
-        # Map data_path -> list of (widget, kind, field_ref, indicator_frame)
+        # Per-section page sheet frames and lazy materialization state
+        self._page_frames: list[QFrame] = []
+        self._page_built: list[bool] = []
         self._mounted_controls: dict[
             DataPath, list[tuple[QWidget, str, XfaField, QFrame | None]]
         ] = {}
@@ -298,36 +300,24 @@ class XfaFormView(QWidget):
         self._section_list = QListWidget(self._splitter)
         self._section_list.setObjectName("xfaSectionList")
         self._section_list.setMinimumWidth(210)
-        self._section_list.setMaximumWidth(340)
-        self._section_list.currentRowChanged.connect(self._on_section_selected)
+        self._section_list.setMaximumWidth(320)
+        self._section_list.setSpacing(2)
+        self._section_list.currentRowChanged.connect(self._on_sidebar_clicked)
         self._splitter.addWidget(self._section_list)
 
-        # Scroll area styled as the PDF canvas backdrop, holding a centered white sheet
+        # Continuous vertical scroll canvas hosting stacked white PDF page sheets
         self._scroll = QScrollArea(self._splitter)
         self._scroll.setObjectName("xfaScrollArea")
         self._scroll.setWidgetResizable(True)
         self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll.verticalScrollBar().valueChanged.connect(self._on_canvas_scrolled)
 
         self._canvas_host = QWidget(self._scroll)
         self._canvas_host.setObjectName("xfaCanvasHost")
-        canvas_layout = QHBoxLayout(self._canvas_host)
-        canvas_layout.setContentsMargins(24, 20, 24, 28)
-        canvas_layout.setSpacing(0)
-        canvas_layout.addStretch(1)
-
-        self._paper_sheet = QFrame(self._canvas_host)
-        self._paper_sheet.setObjectName("xfaPaperSheet")
-        self._paper_sheet.setMinimumWidth(680)
-        self._paper_sheet.setMaximumWidth(860)
-        self._paper_sheet.setSizePolicy(
-            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Maximum
-        )
-        self._form_layout = QVBoxLayout(self._paper_sheet)
-        self._form_layout.setContentsMargins(36, 28, 36, 36)
-        self._form_layout.setSpacing(10)
-
-        canvas_layout.addWidget(self._paper_sheet, 10)
-        canvas_layout.addStretch(1)
+        self._canvas_layout = QVBoxLayout(self._canvas_host)
+        self._canvas_layout.setContentsMargins(24, 20, 24, 32)
+        self._canvas_layout.setSpacing(18)
+        self._canvas_layout.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
         self._scroll.setWidget(self._canvas_host)
         self._splitter.addWidget(self._scroll)
 
@@ -335,7 +325,7 @@ class XfaFormView(QWidget):
         self._splitter.setStretchFactor(1, 1)
         root.addWidget(self._splitter, 1)
 
-        self._populate_sections()
+        self._rebuild_document()
         self._update_header_counts()
 
     # -- theming ------------------------------------------------------------
@@ -372,6 +362,7 @@ class XfaFormView(QWidget):
                 border-radius: 4px;
             }}
             QLabel#xfaProgress {{
+                background: transparent;
                 color: {text_dim};
             }}
             QLineEdit#xfaSearchEdit {{
@@ -391,9 +382,8 @@ class XfaFormView(QWidget):
             }}
             QListWidget#xfaSectionList::item {{
                 color: {text};
-                padding: 7px 10px;
+                padding: 5px 10px;
                 border-radius: 4px;
-                margin: 1px 0px;
             }}
             QListWidget#xfaSectionList::item:hover {{
                 background: {hover};
@@ -408,85 +398,126 @@ class XfaFormView(QWidget):
                 background: {canvas};
             }}
 
-            /* White PDF paper sheet — explicit dark ink so dark theme never bleeds */
-            QFrame#xfaPaperSheet {{
+            /* White PDF page sheets — override global emberleaf.qss QWidget dark bg */
+            QFrame#xfaPageSheet {{
                 background: {page};
                 color: #111827;
                 border: 1px solid {page_edge};
                 border-radius: 2px;
             }}
-            QFrame#xfaPaperSheet QLabel {{
+            QFrame#xfaPageSheet QWidget {{
+                background: transparent;
+                color: #111827;
+            }}
+            QFrame#xfaPageSheet QLabel {{
                 color: #111827;
                 background: transparent;
+                border: none;
             }}
-            QFrame#xfaPaperSheet QLabel#xfaNote {{
+            QFrame#xfaPageSheet QLabel#xfaNote {{
                 color: #374151;
                 font-weight: normal;
             }}
-            QFrame#xfaPaperSheet QLabel#xfaFieldLabel {{
+            QFrame#xfaPageSheet QLabel#xfaFieldLabel {{
                 color: #111827;
                 font-weight: 500;
+                background: transparent;
             }}
-            QFrame#xfaPaperSheet QGroupBox {{
+            QFrame#xfaPageSheet QLabel#xfaPageFooter {{
+                color: #6b7280;
+                font-size: 11px;
+                background: transparent;
+                padding-top: 8px;
+                border-top: 1px solid #e5e7eb;
+            }}
+            QFrame#xfaPageSheet QFrame#xfaHeaderCard {{
+                background: #ffffff;
+                border: 1px solid #d1d5db;
+                border-radius: 3px;
+            }}
+            QFrame#xfaPageSheet QGroupBox {{
                 background: #ffffff;
                 color: #111827;
                 border: 1px solid #d1d5db;
                 border-radius: 4px;
                 margin-top: 12px;
-                padding: 14px 12px 10px 12px;
+                padding: 16px 12px 10px 12px;
                 font-weight: 600;
             }}
-            QFrame#xfaPaperSheet QGroupBox::title {{
+            QFrame#xfaPageSheet QGroupBox::title {{
                 subcontrol-origin: margin;
                 left: 10px;
                 padding: 0 5px;
                 color: #1f2937;
                 background: #ffffff;
             }}
-            QFrame#xfaPaperSheet QLineEdit,
-            QFrame#xfaPaperSheet QPlainTextEdit,
-            QFrame#xfaPaperSheet QComboBox {{
+            QFrame#xfaPageSheet QLineEdit,
+            QFrame#xfaPageSheet QPlainTextEdit,
+            QFrame#xfaPageSheet QComboBox {{
                 background: #edf4ff;
                 color: #111827;
                 border: 1px solid #93b4e8;
                 border-radius: 3px;
                 padding: 4px 7px;
+                min-height: 22px;
                 selection-background-color: #2563eb;
                 selection-color: #ffffff;
             }}
-            QFrame#xfaPaperSheet QLineEdit:focus,
-            QFrame#xfaPaperSheet QPlainTextEdit:focus,
-            QFrame#xfaPaperSheet QComboBox:focus {{
+            QFrame#xfaPageSheet QLineEdit:focus,
+            QFrame#xfaPageSheet QPlainTextEdit:focus,
+            QFrame#xfaPageSheet QComboBox:focus {{
                 background: #ffffff;
                 border: 1.5px solid #2563eb;
             }}
-            QFrame#xfaPaperSheet QLineEdit:read-only,
-            QFrame#xfaPaperSheet QPlainTextEdit:read-only {{
+            QFrame#xfaPageSheet QLineEdit:read-only,
+            QFrame#xfaPageSheet QPlainTextEdit:read-only {{
                 background: #f3f4f6;
                 color: #4b5563;
                 border: 1px solid #d1d5db;
             }}
-            QFrame#xfaPaperSheet QComboBox QAbstractItemView {{
+            QFrame#xfaPageSheet QComboBox QAbstractItemView {{
                 background: #ffffff;
                 color: #111827;
                 border: 1px solid #94a3b8;
                 selection-background-color: #dbeafe;
                 selection-color: #1e3a8a;
             }}
-            QFrame#xfaPaperSheet QCheckBox,
-            QFrame#xfaPaperSheet QRadioButton {{
+            QFrame#xfaPageSheet QCheckBox,
+            QFrame#xfaPageSheet QRadioButton {{
                 color: #111827;
                 background: transparent;
-                spacing: 6px;
+                spacing: 7px;
             }}
-            QFrame#xfaPaperSheet QPushButton {{
+            QFrame#xfaPageSheet QRadioButton::indicator {{
+                width: 14px;
+                height: 14px;
+                border-radius: 8px;
+                border: 1.5px solid #4b5563;
+                background: #ffffff;
+            }}
+            QFrame#xfaPageSheet QRadioButton::indicator:checked {{
+                border: 4px solid #2563eb;
+                background: #ffffff;
+            }}
+            QFrame#xfaPageSheet QCheckBox::indicator {{
+                width: 14px;
+                height: 14px;
+                border-radius: 3px;
+                border: 1.5px solid #4b5563;
+                background: #ffffff;
+            }}
+            QFrame#xfaPageSheet QCheckBox::indicator:checked {{
+                border: 1.5px solid #2563eb;
+                background: #2563eb;
+            }}
+            QFrame#xfaPageSheet QPushButton {{
                 background: #f3f4f6;
                 color: #111827;
                 border: 1px solid #cbd5e1;
                 border-radius: 3px;
                 padding: 3px 10px;
             }}
-            QFrame#xfaPaperSheet QPushButton:hover {{
+            QFrame#xfaPageSheet QPushButton:hover {{
                 background: #e5e7eb;
             }}
             """
@@ -550,51 +581,217 @@ class XfaFormView(QWidget):
         pres = getattr(item, "presence", "visible")
         if pres == "visible":
             return True
-        # Always reveal hidden fields/groups if they already contain user data
         if isinstance(item, XfaField) and item.is_filled:
             return True
         if isinstance(item, XfaGroup) and any(f.is_filled for f in item.all_fields()):
             return True
         return False
 
-    # -- section list & rendering -------------------------------------------
+    # -- continuous multi-page document builder -----------------------------
 
-    def _populate_sections(self) -> None:
+    def _clear_canvas(self) -> None:
+        self._mounted_controls.clear()
+        self._mounted_radios.clear()
+        self._page_frames.clear()
+        self._page_built.clear()
+        while self._canvas_layout.count():
+            child = self._canvas_layout.takeAt(0)
+            w = child.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+
+    def _rebuild_document(self) -> None:
+        self._clear_canvas()
         self._section_list.blockSignals(True)
         self._section_list.clear()
+
         if self._xfa is None or not self._xfa.sections:
             self._section_list.blockSignals(False)
-            self._render_empty_message("No XFA form sections were found in this PDF.")
+            self._add_message_sheet("No XFA form sections were found in this PDF.")
             return
 
         query = self._search_text.lower()
-        first_visible = -1
+        total_sections = len(self._xfa.sections)
+        visible_indices: list[int] = []
+
         for idx, sec in enumerate(self._xfa.sections):
             matches = not query or self._section_matches(sec, query)
-            label = self._section_label(sec)
-            item = QListWidgetItem(label)
+            item = QListWidgetItem(self._section_label(sec))
             item.setData(Qt.ItemDataRole.UserRole, idx)
             item.setHidden(not matches)
             self._section_list.addItem(item)
-            if matches and first_visible < 0:
-                first_visible = idx
 
-        target = self._current_section_index
-        if (
-            target < 0
-            or target >= len(self._xfa.sections)
-            or self._section_list.item(target).isHidden()
-        ):
-            target = first_visible if first_visible >= 0 else 0
-        self._current_section_index = target
-        if 0 <= target < self._section_list.count():
-            self._section_list.setCurrentRow(target)
+            sheet = QFrame(self._canvas_host)
+            sheet.setObjectName("xfaPageSheet")
+            sheet.setFixedWidth(820)
+            sheet.setSizePolicy(
+                QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred
+            )
+            s_layout = QVBoxLayout(sheet)
+            s_layout.setContentsMargins(36, 28, 36, 24)
+            s_layout.setSpacing(10)
+            s_layout.setSizeConstraint(QLayout.SizeConstraint.SetMinAndMaxSize)
+            sheet.setVisible(matches)
+
+            self._canvas_layout.addWidget(sheet, 0, Qt.AlignmentFlag.AlignHCenter)
+            self._page_frames.append(sheet)
+            self._page_built.append(False)
+
+            if matches:
+                visible_indices.append(idx)
+
+        if visible_indices:
+            self._section_list.setCurrentRow(visible_indices[0])
         self._section_list.blockSignals(False)
 
-        if first_visible < 0:
-            self._render_empty_message(f'No fields match "{self._search_text}".')
-        else:
-            self._render_section(self._xfa.sections[target])
+        if not visible_indices:
+            self._add_message_sheet(f'No fields match "{self._search_text}".')
+            return
+
+        # Materialize the first 3 visible pages immediately for instant startup,
+        # and build remaining pages lazily as the user scrolls or jumps via sidebar.
+        for idx in visible_indices[:3]:
+            self._ensure_page_built(idx)
+        for idx in visible_indices[3:]:
+            self._add_lazy_placeholder(idx, total_sections)
+
+        self._scroll.verticalScrollBar().setValue(0)
+
+    def _add_message_sheet(self, message: str) -> None:
+        sheet = QFrame(self._canvas_host)
+        sheet.setObjectName("xfaPageSheet")
+        sheet.setFixedWidth(820)
+        lay = QVBoxLayout(sheet)
+        lay.setContentsMargins(36, 28, 36, 28)
+        lbl = QLabel(message, sheet)
+        lbl.setObjectName("xfaNote")
+        lbl.setWordWrap(True)
+        lay.addWidget(lbl)
+        self._canvas_layout.addWidget(sheet, 0, Qt.AlignmentFlag.AlignHCenter)
+
+    def _add_lazy_placeholder(self, idx: int, total_sections: int) -> None:
+        if self._xfa is None:
+            return
+        sec = self._xfa.sections[idx]
+        sheet = self._page_frames[idx]
+        lay = sheet.layout()
+        title_lbl = QLabel(sec.title, sheet)
+        title_lbl.setStyleSheet(
+            "font-size: 16px; font-weight: 700; color: #111827; background: transparent;"
+        )
+        lay.addWidget(title_lbl)
+        hint = QLabel(
+            f"Section {idx + 1} of {total_sections} — scroll here or select in sidebar to load fields",
+            sheet,
+        )
+        hint.setObjectName("xfaNote")
+        lay.addWidget(hint)
+
+    def _ensure_page_built(self, idx: int) -> None:
+        if (
+            self._xfa is None
+            or idx < 0
+            or idx >= len(self._page_frames)
+            or self._page_built[idx]
+        ):
+            return
+        self._page_built[idx] = True
+        sheet = self._page_frames[idx]
+        lay = sheet.layout()
+        assert isinstance(lay, QVBoxLayout)
+
+        # Clear lazy placeholder widgets cleanly
+        while lay.count():
+            child = lay.takeAt(0)
+            w = child.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+
+        sec = self._xfa.sections[idx]
+        query = self._search_text.lower()
+
+        has_native_banner = any(
+            isinstance(it, XfaTextBlock) and (it.bg_color or it.font_size_pt >= 16.0)
+            for it in sec.items[:5]
+        ) or any(
+            isinstance(it, XfaGroup) and it.name.lower() == "header"
+            for it in sec.items[:3]
+        )
+        if not has_native_banner:
+            title_lbl = QLabel(sec.title, sheet)
+            title_lbl.setStyleSheet(
+                "font-size: 18px; font-weight: 700; color: #111827; "
+                "background: transparent; padding-bottom: 6px; "
+                "border-bottom: 2px solid #111827;"
+            )
+            lay.addWidget(title_lbl)
+
+        self._render_items(sec.items, lay, sheet, query)
+
+        footer = QLabel(
+            f"Section {idx + 1} of {len(self._xfa.sections)} — {sec.title}", sheet
+        )
+        footer.setObjectName("xfaPageFooter")
+        footer.setAlignment(Qt.AlignmentFlag.AlignRight)
+        lay.addWidget(footer)
+
+    def scroll_to_section(self, idx: int) -> None:
+        """Ensure section ``idx`` is built and scroll the continuous canvas to it."""
+        if idx < 0 or idx >= len(self._page_frames):
+            return
+        self._ensure_page_built(idx)
+        # Also warm the next page so continuous scrolling feels seamless
+        if idx + 1 < len(self._page_frames) and self._page_frames[idx + 1].isVisible():
+            self._ensure_page_built(idx + 1)
+        sheet = self._page_frames[idx]
+        if sheet.isVisible():
+            # Scroll to top of the target page sheet with a 12px margin
+            self._canvas_host.adjustSize()
+            y = max(0, sheet.y() - 12)
+            self._scroll.verticalScrollBar().setValue(y)
+
+    def _on_sidebar_clicked(self, row: int) -> None:
+        if self._syncing_sidebar or row < 0 or row >= len(self._page_frames):
+            return
+        self.commit_active_edit()
+        self.scroll_to_section(row)
+        # Re-apply scroll once layout finishes settling for newly materialized pages
+        QTimer.singleShot(0, lambda r=row: self._settle_scroll(r))
+
+    def _settle_scroll(self, row: int) -> None:
+        if 0 <= row < len(self._page_frames) and self._page_frames[row].isVisible():
+            y = max(0, self._page_frames[row].y() - 12)
+            self._scroll.verticalScrollBar().setValue(y)
+
+    def _on_canvas_scrolled(self, value: int) -> None:
+        if not self._page_frames:
+            return
+        viewport_h = self._scroll.viewport().height()
+        view_top = value
+        view_bottom = value + viewport_h
+
+        active_idx = -1
+        for idx, sheet in enumerate(self._page_frames):
+            if not sheet.isVisible():
+                continue
+            top = sheet.y()
+            bottom = top + sheet.height()
+            # Materialize any page within 600px of the visible viewport
+            if not self._page_built[idx] and top <= view_bottom + 600 and bottom >= view_top - 300:
+                self._ensure_page_built(idx)
+            if top <= view_top + 80:
+                active_idx = idx
+
+        if active_idx >= 0 and self._section_list.currentRow() != active_idx:
+            self._syncing_sidebar = True
+            self._section_list.setCurrentRow(active_idx)
+            self._syncing_sidebar = False
+
+    # -- section & item rendering -------------------------------------------
 
     def _section_label(self, sec: XfaSection) -> str:
         total = sec.total_count()
@@ -631,59 +828,11 @@ class XfaFormView(QWidget):
         hay = f"{f.display_label} {f.name} {f.tooltip} {f.value}".lower()
         return query in hay
 
-    def _clear_form_host(self) -> None:
-        self._mounted_controls.clear()
-        self._mounted_radios.clear()
-        while self._form_layout.count():
-            child = self._form_layout.takeAt(0)
-            w = child.widget()
-            if w is not None:
-                w.deleteLater()
-            elif child.layout() is not None:
-                self._clear_sublayout(child.layout())
-
-    def _clear_sublayout(self, layout) -> None:
-        while layout.count():
-            item = layout.takeAt(0)
-            if item.widget() is not None:
-                item.widget().deleteLater()
-            elif item.layout() is not None:
-                self._clear_sublayout(item.layout())
-
-    def _render_empty_message(self, message: str) -> None:
-        self._clear_form_host()
-        lbl = QLabel(message, self._paper_sheet)
-        lbl.setObjectName("xfaNote")
-        lbl.setWordWrap(True)
-        self._form_layout.addWidget(lbl)
-
-    def _render_section(self, section: XfaSection) -> None:
-        self._clear_form_host()
-        query = self._search_text.lower()
-
-        # Check if the section already starts with a styled XFA banner/header
-        has_native_banner = any(
-            isinstance(it, XfaTextBlock) and (it.bg_color or it.font_size_pt >= 16.0)
-            for it in section.items[:5]
-        ) or any(
-            isinstance(it, XfaGroup) and it.name.lower() == "header"
-            for it in section.items[:3]
-        )
-        if not has_native_banner:
-            title_lbl = QLabel(section.title, self._paper_sheet)
-            title_lbl.setStyleSheet(
-                "font-size: 18px; font-weight: 700; color: #111827; "
-                "padding-bottom: 6px; border-bottom: 2px solid #111827;"
-            )
-            self._form_layout.addWidget(title_lbl)
-
-        self._render_items(section.items, self._form_layout, query)
-        self._scroll.verticalScrollBar().setValue(0)
-
     def _render_items(
         self,
         items: list[XfaField | XfaTextBlock | XfaImageBlock | XfaGroup],
         target_layout: QVBoxLayout,
+        parent_widget: QWidget,
         query: str,
     ) -> None:
         pending_form: QFormLayout | None = None
@@ -712,7 +861,7 @@ class XfaFormView(QWidget):
                 if query:
                     continue
                 flush_form()
-                img_lbl = self._build_image_label(item)
+                img_lbl = self._build_image_label(item, parent_widget)
                 if img_lbl is not None:
                     target_layout.addWidget(img_lbl)
             elif isinstance(item, XfaTextBlock):
@@ -720,7 +869,7 @@ class XfaFormView(QWidget):
                     if query:
                         continue
                     flush_form()
-                    bar = QFrame(self._paper_sheet)
+                    bar = QFrame(parent_widget)
                     bar.setFixedHeight(2)
                     bar.setStyleSheet(
                         f"background: {item.bg_color or '#111827'}; border: none;"
@@ -730,21 +879,23 @@ class XfaFormView(QWidget):
                 if query and query not in item.text.lower():
                     continue
                 flush_form()
-                target_layout.addWidget(self._build_text_block(item))
+                target_layout.addWidget(self._build_text_block(item, parent_widget))
             elif isinstance(item, XfaField):
                 if query and not self._field_matches(item, query):
                     continue
                 form = ensure_form()
-                self._add_field_row(form, item)
+                self._add_field_row(form, item, parent_widget)
             elif isinstance(item, XfaGroup):
                 if query and not any(
                     self._field_matches(f, query) for f in item.all_fields()
                 ):
                     continue
                 flush_form()
-                self._add_group_widget(target_layout, item, query)
+                self._add_group_widget(target_layout, item, parent_widget, query)
 
-    def _build_image_label(self, img: XfaImageBlock) -> QLabel | None:
+    def _build_image_label(
+        self, img: XfaImageBlock, parent_widget: QWidget
+    ) -> QLabel | None:
         try:
             raw = base64.b64decode(img.data_b64)
         except Exception:
@@ -761,13 +912,16 @@ class XfaFormView(QWidget):
                 Qt.AspectRatioMode.KeepAspectRatio,
                 Qt.TransformationMode.SmoothTransformation,
             )
-        lbl = QLabel(self._paper_sheet)
+        lbl = QLabel(parent_widget)
         lbl.setPixmap(pm)
+        lbl.setStyleSheet("background: transparent; border: none;")
         lbl.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         return lbl
 
-    def _build_text_block(self, block: XfaTextBlock) -> QLabel:
-        lbl = QLabel(self._paper_sheet)
+    def _build_text_block(
+        self, block: XfaTextBlock, parent_widget: QWidget
+    ) -> QLabel:
+        lbl = QLabel(parent_widget)
         lbl.setWordWrap(True)
         lbl.setOpenExternalLinks(True)
         lbl.setTextInteractionFlags(
@@ -787,17 +941,18 @@ class XfaFormView(QWidget):
         elif block.h_align == "right":
             lbl.setAlignment(Qt.AlignmentFlag.AlignRight)
 
-        # Build document-faithful CSS from XFA font/fill metadata
-        styles: list[str] = []
+        styles: list[str] = ["border: none;"]
         if block.bg_color:
             ink = block.font_color or _contrast_ink(block.bg_color)
             styles.append(f"background: {block.bg_color};")
             styles.append(f"color: {ink};")
             styles.append("padding: 6px 10px; border-radius: 2px;")
-        elif block.font_color:
-            styles.append(f"color: {block.font_color};")
         else:
-            styles.append("color: #111827;" if block.is_heading else "color: #1f2937;")
+            styles.append("background: transparent;")
+            if block.font_color:
+                styles.append(f"color: {block.font_color};")
+            else:
+                styles.append("color: #111827;" if block.is_heading else "color: #1f2937;")
 
         if block.font_size_pt > 0:
             px = max(11, min(26, round(block.font_size_pt * 1.25)))
@@ -812,9 +967,12 @@ class XfaFormView(QWidget):
         return lbl
 
     def _add_group_widget(
-        self, target_layout: QVBoxLayout, group: XfaGroup, query: str
+        self,
+        target_layout: QVBoxLayout,
+        group: XfaGroup,
+        parent_widget: QWidget,
+        query: str,
     ) -> None:
-        # Special document-style Header composition (logo on left + titles centered)
         visible_children = [
             it for it in group.items if self._is_item_visible(it, query)
         ]
@@ -822,25 +980,22 @@ class XfaFormView(QWidget):
             return
 
         if group.name.lower() == "header" and not group.repeatable:
-            header_frame = QFrame(self._paper_sheet)
-            header_frame.setStyleSheet(
-                "background: #ffffff; border: 1px solid #d1d5db; "
-                "border-radius: 3px; padding: 10px 14px;"
-            )
+            header_frame = QFrame(parent_widget)
+            header_frame.setObjectName("xfaHeaderCard")
             h_row = QHBoxLayout(header_frame)
-            h_row.setContentsMargins(10, 8, 10, 8)
+            h_row.setContentsMargins(14, 10, 14, 10)
             h_row.setSpacing(14)
 
             images = [it for it in visible_children if isinstance(it, XfaImageBlock)]
             others = [it for it in visible_children if not isinstance(it, XfaImageBlock)]
             for img in images:
-                lbl = self._build_image_label(img)
+                lbl = self._build_image_label(img, header_frame)
                 if lbl is not None:
                     h_row.addWidget(lbl, 0, Qt.AlignmentFlag.AlignVCenter)
 
             text_col = QVBoxLayout()
             text_col.setSpacing(4)
-            self._render_items(others, text_col, query)
+            self._render_items(others, text_col, header_frame, query)
             h_row.addLayout(text_col, 1)
             target_layout.addWidget(header_frame)
             return
@@ -848,7 +1003,8 @@ class XfaFormView(QWidget):
         title = group.title
         if group.repeatable:
             title = f"{group.title} (#{group.instance_index + 1})"
-        box = QGroupBox(title, self._paper_sheet)
+        box = QGroupBox(title, parent_widget)
+        box.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         box_layout = QVBoxLayout(box)
         box_layout.setSpacing(8)
 
@@ -868,7 +1024,7 @@ class XfaFormView(QWidget):
                 ctrl_row.addWidget(btn_rm)
             box_layout.addLayout(ctrl_row)
 
-        self._render_items(visible_children, box_layout, query)
+        self._render_items(visible_children, box_layout, box, query)
         target_layout.addWidget(box)
 
     def _style_indicator(self, indicator: QFrame | None, f: XfaField) -> None:
@@ -880,12 +1036,19 @@ class XfaFormView(QWidget):
             color = "#dc2626"  # Red bar: required & unanswered
         else:
             color = "#9ca3af"  # Grey bar: optional
-        indicator.setStyleSheet(f"background: {color}; border-radius: 1px;")
+        indicator.setStyleSheet(f"background: {color}; border: none; border-radius: 1px;")
 
-    def _add_field_row(self, form: QFormLayout, f: XfaField) -> None:
-        label_host = QWidget(self._paper_sheet)
+    def _add_field_row(
+        self, form: QFormLayout, f: XfaField, parent_widget: QWidget
+    ) -> None:
+        label_host = QWidget(parent_widget)
+        label_host.setStyleSheet("background: transparent;")
+        label_host.setFixedWidth(240)
+        label_host.setSizePolicy(
+            QSizePolicy.Policy.Fixed, QSizePolicy.Policy.MinimumExpanding
+        )
         l_row = QHBoxLayout(label_host)
-        l_row.setContentsMargins(0, 0, 4, 0)
+        l_row.setContentsMargins(0, 3, 8, 3)
         l_row.setSpacing(6)
 
         indicator = QFrame(label_host)
@@ -900,19 +1063,23 @@ class XfaFormView(QWidget):
         label_widget = QLabel(label_text, label_host)
         label_widget.setObjectName("xfaFieldLabel")
         label_widget.setWordWrap(True)
-        label_widget.setMaximumWidth(270)
+        label_widget.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum
+        )
         if f.tooltip:
             label_widget.setToolTip(f.tooltip)
         l_row.addWidget(label_widget, 1)
 
-        control = self._build_control(f, indicator)
+        control = self._build_control(f, indicator, parent_widget)
         if f.tooltip:
             control.setToolTip(f.tooltip)
         form.addRow(label_host, control)
 
-    def _build_control(self, f: XfaField, indicator: QFrame | None) -> QWidget:
+    def _build_control(
+        self, f: XfaField, indicator: QFrame | None, parent_widget: QWidget
+    ) -> QWidget:
         if f.kind == "checkbox":
-            cb = QCheckBox(self._paper_sheet)
+            cb = QCheckBox(parent_widget)
             cb.setChecked(f.value == f.on_value)
             cb.setEnabled(not f.read_only)
             cb.stateChanged.connect(
@@ -926,7 +1093,7 @@ class XfaFormView(QWidget):
             return cb
 
         if f.kind == "combobox":
-            combo = QComboBox(self._paper_sheet)
+            combo = QComboBox(parent_widget)
             combo.setEnabled(not f.read_only)
             for opt in f.options:
                 combo.addItem(opt.label, opt.value)
@@ -947,7 +1114,8 @@ class XfaFormView(QWidget):
             return combo
 
         if f.kind == "radio":
-            container = QWidget(self._paper_sheet)
+            container = QWidget(parent_widget)
+            container.setStyleSheet("background: transparent;")
             row = QVBoxLayout(container)
             row.setContentsMargins(0, 2, 0, 2)
             row.setSpacing(4)
@@ -970,7 +1138,7 @@ class XfaFormView(QWidget):
             return container
 
         if f.kind == "multiline":
-            edit = _CommittingPlainTextEdit(self._paper_sheet)
+            edit = _CommittingPlainTextEdit(parent_widget)
             edit.setPlainText(f.value)
             edit.setReadOnly(f.read_only)
             edit.setMinimumHeight(76)
@@ -988,12 +1156,12 @@ class XfaFormView(QWidget):
         if f.kind == "signature":
             lbl = QLabel(
                 f.value or "(Digital signature field — sign in Adobe Acrobat)",
-                self._paper_sheet,
+                parent_widget,
             )
             lbl.setObjectName("xfaNote")
             return lbl
 
-        line = QLineEdit(self._paper_sheet)
+        line = QLineEdit(parent_widget)
         line.setText(f.value)
         line.setReadOnly(f.read_only)
         if f.maxlen > 0:
@@ -1061,36 +1229,33 @@ class XfaFormView(QWidget):
         if checked:
             self._emit_field_edit(f, opt_val, indicator)
 
-    def _on_section_selected(self, row: int) -> None:
-        if self._xfa is None or row < 0 or row >= len(self._xfa.sections):
-            return
-        self.commit_active_edit()
-        self._current_section_index = row
-        self._render_section(self._xfa.sections[row])
-
     def _on_search_changed(self, text: str) -> None:
         self._search_text = text.strip()
-        self._populate_sections()
+        self._rebuild_document()
 
     def _on_show_hidden_toggled(self, checked: bool) -> None:
         self._show_hidden = checked
-        self._populate_sections()
+        self._rebuild_document()
 
     def _on_add_instance(self, group_path: DataPath) -> None:
         self.commit_active_edit()
+        scroll_pos = self._scroll.verticalScrollBar().value()
         new_idx = self._doc.add_xfa_instance(group_path)
         if new_idx >= 0:
             self._xfa = self._doc.xfa()
-            self._populate_sections()
+            self._rebuild_document()
             self._update_header_counts()
+            QTimer.singleShot(0, lambda v=scroll_pos: self._scroll.verticalScrollBar().setValue(v))
             self.structureChanged.emit(f"Added repeating item #{new_idx + 1}")
 
     def _on_remove_instance(self, group_path: DataPath) -> None:
         self.commit_active_edit()
+        scroll_pos = self._scroll.verticalScrollBar().value()
         if self._doc.remove_xfa_instance(group_path):
             self._xfa = self._doc.xfa()
-            self._populate_sections()
+            self._rebuild_document()
             self._update_header_counts()
+            QTimer.singleShot(0, lambda v=scroll_pos: self._scroll.verticalScrollBar().setValue(v))
             self.structureChanged.emit("Removed repeating item")
 
     def _on_open_attachments(self) -> None:
@@ -1131,6 +1296,6 @@ class XfaFormView(QWidget):
             QMessageBox.warning(self, "Import Failed", f"Could not import XML:\n{exc}")
             return
         self._xfa = self._doc.xfa()
-        self._populate_sections()
+        self._rebuild_document()
         self._update_header_counts()
         self.structureChanged.emit(f"Imported XFA XML ({count} fields populated)")
